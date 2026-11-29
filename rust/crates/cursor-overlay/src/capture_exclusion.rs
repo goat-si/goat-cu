@@ -9,9 +9,10 @@
 //! target, so a capture would bake the arrow and the pill over the very label
 //! the agent is trying to read.
 //!
-//! The exclusion is scoped to the Driver's own agent-facing capture. External
-//! recorders and the Driver's recording feature keep seeing the cursor, so no
-//! adapter may exclude the overlay from capture permanently.
+//! The Driver's recording feature keeps seeing the cursor, so no adapter may
+//! exclude the overlay from that recording. An adapter may keep the overlay
+//! out of other captures by default (macOS marks the window as not shared
+//! except while a Driver recording runs).
 //!
 //! This module owns the cross-platform semantics:
 //!

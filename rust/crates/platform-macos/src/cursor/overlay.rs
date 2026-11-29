@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,102 @@ fn arrival_cancel(key: &CursorKey) {
 }
 
 // ── Global overlay state ──────────────────────────────────────────────────
+
+/// Whether screen captures may include the overlay window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlaySharingMode {
+    /// No capture includes the overlay (`NSWindowSharingNone`).
+    None,
+    /// Captures include the overlay (`NSWindowSharingReadOnly`).
+    ReadOnly,
+}
+
+impl OverlaySharingMode {
+    /// The `NSWindowSharingType` value.
+    pub fn ns_value(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::ReadOnly => 1,
+        }
+    }
+}
+
+/// 0 = None (the default), 1 = ReadOnly.
+static SHARING_MODE: AtomicU8 = AtomicU8::new(0);
+/// Set when the mode changed, so the render loop applies it to its windows.
+static SHARING_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Recordings that need the overlay in their frames.
+static RECORDING_SHARES: Mutex<usize> = Mutex::new(0);
+
+/// The sharing mode overlay windows have now, or get when created.
+pub fn sharing_mode() -> OverlaySharingMode {
+    match SHARING_MODE.load(Ordering::Acquire) {
+        0 => OverlaySharingMode::None,
+        _ => OverlaySharingMode::ReadOnly,
+    }
+}
+
+fn set_sharing_mode(mode: OverlaySharingMode) {
+    SHARING_MODE.store(mode.ns_value() as u8, Ordering::Release);
+    SHARING_CHANGED.store(true, Ordering::Release);
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.try_send(OverlayMsg::Wake);
+    }
+}
+
+/// The mode to switch to when one recording starts (`acquire`) or stops,
+/// given the count of running recordings, which it updates. Only the first
+/// start and the last stop switch.
+fn recording_share_transition(count: &mut usize, acquire: bool) -> Option<OverlaySharingMode> {
+    if acquire {
+        *count += 1;
+        (*count == 1).then_some(OverlaySharingMode::ReadOnly)
+    } else if *count == 0 {
+        None
+    } else {
+        *count -= 1;
+        (*count == 0).then_some(OverlaySharingMode::None)
+    }
+}
+
+fn recording_shares() -> std::sync::MutexGuard<'static, usize> {
+    RECORDING_SHARES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps the overlay in screen captures while a recording runs, so the
+/// recording shows the agent cursor. Agent-facing screenshots still leave it
+/// out with their capture filter.
+#[must_use = "the overlay leaves captures again when the guard drops"]
+pub struct RecordingShareGuard(());
+
+/// Start sharing the overlay with captures for one recording.
+pub fn share_for_recording() -> RecordingShareGuard {
+    let mut count = recording_shares();
+    if let Some(mode) = recording_share_transition(&mut count, true) {
+        set_sharing_mode(mode);
+    }
+    RecordingShareGuard(())
+}
+
+impl Drop for RecordingShareGuard {
+    fn drop(&mut self) {
+        let mut count = recording_shares();
+        if let Some(mode) = recording_share_transition(&mut count, false) {
+            set_sharing_mode(mode);
+        }
+    }
+}
+
+/// Set every overlay window's sharing type to the current mode. Main thread.
+unsafe fn apply_sharing_mode(win_ptrs: &[usize]) {
+    let value = sharing_mode().ns_value();
+    for &win_ptr in win_ptrs {
+        let win = win_ptr as *mut objc2::runtime::AnyObject;
+        let _: () = objc2::msg_send![win, setSharingType: value];
+    }
+}
 
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 // Single-consumer slot; receiver is moved into run_on_main_thread().
@@ -981,12 +1077,12 @@ unsafe fn create_surface(
     let _: () = msg_send![win, setBackgroundColor: clear];
     let _: () = msg_send![win, setHasShadow: false];
     let _: () = msg_send![win, setIgnoresMouseEvents: true];
-    // NSWindowSharingReadOnly = 1. AppKit documents this as the default, but
-    // set it explicitly for the transparent agent overlay so ScreenCaptureKit
-    // includes browser-session cursors in Cua Driver recordings. Tahoe can
-    // otherwise show the overlay live while omitting it from an in-process
-    // display recording.
-    let _: () = msg_send![win, setSharingType: 1u64];
+    // The overlay is left out of every screen capture by default, so it never
+    // appears in a screenshot or a screen share. While a recording runs the
+    // windows are read-only (captured), so the recording shows the agent
+    // cursor; see [`share_for_recording`]. Agent-facing captures also exclude
+    // the window with their capture filter.
+    let _: () = msg_send![win, setSharingType: sharing_mode().ns_value()];
     // NSNormalWindowLevel = 0.  The overlay lives at the normal window level so
     // it appears in CGWindowList layer=0 results (which agents inspect via
     // list_windows).  Z-ordering above the target is managed dynamically via
@@ -1172,6 +1268,10 @@ fn render_loop(
                     refit = true;
                 }
             }
+        }
+        if SHARING_CHANGED.swap(false, Ordering::AcqRel) {
+            let win_ptrs: Vec<usize> = surfaces.iter().map(|surface| surface.win_ptr).collect();
+            on_appkit(move || unsafe { apply_sharing_mode(&win_ptrs) });
         }
 
         // ── Phase 1: drain + tick all cursors (one lock acquisition) ──────
@@ -1713,6 +1813,34 @@ fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The overlay stays out of captures unless a recording runs.
+    #[test]
+    fn the_overlay_is_left_out_of_captures_by_default() {
+        assert_eq!(sharing_mode(), OverlaySharingMode::None);
+        assert_eq!(OverlaySharingMode::None.ns_value(), 0);
+        assert_eq!(OverlaySharingMode::ReadOnly.ns_value(), 1);
+    }
+
+    /// Overlapping recordings share the overlay from the first start to the
+    /// last stop, in any stop order.
+    #[test]
+    fn recordings_share_the_overlay_from_first_start_to_last_stop() {
+        let mut count = 0;
+        assert_eq!(
+            recording_share_transition(&mut count, true),
+            Some(OverlaySharingMode::ReadOnly)
+        );
+        assert_eq!(recording_share_transition(&mut count, true), None);
+        assert_eq!(recording_share_transition(&mut count, false), None);
+        assert_eq!(
+            recording_share_transition(&mut count, false),
+            Some(OverlaySharingMode::None)
+        );
+        // An unmatched stop never underflows or switches again.
+        assert_eq!(recording_share_transition(&mut count, false), None);
+        assert_eq!(count, 0);
+    }
 
     /// A raised target window must get the overlay back above it at once,
     /// even with no pin change and a parked render loop; nothing re-orders
