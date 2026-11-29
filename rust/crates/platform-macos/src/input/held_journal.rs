@@ -111,12 +111,14 @@ impl Journal {
 /// Release what dead processes left journaled in `dir` and remove their
 /// journals. A live owner's journal is left alone; an unreadable one is
 /// removed. Only inputs `still_down` reports as held are released, so a key
-/// that came up since is not released again. Returns how many were released.
+/// that came up since is not released again. An input whose release could
+/// not be posted stays in the journal for the next sweep. Returns how many
+/// were released.
 pub(crate) fn sweep_orphans(
     dir: &Path,
     is_live: &dyn Fn(&Owner) -> bool,
     still_down: &dyn Fn(HeldInput) -> bool,
-    release: &mut dyn FnMut(HeldInput),
+    release: &mut dyn FnMut(HeldInput) -> bool,
 ) -> usize {
     let mut count = 0;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -132,18 +134,31 @@ pub(crate) fn sweep_orphans(
         let record = fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+        let mut unreleased = Vec::new();
+        let owner = record.as_ref().map(|record| record.owner);
         if let Some(record) = record {
             if is_live(&record.owner) {
                 continue;
             }
             for input in record.held {
                 if still_down(input) {
-                    release(input);
-                    count += 1;
+                    if release(input) {
+                        count += 1;
+                    } else {
+                        unreleased.push(input);
+                    }
                 }
             }
         }
-        if let Err(e) = fs::remove_file(path) {
+        if let (Some(owner), false) = (owner, unreleased.is_empty()) {
+            let mut journal = Journal::new(path, owner);
+            let kept = unreleased
+                .into_iter()
+                .try_for_each(|input| journal.note_down(input));
+            if let Err(e) = kept {
+                tracing::warn!(%e, "failed to keep an unreleased held input journal");
+            }
+        } else if let Err(e) = fs::remove_file(path) {
             tracing::debug!(%e, "failed to remove held input journal");
         }
     }
@@ -190,16 +205,16 @@ pub(crate) fn note_up(input: HeldInput) {
     with_journal(|j| j.note_up(input));
 }
 
-/// Post a HID up for `input`.
-fn release(input: HeldInput) {
+/// Post a HID up for `input`. False when the event could not be built.
+fn release(input: HeldInput) -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return;
+        return false;
     };
     let event = match input {
         HeldInput::Key { code } => CGEvent::new_keyboard_event(source, code, false),
         HeldInput::Button { button } => {
             let Ok(pointer) = CGEvent::new(source.clone()) else {
-                return;
+                return false;
             };
             let (ty, button) = match button {
                 HeldButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
@@ -209,10 +224,12 @@ fn release(input: HeldInput) {
             CGEvent::new_mouse_event(source, ty, pointer.location(), button)
         }
     };
-    if let Ok(event) = event {
-        super::tag_synthetic_event(&event);
-        super::hid_history::post(|| event.post(CGEventTapLocation::HID));
-    }
+    let Ok(event) = event else {
+        return false;
+    };
+    super::tag_synthetic_event(&event);
+    super::hid_history::post(|| event.post(CGEventTapLocation::HID));
+    true
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -371,14 +388,35 @@ mod tests {
         fs::write(&corrupt, b"bad").unwrap();
         let mut released = Vec::new();
         assert_eq!(
-            sweep_orphans(&dir, &|o| o.pid == 456, &|i| i == key(1), &mut |i| released
-                .push(i)),
+            sweep_orphans(&dir, &|o| o.pid == 456, &|i| i == key(1), &mut |i| {
+                released.push(i);
+                true
+            }),
             1
         );
         assert_eq!(released, vec![key(1)]);
         assert!(!dead.exists());
         assert!(!corrupt.exists());
         assert!(live.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An input whose release could not be posted stays journaled for the
+    /// next sweep; the ones released are dropped from it.
+    #[test]
+    fn an_input_that_could_not_be_released_stays_journaled() {
+        let (dir, owner) = setup();
+        let dead = dir.join("held-123.json");
+        let mut j = Journal::new(dead.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(2)).unwrap();
+        assert_eq!(
+            sweep_orphans(&dir, &|_| false, &|_| true, &mut |i| i == key(1)),
+            1
+        );
+        let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
+        assert_eq!(record.owner, owner);
+        assert_eq!(record.held, vec![key(2)]);
         fs::remove_dir_all(dir).unwrap();
     }
 }
