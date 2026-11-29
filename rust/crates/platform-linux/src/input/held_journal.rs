@@ -28,9 +28,35 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How long recording one press may wait for another writer: input never
+/// waits longer than this on the journal, and a record that cannot get the
+/// lock in time is skipped.
+const NOTE_LOCK_BUDGET: Duration = Duration::from_millis(50);
+/// How long the startup sweep and tests wait for the lock.
+const SWEEP_LOCK_BUDGET: Duration = Duration::from_secs(2);
+
+/// Take `flock(LOCK_EX)` on `lock` without blocking, retrying until `budget`
+/// runs out.
+fn lock_within(lock: &File, budget: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(error.into());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("the held-input journal stayed locked for {budget:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 const JOURNAL_FILE: &str = "held-journal.json";
 const LOCK_FILE: &str = "held-journal.lock";
@@ -38,6 +64,8 @@ const LOCK_FILE: &str = "held-journal.lock";
 #[derive(Clone, Debug)]
 pub struct Journal {
     dir: PathBuf,
+    /// How long to wait for another writer's lock before giving up.
+    lock_budget: Duration,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -62,7 +90,7 @@ pub struct Entry {
     pub keys: Vec<u32>,
     pub buttons: Vec<u32>,
 }
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
     Xtest,
@@ -96,7 +124,18 @@ pub fn is_alive(pid: u32, start_ticks: u64) -> bool {
 
 impl Journal {
     pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            lock_budget: SWEEP_LOCK_BUDGET,
+        }
+    }
+
+    /// The same journal, waiting at most `budget` for another writer's lock.
+    pub fn with_lock_budget(self, budget: Duration) -> Self {
+        Self {
+            lock_budget: budget,
+            ..self
+        }
     }
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
@@ -130,9 +169,7 @@ impl Journal {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.dir.join(LOCK_FILE))?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        lock_within(&lock, self.lock_budget)?;
         let path = self.dir.join(JOURNAL_FILE);
         let mut state = match OpenOptions::new()
             .read(true)
@@ -261,24 +298,67 @@ impl Journal {
                 .retain(|e| !(e.pid == pid && e.start_ticks == ticks && e.backend == backend))
         })
     }
+    /// Release, then forget, what processes that are gone left held. A key or
+    /// button that a live entry also holds on the same display is not
+    /// released: X11 key and button state is one per display, so that
+    /// release would end the live hold. (A key the user happens to hold down
+    /// physically at that moment cannot be told apart in that state; the
+    /// sweep runs once, at startup.)
     pub fn sweep_abandoned(&self, releaser: &mut impl Releaser) -> Result<SweepReport> {
         self.with_locked(|s| {
+            let alive: Vec<bool> = s
+                .entries
+                .iter()
+                .map(|e| is_alive(e.pid, e.start_ticks))
+                .collect();
+            let held_live: std::collections::HashSet<(Backend, Option<String>, bool, u32)> = s
+                .entries
+                .iter()
+                .zip(&alive)
+                .filter(|(_, alive)| **alive)
+                .flat_map(|(e, _)| {
+                    let keys = e
+                        .keys
+                        .iter()
+                        .map(|&c| (e.backend, e.display.clone(), true, c));
+                    let buttons = e
+                        .buttons
+                        .iter()
+                        .map(|&c| (e.backend, e.display.clone(), false, c));
+                    keys.chain(buttons).collect::<Vec<_>>()
+                })
+                .collect();
             let mut report = SweepReport::default();
+            let mut alive = alive.into_iter();
             s.entries.retain(|e| {
-                if is_alive(e.pid, e.start_ticks) {
+                if alive.next().unwrap_or(true) {
                     report.kept_live += 1;
-                    true
-                } else {
-                    match releaser.release(e) {
-                        Ok(()) => {
-                            report.released += 1;
-                            false
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "failed to release abandoned input");
-                            report.failed += 1;
-                            true
-                        }
+                    return true;
+                }
+                let not_live = |key: bool| {
+                    let held_live = &held_live;
+                    move |code: &u32| {
+                        !held_live.contains(&(e.backend, e.display.clone(), key, *code))
+                    }
+                };
+                let abandoned = Entry {
+                    keys: e.keys.iter().copied().filter(not_live(true)).collect(),
+                    buttons: e.buttons.iter().copied().filter(not_live(false)).collect(),
+                    ..e.clone()
+                };
+                if abandoned.keys.is_empty() && abandoned.buttons.is_empty() {
+                    report.released += 1;
+                    return false;
+                }
+                match releaser.release(&abandoned) {
+                    Ok(()) => {
+                        report.released += 1;
+                        false
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to release abandoned input");
+                        report.failed += 1;
+                        true
                     }
                 }
             });
@@ -297,7 +377,7 @@ fn global() -> Option<&'static Journal> {
             if cfg!(test) {
                 None
             } else {
-                Journal::from_env()
+                Journal::from_env().map(|journal| journal.with_lock_budget(NOTE_LOCK_BUDGET))
             }
         })
         .as_ref()
@@ -407,7 +487,7 @@ fn release_xtest(entry: &Entry) -> Result<()> {
 /// them. Cheap when there is no journal. Entries whose release failed stay
 /// for the next start.
 pub fn sweep_at_startup() -> Option<SweepReport> {
-    let journal = global()?;
+    let journal = global()?.clone().with_lock_budget(SWEEP_LOCK_BUDGET);
     if !journal.dir.join(JOURNAL_FILE).exists() {
         return None;
     }
@@ -644,5 +724,104 @@ mod system_releaser_tests {
     fn unit_tests_never_write_the_users_journal() {
         assert!(global().is_none());
         note_xtest(true, true, 50);
+    }
+}
+
+#[cfg(test)]
+mod review_round_two_tests {
+    use super::*;
+
+    struct Recorder(Vec<Entry>);
+    impl Releaser for Recorder {
+        fn release(&mut self, entry: &Entry) -> Result<()> {
+            self.0.push(entry.clone());
+            Ok(())
+        }
+    }
+
+    fn reaped_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn the_sweep_never_releases_what_a_live_driver_holds_on_the_same_display() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Journal::at(temp.path().join("journal"));
+        let dead = reaped_pid();
+        let me = std::process::id();
+        let ticks = process_start_ticks(me).unwrap();
+        let entry = |pid, start_ticks, display: &str, keys: Vec<u32>, buttons: Vec<u32>| Entry {
+            pid,
+            start_ticks,
+            backend: Backend::Xtest,
+            display: Some(display.to_owned()),
+            keys,
+            buttons,
+        };
+        journal
+            .with_locked(|state| {
+                state
+                    .entries
+                    .push(entry(dead, 0, ":0", vec![37, 50], vec![1]));
+                state
+                    .entries
+                    .push(entry(me, ticks, ":0", vec![37], vec![1]));
+                // Only the same display shares key state.
+                state.entries.push(entry(dead, 0, ":1", vec![37], vec![]));
+                // A dead entry whose every key is held live sends nothing.
+                state.entries.push(entry(dead, 0, ":0", vec![37], vec![]));
+            })
+            .unwrap();
+        let mut recorder = Recorder(Vec::new());
+        let report = journal.sweep_abandoned(&mut recorder).unwrap();
+        assert_eq!(
+            report,
+            SweepReport {
+                released: 3,
+                failed: 0,
+                kept_live: 1
+            }
+        );
+        assert_eq!(recorder.0.len(), 2, "{:?}", recorder.0);
+        assert_eq!(recorder.0[0].keys, vec![50]);
+        assert!(recorder.0[0].buttons.is_empty());
+        assert_eq!(recorder.0[1].display.as_deref(), Some(":1"));
+        assert_eq!(recorder.0[1].keys, vec![37]);
+    }
+
+    #[test]
+    fn recording_gives_up_quickly_when_another_writer_holds_the_lock() {
+        assert!(
+            NOTE_LOCK_BUDGET <= Duration::from_millis(100),
+            "input waits at most this"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("journal");
+        let journal = Journal::at(&dir).with_lock_budget(NOTE_LOCK_BUDGET);
+        journal.ensure_dir().unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(LOCK_FILE))
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let result = journal.record_press(Backend::Xtest, None, Held::Key(9));
+        assert!(result.is_err(), "the record is skipped");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "waited {:?}",
+            started.elapsed()
+        );
+        drop(holder);
+        journal
+            .record_press(Backend::Xtest, None, Held::Key(9))
+            .unwrap();
     }
 }
