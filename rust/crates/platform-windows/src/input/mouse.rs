@@ -933,6 +933,16 @@ fn send_click_guarded_impl(
                 // Activation may have emitted assist input before the hit
                 // test; the click itself was never sent, but say so.
                 if !outcome.prepared_side_effects.is_empty() {
+                    if outcome
+                        .prepared_side_effects
+                        .iter()
+                        .any(|effect| effect == "activation_input_assist")
+                    {
+                        refusal.message = refusal.message.replace(
+                            "Nothing was sent.",
+                            "The click was not sent, but activating the window first sent an assist key press.",
+                        );
+                    }
                     refusal = refusal.with(
                         "prepared_side_effects",
                         json!(outcome.prepared_side_effects),
@@ -1043,29 +1053,42 @@ impl InputSink for ForegroundClick {
                 }
             }
         }
-        if self.mode != ClickMode::Desktop {
-            unsafe {
-                let hit = WindowFromPoint(POINT {
-                    x: self.sx,
-                    y: self.sy,
-                });
-                let target_root = GetAncestor(self.target, GA_ROOT);
-                let hit_root = GetAncestor(hit, GA_ROOT);
-                let mut target_pid = 0;
-                let mut hit_pid = 0;
-                crate::input::GetWindowThreadProcessId(self.target, Some(&mut target_pid));
-                crate::input::GetWindowThreadProcessId(hit, Some(&mut hit_pid));
-                if !crate::input::uipi::point_hits_target(
-                    target_root.0 as u64,
-                    target_pid,
-                    hit_root.0 as u64,
-                    hit_pid,
-                ) {
-                    self.refusal = Some(crate::input_refusal::InputRefused::new(
-                        crate::input_refusal::WINDOW_OCCLUDED, "point_covered_by_other_window",
-                        "Another window covers the click point. Nothing was sent. Move the covering window or choose a visible point."
-                    ).with("covering_pid", hit_pid));
-                }
+        // Last check before the first event: the window a real click reaches
+        // at the point must still be the target. A desktop-scope target was
+        // resolved before the cursor glide, so this also catches a window or
+        // prompt that appeared under the point meanwhile.
+        unsafe {
+            let target_root = GetAncestor(self.target, GA_ROOT);
+            let mut target_pid = 0;
+            crate::input::GetWindowThreadProcessId(self.target, Some(&mut target_pid));
+            let (hit_root, hit_pid, hit_is_dialog) =
+                crate::input::uipi::click_recipient(self.sx, self.sy);
+            if !crate::input::uipi::point_hits_target(
+                target_root.0 as u64,
+                target_pid,
+                hit_root,
+                hit_pid,
+                hit_is_dialog,
+            ) {
+                let (reason, message) = if self.mode == ClickMode::Desktop {
+                    (
+                        "point_recipient_changed",
+                        "The window under the click point changed before the click. Nothing was sent. Take a fresh screenshot and click again.",
+                    )
+                } else {
+                    (
+                        "point_covered_by_other_window",
+                        "Another window covers the click point. Nothing was sent. Move the covering window or choose a visible point.",
+                    )
+                };
+                self.refusal = Some(
+                    crate::input_refusal::InputRefused::new(
+                        crate::input_refusal::WINDOW_OCCLUDED,
+                        reason,
+                        message,
+                    )
+                    .with("covering_pid", hit_pid),
+                );
             }
         }
         effects

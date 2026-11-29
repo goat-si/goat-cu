@@ -43,7 +43,10 @@ pub(crate) fn check_capture_affinity(window_id: u64) -> Result<()> {
             if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                 return Err(error.into());
             }
-            Some("display_affinity_unreadable")
+            // A failed query is no evidence of protection, and capturing a
+            // protected window yields only black pixels, so capture proceeds.
+            tracing::warn!(target: "cua-driver", "GetWindowDisplayAffinity failed for hwnd 0x{window_id:x}: {error}; capturing without the affinity check");
+            None
         }
     };
     if let Some(reason) = reason {

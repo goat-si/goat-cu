@@ -133,6 +133,74 @@ fn names(text: &str) -> Option<Vec<&str>> {
     Some(result)
 }
 
+const RESTRICTED_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "wsf", "hta", "lnk", "url", "scf", "exe", "com",
+    "scr", "pif", "msi", "reg",
+];
+
+fn final_path(path: &str) -> Result<String, &'static str> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if path
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
+    {
+        return Err("network_or_device_path");
+    }
+    normalize(path)
+}
+
+fn join_resolved_parent(parent: &str, name: &str) -> Result<String, &'static str> {
+    let parent = final_path(parent)?;
+    normalize(&format!("{}\\{}", parent.trim_end_matches('\\'), name))
+}
+
+fn destination_path(folder: &str, name: &str) -> String {
+    let name = name.replace('/', "\\");
+    if name.starts_with('\\') || (name.len() >= 2 && name.as_bytes()[1] == b':') {
+        name
+    } else {
+        format!("{folder}\\{name}")
+    }
+}
+
+fn filter_has_restricted_extension(filter: &str) -> bool {
+    filter.split("*.").skip(1).any(|part| {
+        let extension: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        RESTRICTED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    })
+}
+
+// None means no filter applies; Some(None) means the filter control was not
+// found or its selection could not be read. An empty name commits nothing.
+fn check_file_type(filter: Option<Option<&str>>, filename: &str) -> Result<(), InputRefused> {
+    match filter {
+        Some(Some(value)) if filter_has_restricted_extension(value) => {
+            Err(refusal("restricted_destination").with("rule", "restricted_file_type"))
+        }
+        Some(None)
+            if names(filename).is_none_or(|names| {
+                names.iter().any(|name| {
+                    let last = name
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(['.', ' ']);
+                    !last.is_empty()
+                        && !last
+                            .rsplit_once('.')
+                            .is_some_and(|(_, ext)| !ext.is_empty())
+                })
+            }) =>
+        {
+            Err(refusal("file_type_unreadable"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn restricted(path: &str, folders: &KnownFolders) -> Result<String, (&'static str, String)> {
     let normalized = normalize(path).map_err(|rule| (rule, path.to_owned()))?;
     for folder in [&folders.windows, &folders.startup, &folders.common_startup] {
@@ -147,12 +215,7 @@ fn restricted(path: &str, folders: &KnownFolders) -> Result<String, (&'static st
     }
     let name = normalized.rsplit('\\').next().unwrap_or("");
     let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if [
-        "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "wsf", "hta", "lnk", "url", "scf", "exe", "com",
-        "scr", "pif", "msi", "reg",
-    ]
-    .contains(&ext)
-    {
+    if RESTRICTED_EXTENSIONS.contains(&ext) {
         return Err(("restricted_extension", normalized));
     }
     Ok(normalized)
@@ -186,15 +249,8 @@ pub fn decide(
     }
     let folders = folders.ok_or_else(|| refusal("known_folders_unavailable"))?;
     let names = names(&state.filename).ok_or_else(|| refusal("folder_unreadable"))?;
-    // A file-type filter can append an extension after this check.
     for name in names {
-        let n = name.replace('/', "\\");
-        let absolute = n.starts_with('\\') || (n.len() >= 2 && n.as_bytes()[1] == b':');
-        let path = if absolute {
-            n
-        } else {
-            format!("{}\\{}", state.folder, n)
-        };
+        let path = destination_path(&state.folder, name);
         if let Err((rule, normalized)) = restricted(&path, folders) {
             if rule == "known_folders_unavailable" {
                 return Err(refusal(rule));
@@ -209,16 +265,22 @@ pub fn decide(
 
 #[cfg(target_os = "windows")]
 pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefused> {
-    use windows::core::{BOOL, GUID};
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::core::{BOOL, GUID, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        OPEN_EXISTING, VOLUME_NAME_DOS,
+    };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
         FOLDERID_CommonStartup, FOLDERID_Startup, FOLDERID_Windows, SHGetKnownFolderPath,
         KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, GetParent, GetWindowTextW,
-        SendMessageTimeoutW, WindowFromPoint, GA_ROOT, SMTO_ABORTIFHUNG, WM_GETTEXT,
+        EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, GetParent, SendMessageTimeoutW,
+        WindowFromPoint, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, GA_ROOT,
+        SMTO_ABORTIFHUNG, WM_GETTEXT,
     };
 
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -252,6 +314,67 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         let value = ptr.to_string().ok();
         CoTaskMemFree(Some(ptr.0.cast()));
         value
+    }
+    unsafe fn resolve_directory(path: &str) -> Option<String> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .ok()?;
+        let mut buf = vec![0u16; 32768];
+        let len = GetFinalPathNameByHandleW(
+            handle,
+            &mut buf,
+            GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+        ) as usize;
+        let _ = CloseHandle(handle);
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        String::from_utf16(&buf[..len]).ok()
+    }
+    unsafe fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut result),
+        );
+        (ok.0 != 0).then_some(result as isize)
+    }
+    unsafe fn combo_item(hwnd: HWND, index: usize) -> Option<String> {
+        let len = usize::try_from(send(hwnd, CB_GETLBTEXTLEN, index, 0)?).ok()?;
+        if len >= 32767 {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let copied =
+            usize::try_from(send(hwnd, CB_GETLBTEXT, index, buf.as_mut_ptr() as isize)?).ok()?;
+        if copied > len {
+            return None;
+        }
+        String::from_utf16(&buf[..copied]).ok()
+    }
+    unsafe fn selected_filter(hwnd: HWND) -> Option<String> {
+        let index = usize::try_from(send(hwnd, CB_GETCURSEL, 0, 0)?).ok()?;
+        combo_item(hwnd, index)
+    }
+    unsafe fn looks_like_filter(hwnd: HWND) -> bool {
+        let count = send(hwnd, CB_GETCOUNT, 0, 0)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        (0..count.min(100))
+            .any(|i| combo_item(hwnd, i).is_some_and(|s| s.contains("(*.") && s.contains(')')))
     }
     unsafe fn path_in_label(label: &str) -> Option<&str> {
         label.char_indices().find_map(|(i, _)| {
@@ -337,12 +460,7 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             .iter()
             .filter(|&&w| class(w) == "ToolbarWindow32")
             .find_map(|&w| {
-                let mut buf = [0u16; 32768];
-                let n = GetWindowTextW(w, &mut buf).max(0) as usize;
-                if n == buf.len() - 1 {
-                    return None;
-                }
-                let label = String::from_utf16_lossy(&buf[..n]);
+                let label = text(w)?;
                 path_in_label(&label).map(str::to_owned)
             });
         let edit = children
@@ -365,7 +483,59 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                 startup,
                 common_startup,
             });
-        decide(&facts, state.as_ref(), folders.as_ref())
+        decide(&facts, state.as_ref(), folders.as_ref())?;
+        let state = state.as_ref().ok_or_else(|| refusal("folder_unreadable"))?;
+        let folders = folders
+            .as_ref()
+            .ok_or_else(|| refusal("known_folders_unavailable"))?;
+        let filter = children
+            .iter()
+            .copied()
+            .find(|&w| class(w) == "ComboBox" && GetDlgCtrlID(w) == 1136)
+            .or_else(|| {
+                children
+                    .iter()
+                    .copied()
+                    .find(|&w| class(w) == "ComboBox" && looks_like_filter(w))
+            });
+        // A filter control that cannot be identified may still append an
+        // extension, so it counts as unreadable.
+        let selected = filter.and_then(|w| selected_filter(w));
+        check_file_type(Some(selected.as_deref()), &state.filename)?;
+        let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
+        let resolved_folders = KnownFolders {
+            windows: resolve_known(&folders.windows)
+                .ok_or_else(|| refusal("known_folders_unavailable"))?,
+            startup: resolve_known(&folders.startup)
+                .ok_or_else(|| refusal("known_folders_unavailable"))?,
+            common_startup: resolve_known(&folders.common_startup)
+                .ok_or_else(|| refusal("known_folders_unavailable"))?,
+        };
+        for name in names(&state.filename).ok_or_else(|| refusal("folder_unreadable"))? {
+            let path = normalize(&destination_path(&state.folder, name))
+                .map_err(|_| refusal("folder_unreadable"))?;
+            let (parent, leaf) = path
+                .rsplit_once('\\')
+                .ok_or_else(|| refusal("folder_unreadable"))?;
+            let parent = if parent.len() == 2 && parent.ends_with(':') {
+                format!("{parent}\\")
+            } else {
+                parent.to_owned()
+            };
+            let resolved =
+                resolve_directory(&parent).ok_or_else(|| refusal("folder_unreadable"))?;
+            let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
+                refusal("restricted_destination")
+                    .with("path", path.clone())
+                    .with("rule", rule)
+            })?;
+            if let Err((rule, normalized)) = restricted(&resolved, &resolved_folders) {
+                return Err(refusal("restricted_destination")
+                    .with("path", normalized)
+                    .with("rule", rule));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -396,6 +566,47 @@ mod tests {
             }),
             Some(&folders()),
         )
+    }
+    #[test]
+    fn resolved_paths_strip_prefix_and_reject_network() {
+        assert_eq!(
+            final_path(r"\\?\C:\Users\u\Docs"),
+            Ok(r"c:\users\u\docs".into())
+        );
+        assert_eq!(
+            join_resolved_parent(r"\\?\C:\Users\u\Docs", "a.txt"),
+            Ok(r"c:\users\u\docs\a.txt".into())
+        );
+        assert_eq!(
+            final_path(r"\\?\UNC\srv\share"),
+            Err("network_or_device_path")
+        );
+        assert_eq!(
+            join_resolved_parent(r"\\?\C:\", "a.txt"),
+            Ok(r"c:\a.txt".into())
+        );
+        assert!(restricted(
+            &join_resolved_parent(r"\\?\C:\Windows", "a.txt").unwrap(),
+            &folders()
+        )
+        .is_err());
+    }
+    #[test]
+    fn selected_file_type_fails_closed() {
+        assert!(check_file_type(Some(Some("Programs (*.exe;*.com)")), "a.txt").is_err());
+        assert!(check_file_type(Some(Some("Text Documents (*.txt)")), "a").is_ok());
+        assert!(check_file_type(Some(Some("All Files (*.*)")), "a").is_ok());
+        assert_eq!(
+            check_file_type(Some(None), "a").unwrap_err().reason,
+            "file_type_unreadable"
+        );
+        assert!(check_file_type(Some(None), "a.txt").is_ok());
+        assert!(check_file_type(None, "a").is_ok());
+        assert!(check_file_type(Some(None), r#""a.txt" "b""#).is_err());
+        assert!(
+            check_file_type(Some(None), "").is_ok(),
+            "an empty name box commits nothing, so folder navigation stays possible"
+        );
     }
     #[test]
     fn destination_restrictions_cover_evasive_paths() {

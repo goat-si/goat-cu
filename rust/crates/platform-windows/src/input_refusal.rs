@@ -69,12 +69,23 @@ impl InputRefused {
         refusal.insert("code".into(), json!(self.code));
         refusal.insert("reason".into(), json!(self.reason));
         refusal.insert("message".into(), json!(self.message));
+        // Activation can emit assist input before a late check refuses: the
+        // action never started, but something was sent.
+        let assist_sent = self
+            .detail
+            .get("prepared_side_effects")
+            .and_then(Value::as_array)
+            .is_some_and(|effects| {
+                effects
+                    .iter()
+                    .any(|effect| effect == "activation_input_assist")
+            });
         ToolResult::error(self.message.clone()).with_structured(json!({
             "status": "refused",
             "code": self.code,
             "effect": "refused",
             "effect_started": false,
-            "nothing_sent": true,
+            "nothing_sent": !assist_sent,
             "refusal": Value::Object(refusal),
         }))
     }
@@ -132,5 +143,20 @@ mod tests {
             .unwrap();
         assert_eq!(structured["code"], WINDOW_OCCLUDED);
         assert!(refusal_from_error(&anyhow::anyhow!("plain")).is_none());
+    }
+
+    #[test]
+    fn assist_input_before_a_refusal_is_reported() {
+        let refused = InputRefused::new(WINDOW_OCCLUDED, "covered", "covered").with(
+            "prepared_side_effects",
+            json!(["activation_input_assist", "activation"]),
+        );
+        let structured = refused.tool_result().structured_content.unwrap();
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(structured["nothing_sent"], false);
+        let activation_only = InputRefused::new(WINDOW_OCCLUDED, "covered", "covered")
+            .with("prepared_side_effects", json!(["activation"]));
+        let structured = activation_only.tool_result().structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], true);
     }
 }

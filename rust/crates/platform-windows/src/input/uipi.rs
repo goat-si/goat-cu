@@ -69,8 +69,50 @@ pub fn decide(
     Ok(())
 }
 
-pub fn point_hits_target(target_root: u64, target_pid: u32, hit_root: u64, hit_pid: u32) -> bool {
-    (target_root != 0 && target_root == hit_root) || (target_pid != 0 && target_pid == hit_pid)
+/// Whether a synthesized click at a point reaches the intended window. The
+/// hit is the top-level window a real click would reach there. Another
+/// top-level window of the same process (its menus, popups, tooltips) counts
+/// as the target, except a dialog: a file dialog or message box covering the
+/// point has its own checks, which ran for the target and not for it.
+pub fn point_hits_target(
+    target_root: u64,
+    target_pid: u32,
+    hit_root: u64,
+    hit_pid: u32,
+    hit_is_dialog: bool,
+) -> bool {
+    if target_root != 0 && target_root == hit_root {
+        return true;
+    }
+    target_pid != 0 && target_pid == hit_pid && !hit_is_dialog
+}
+
+/// The top-level window a real click at a screen point reaches: hidden and
+/// click-through windows (the Driver's own cursor overlay among them) are
+/// skipped the way the system skips them for mouse input.
+#[cfg(target_os = "windows")]
+pub fn click_recipient(x: i32, y: i32) -> (u64, u32, bool) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChildWindowFromPointEx, GetClassNameW, GetDesktopWindow, GetWindowThreadProcessId,
+        CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+    };
+    unsafe {
+        let root = ChildWindowFromPointEx(
+            GetDesktopWindow(),
+            POINT { x, y },
+            CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT,
+        );
+        if root.0.is_null() {
+            return (0, 0, false);
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(root, &mut class).max(0) as usize;
+        let is_dialog = String::from_utf16_lossy(&class[..n]) == "#32770";
+        (root.0 as u64, pid, is_dialog)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -274,9 +316,20 @@ mod tests {
     }
     #[test]
     fn hit_test_accepts_only_target_root_or_process() {
-        assert!(point_hits_target(1, 2, 1, 3));
-        assert!(point_hits_target(1, 2, 4, 2));
-        assert!(!point_hits_target(1, 2, 4, 3));
-        assert!(!point_hits_target(0, 0, 0, 0));
+        assert!(point_hits_target(1, 2, 1, 3, false));
+        assert!(
+            point_hits_target(1, 2, 1, 2, true),
+            "the target itself may be a dialog"
+        );
+        assert!(
+            point_hits_target(1, 2, 4, 2, false),
+            "a popup of the target's process"
+        );
+        assert!(
+            !point_hits_target(1, 2, 4, 2, true),
+            "a dialog of the same process covering the point"
+        );
+        assert!(!point_hits_target(1, 2, 4, 3, false));
+        assert!(!point_hits_target(0, 0, 0, 0, false));
     }
 }

@@ -598,23 +598,13 @@ impl Tool for ClickTool {
             // Resolve the application window before moving the agent cursor.
             // WindowFromPoint can return a transparent layered overlay, and the
             // cursor overlay is about to occupy this exact screen point.
-            let root = unsafe {
-                use windows::Win32::Foundation::POINT;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    GetAncestor, WindowFromPoint, GA_ROOT,
-                };
-                let target = WindowFromPoint(POINT { x: sx, y: sy });
-                if target.0.is_null() {
-                    return ToolResult::error(format!("No window under screen point ({sx},{sy})."));
-                }
-                let root = GetAncestor(target, GA_ROOT);
-                if root.0.is_null() {
-                    target
-                } else {
-                    root
-                }
-            };
-            let hwnd_u = root.0 as u64;
+            // The same lookup the send step repeats after the glide: the
+            // top-level window a real click reaches, skipping click-through
+            // windows such as this overlay.
+            let (hwnd_u, _, _) = crate::input::uipi::click_recipient(sx, sy);
+            if hwnd_u == 0 {
+                return ToolResult::error(format!("No window under screen point ({sx},{sy})."));
+            }
             if let Err(refusal) = crate::input_preflight::check(
                 &args,
                 hwnd_u,
