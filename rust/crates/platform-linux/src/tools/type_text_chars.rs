@@ -99,6 +99,17 @@ impl Tool for TypeTextCharsTool {
         {
             return refusal;
         }
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel_for_window(
+            "type_text_chars",
+            pid,
+            xid,
+            crate::save_panel::Intent::Type { text: text.clone() },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
         let result = spawn_blocking_bounded(
             "type_text_chars",
             paced_typing_budget(text_len, delay_ms),

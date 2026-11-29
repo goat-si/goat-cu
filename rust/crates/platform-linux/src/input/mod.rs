@@ -3623,6 +3623,7 @@ fn connect_x11_for_input() -> Result<(RustConnection, usize)> {
     if let Some(reason) = crate::wayland::wayland_input_unavailable_reason() {
         bail!("{reason}");
     }
+    held_journal::ensure_startup_sweep();
     let (conn, screen) = RustConnection::connect(None).map_err(|e| {
         anyhow!(
             "cannot inject input: X11 connection failed (DISPLAY={:?}): {e}",
@@ -3694,9 +3695,24 @@ impl Delivered {
         result
     }
 
-    /// The server took every release: nothing is owed after abandon.
-    fn confirmed(&mut self) {
+    /// Forget every press, returning the ones still marked held as (key,
+    /// code), latest first.
+    fn take_held(&mut self) -> Vec<(bool, u8)> {
+        let held = self
+            .0
+            .iter()
+            .rev()
+            .filter(|press| press.2)
+            .map(|&(release, detail, _)| (release == KEY_RELEASE_EVENT, detail))
+            .collect();
         self.0.clear();
+        held
+    }
+
+    /// The server took every release: nothing is owed after abandon, and
+    /// nothing this call pressed stays in the held-input journal.
+    fn confirmed(&mut self) {
+        held_journal::note_xtest_releases(self.take_held());
     }
 }
 
@@ -4156,7 +4172,11 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         .and_then(|s| s.iter().copied().find(|&k| k != 0))
         .unwrap_or(50);
     let client = RefCell::new(TextClient::new(&conn, None));
-    type_text_in_spare_batches(
+    // Releases the server has been sent but has not yet been seen to process
+    // (a flush only writes them): they leave the held-input journal at the
+    // next round trip, so a crash in between still leaves them recoverable.
+    let unsettled = RefCell::new(Vec::new());
+    let typed = type_text_in_spare_batches(
         text,
         &mapping,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
@@ -4179,21 +4199,27 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
             }
             conn.flush()?;
             client.borrow_mut().borrowed.mark_sent(keycode);
-            delivered.confirmed();
+            unsettled.borrow_mut().extend(delivered.take_held());
             pause_unless_zero(pacing.gap());
             sent.set(sent.get() + 1);
             if pacing.batch_boundary(sent.get()) {
                 // Bound what the server and client have queued before sending more.
                 conn.get_input_focus()?.reply()?;
+                held_journal::note_xtest_releases(unsettled.borrow_mut().drain(..));
             }
             Ok(())
         },
         || client.borrow_mut().release(),
-    )?;
+    );
     // Round-trip so the server delivers the final character's key events before
     // this short-lived connection drops (see send_key_xtest — keyboard XTEST
     // events queued on a connection that closes immediately can be lost).
-    let _ = conn.get_input_focus()?.reply();
+    let settled = conn.get_input_focus().map(|cookie| cookie.reply().is_ok());
+    if matches!(settled, Ok(true)) {
+        held_journal::note_xtest_releases(unsettled.into_inner());
+    }
+    typed?;
+    settled?;
     Ok(())
 }
 
@@ -4286,7 +4312,6 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
     }
     conn.flush()?;
-    delivered.confirmed();
 
     // Round-trip so the server actually PROCESSES (delivers) the injected XTEST
     // key events before this function returns and drops its short-lived
@@ -4297,7 +4322,11 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     // deliver when the connection stays alive but vanish from this short-lived
     // one — pointer events (send_click_xtest_desktop) survive, keyboard events do
     // not. Unconditional (previously only ran for spare-keycode remaps).
-    let _ = conn.get_input_focus()?.reply();
+    // Only once the server has processed the releases do they leave the
+    // held-input journal.
+    if conn.get_input_focus()?.reply().is_ok() {
+        delivered.confirmed();
+    }
     if !guards.is_empty() {
         // Spare-keycode remap: give the target a beat to translate the events
         // under the temporary mapping before the guards restore it on drop.
@@ -4739,6 +4768,56 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn confirming_the_releases_leaves_nothing_in_the_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = held_journal::Journal::at(temp.path().join("journal"));
+        let display = Some(":99");
+        let mut delivered = Delivered::default();
+        // Shift and a letter typed, a click, and a wheel notch.
+        for (kind, code) in [
+            (KEY_PRESS_EVENT, 50),
+            (KEY_PRESS_EVENT, 38),
+            (BUTTON_PRESS_EVENT, 1),
+            (BUTTON_PRESS_EVENT, 4),
+        ] {
+            delivered
+                .press(kind, code, || Ok::<_, x11rb::errors::ConnectionError>(()))
+                .unwrap();
+            if let Some(held) = held_journal::xtest_held(kind == KEY_PRESS_EVENT, code) {
+                journal
+                    .record_press(held_journal::Backend::Xtest, display, held)
+                    .unwrap();
+            }
+        }
+        // The button went up through `released`; the keys by raw requests.
+        delivered.released(BUTTON_RELEASE_EVENT, 1);
+        journal
+            .record_release(
+                held_journal::Backend::Xtest,
+                display,
+                held_journal::Held::Button(1),
+            )
+            .unwrap();
+        let released: Vec<_> = delivered
+            .take_held()
+            .into_iter()
+            .filter_map(|(key, code)| held_journal::xtest_held(key, code))
+            .collect();
+        journal
+            .record_releases(held_journal::Backend::Xtest, display, &released)
+            .unwrap();
+        let left = journal.with_locked(|state| state.entries.clone()).unwrap();
+        assert!(left.is_empty(), "leaked into the journal: {left:?}");
+        assert!(delivered.take_held().is_empty());
+    }
+
+    #[test]
+    fn the_startup_sweep_runs_before_the_first_send() {
+        let swept_first = action::admit(held_journal::startup_sweep_ran).unwrap();
+        assert!(swept_first, "input went out before the held-input sweep");
+    }
 
     #[test]
     fn an_x11_send_past_its_action_is_refused_before_it_is_queued() {

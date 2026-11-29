@@ -168,10 +168,11 @@ pub fn checked_length(length: usize) -> Result<i32, Reason> {
 }
 pub fn text_units(text: &str, toolkit: Toolkit) -> Result<i32, Reason> {
     let length = match toolkit {
-        // Gecko exposes AT-SPI through the ATK bridge like GTK, and its
-        // editable-text insert converts the UTF-8 argument using the given
-        // length as a byte count, so both take the UTF-8 byte length.
-        Toolkit::Gtk | Toolkit::Gecko => text.len(),
+        Toolkit::Gtk => text.len(),
+        // Gecko answers EditableText InsertText and SetTextContents with
+        // true whether or not the text landed, so an acknowledgement proves
+        // nothing: its fields take the keyboard route instead.
+        Toolkit::Gecko => return Err(Reason::Unsupported),
         Toolkit::Qt => text.encode_utf16().count(),
         Toolkit::Unknown if text.is_ascii() => text.len(),
         Toolkit::Unknown => return Err(Reason::UnsupportedUnits),
@@ -256,9 +257,10 @@ pub fn replace_route(
 ) -> TextWriteOutcome {
     // Check any representable insert length before the first mutator; unknown non-ASCII
     // can still be handled by SetTextContents, but cannot use the delete/insert fallback.
+    // A toolkit whose acknowledgement proves nothing gets no mutator at all.
     let units = text_units(text, toolkit);
-    if units == Err(Reason::LengthOverflow) {
-        return no(Reason::LengthOverflow);
+    if let Err(reason @ (Reason::LengthOverflow | Reason::Unsupported)) = units {
+        return no(reason);
     }
     match dispatch(gate, ledger, || ops.set_text(text)) {
         Ok(Ok(MutationResult::Acknowledged)) => return commit(ops, text, units.ok(), gate, ledger),
@@ -448,9 +450,45 @@ mod tests {
         assert_eq!(text_units("é😀", Toolkit::Qt), Ok(3));
         assert!(text_units("é😀", Toolkit::Unknown).is_err());
         assert_eq!(text_units("abc", Toolkit::Unknown), Ok(3));
-        assert_eq!(text_units("abc", Toolkit::Gecko), Ok(3));
-        assert_eq!(text_units("é😀", Toolkit::Gecko), Ok(6));
+        assert_eq!(text_units("abc", Toolkit::Gecko), Err(Reason::Unsupported));
+        assert_eq!(text_units("é😀", Toolkit::Gecko), Err(Reason::Unsupported));
         assert!(checked_length(i32::MAX as usize + 1).is_err());
+    }
+    #[test]
+    fn gecko_editable_text_is_never_dispatched() {
+        // Gecko answers InsertText and SetTextContents with true whether or
+        // not the text landed, so neither route may send it a mutator.
+        type Route =
+            fn(&mut Fake, &str, Toolkit, &DispatchGate, &DispatchLedger) -> TextWriteOutcome;
+        let routes: [Route; 2] = [
+            |f, t, k, g, l| insert_route(f, t, k, g, l),
+            |f, t, k, g, l| replace_route(f, t, k, g, l),
+        ];
+        for route in routes {
+            let mut fake = Fake::default();
+            let ledger = DispatchLedger::default();
+            let out = route(
+                &mut fake,
+                "hello",
+                Toolkit::Gecko,
+                &DispatchGate::default(),
+                &ledger,
+            );
+            assert_eq!(
+                out,
+                TextWriteOutcome::NothingWritten {
+                    reason: Reason::Unsupported
+                }
+            );
+            assert!(
+                !fake
+                    .calls
+                    .iter()
+                    .any(|call| ["set", "insert", "delete", "commit"].contains(call)),
+                "{:?}",
+                fake.calls
+            );
+        }
     }
     #[test]
     fn toolkit_names_classify_case_insensitively() {

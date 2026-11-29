@@ -266,6 +266,18 @@ impl Journal {
         display: Option<&str>,
         held: Held,
     ) -> Result<()> {
+        self.record_releases(backend, display, &[held])
+    }
+    /// Forget every key and button in `held` in one journal write.
+    pub fn record_releases(
+        &self,
+        backend: Backend,
+        display: Option<&str>,
+        held: &[Held],
+    ) -> Result<()> {
+        if held.is_empty() {
+            return Ok(());
+        }
         let (pid, start_ticks) = Self::identity()?;
         self.with_locked(|s| {
             for e in &mut s.entries {
@@ -274,11 +286,13 @@ impl Journal {
                     && e.backend == backend
                     && e.display.as_deref() == display
                 {
-                    let (list, code) = match held {
-                        Held::Key(c) => (&mut e.keys, c),
-                        Held::Button(c) => (&mut e.buttons, c),
-                    };
-                    list.retain(|&c| c != code);
+                    for held in held {
+                        let (list, code) = match *held {
+                            Held::Key(c) => (&mut e.keys, c),
+                            Held::Button(c) => (&mut e.buttons, c),
+                        };
+                        list.retain(|&c| c != code);
+                    }
                 }
             }
             s.entries.retain(|e| {
@@ -383,11 +397,14 @@ fn global() -> Option<&'static Journal> {
         .as_ref()
 }
 
-/// Record one press or release. Best effort: input never waits on or fails
-/// because of the journal, which only helps a later start recover from a
-/// crash. The first failure is logged.
-fn note(backend: Backend, press: bool, held: Held) {
+/// Record one press, or the release of everything in `held` at once. Best
+/// effort: input never waits on or fails because of the journal, which only
+/// helps a later start recover from a crash. The first failure is logged.
+fn note(backend: Backend, press: bool, held: &[Held]) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if held.is_empty() {
+        return;
+    }
     let Some(journal) = global() else {
         return;
     };
@@ -396,9 +413,10 @@ fn note(backend: Backend, press: bool, held: Held) {
         Backend::Libei => None,
     };
     let result = if press {
-        journal.record_press(backend, display.as_deref(), held)
+        held.iter()
+            .try_for_each(|&held| journal.record_press(backend, display.as_deref(), held))
     } else {
-        journal.record_release(backend, display.as_deref(), held)
+        journal.record_releases(backend, display.as_deref(), held)
     };
     if let Err(error) = result {
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -407,23 +425,33 @@ fn note(backend: Backend, press: bool, held: Held) {
     }
 }
 
-/// An XTest key (`key`) or button press or release went to the X server.
-/// Wheel and side buttons (4 and up) are released in the same breath as
-/// they are pressed, so only keys and buttons 1 to 3 are recorded.
-pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
-    if !key && !(1..=3).contains(&code) {
-        return;
-    }
+/// What the journal records for an XTest key (`key`) or button. Wheel and
+/// side buttons (4 and up) are released in the same breath as they are
+/// pressed, so only keys and buttons 1 to 3 are recorded.
+pub(crate) fn xtest_held(key: bool, code: u8) -> Option<Held> {
     let code = u32::from(code);
-    note(
-        Backend::Xtest,
-        press,
-        if key {
-            Held::Key(code)
-        } else {
-            Held::Button(code)
-        },
-    );
+    if key {
+        Some(Held::Key(code))
+    } else {
+        (1..=3).contains(&code).then_some(Held::Button(code))
+    }
+}
+
+/// An XTest key (`key`) or button press or release went to the X server.
+pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
+    if let Some(held) = xtest_held(key, code) {
+        note(Backend::Xtest, press, &[held]);
+    }
+}
+
+/// The X server took the releases of these XTest keys (`true`) and buttons;
+/// they are forgotten in one journal write.
+pub(crate) fn note_xtest_releases(released: impl IntoIterator<Item = (bool, u8)>) {
+    let held: Vec<Held> = released
+        .into_iter()
+        .filter_map(|(key, code)| xtest_held(key, code))
+        .collect();
+    note(Backend::Xtest, false, &held);
 }
 
 /// A libei key or button press or release went to the EIS server.
@@ -432,11 +460,11 @@ pub(crate) fn note_libei(press: bool, key: bool, code: u32) {
     note(
         Backend::Libei,
         press,
-        if key {
+        &[if key {
             Held::Key(code)
         } else {
             Held::Button(code)
-        },
+        }],
     );
 }
 
@@ -483,9 +511,29 @@ fn release_xtest(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+static STARTUP_SWEEP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Run [`sweep_at_startup`] once per process. Every route that sends input
+/// calls this before its first event, so a process that never started the
+/// standalone daemon (an embedded or in-process registry) still recovers
+/// what a driver that died left held. It must run before this process
+/// presses anything: the sweep keeps only keys a live entry holds, and a
+/// press this process sent but has not journaled yet would be released.
+/// Commands that only list or describe tools send no input and never get here.
+pub fn ensure_startup_sweep() {
+    STARTUP_SWEEP.get_or_init(|| {
+        sweep_at_startup();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn startup_sweep_ran() -> bool {
+    STARTUP_SWEEP.get().is_some()
+}
+
 /// Startup recovery: release what drivers that died left held, and forget
 /// them. Cheap when there is no journal. Entries whose release failed stay
-/// for the next start.
+/// for the next start. Prefer [`ensure_startup_sweep`], which runs it once.
 pub fn sweep_at_startup() -> Option<SweepReport> {
     let journal = global()?.clone().with_lock_budget(SWEEP_LOCK_BUDGET);
     if !journal.dir.join(JOURNAL_FILE).exists() {

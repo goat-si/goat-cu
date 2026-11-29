@@ -162,6 +162,21 @@ impl Tool for SetValueTool {
                     .with_structured(json!({ "code": "invalid_arguments" }))
             }
         };
+        // A value written into a file chooser's name field is checked as if
+        // typed, before anything resolves, focuses or writes.
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "set_value",
+            pid,
+            args.opt_u64("window_id"),
+            crate::save_panel::Intent::Type {
+                text: value.clone(),
+            },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,

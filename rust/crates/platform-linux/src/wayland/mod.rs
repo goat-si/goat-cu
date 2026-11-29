@@ -371,6 +371,13 @@ fn identity_for(id: u64) -> Option<ToplevelIdentity> {
 
 fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1> {
     if let Some(identity) = identity_for(id) {
+        // An ext id names one toplevel; a wlroots handle is only found for
+        // it by title and app id, so anything but exactly one match acts on
+        // no window rather than on a different one.
+        if ext_toplevel::is_ext_window_id(id) {
+            let protocol_id = unique_toplevel(state.toplevels.iter(), &identity)?;
+            return state.handles.get(&protocol_id).cloned();
+        }
         let by_title = state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
             (!identity.title.is_empty() && toplevel.title == identity.title)
                 .then(|| state.handles.get(protocol_id).cloned())
@@ -387,6 +394,21 @@ fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1
 
     let protocol_id = u32::try_from(id).ok()?;
     state.handles.get(&protocol_id).cloned()
+}
+
+/// The one open toplevel whose title and app id both match `identity`.
+fn unique_toplevel<'a>(
+    toplevels: impl Iterator<Item = (&'a u32, &'a Toplevel)>,
+    identity: &ToplevelIdentity,
+) -> Option<u32> {
+    if identity.title.is_empty() && identity.app_id.is_empty() {
+        return None;
+    }
+    let mut matches = toplevels.filter(|(_, toplevel)| {
+        !toplevel.closed && toplevel.title == identity.title && toplevel.app_id == identity.app_id
+    });
+    let (protocol_id, _) = matches.next()?;
+    matches.next().is_none().then_some(*protocol_id)
 }
 
 /// Per-capture in-flight state populated by the screencopy frame Dispatch.
@@ -4493,22 +4515,23 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
         if let Some(ws) = kwin_helper::list_window_infos() {
             return listed_windows(apply_pid_filter(ws, filter_pid));
         }
-        // Prefer the richer wlroots protocol when no trusted KWin helper is available.
-        // only consulted when wlroots yields no windows (including when its
-        // manager global is absent).
-        let native = match list_windows() {
-            Ok(ws) if !ws.is_empty() => Ok(enrich_native_windows(
-                ws,
-                wayland_atspi_windows(filter_pid),
-                is_inject_mode(),
-            )),
-            Ok(_) => ext_toplevel::list_windows(),
-            Err(wlr_error) => ext_toplevel::list_windows().map_err(|ext_error| {
-                anyhow::anyhow!(
-                    "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
-                )
-            }),
-        };
+        let native = native_window_list(
+            std::env::var_os("SWAYSOCK").is_some(),
+            ext_toplevel::list_windows,
+            || {
+                list_windows().map(|ws| {
+                    if ws.is_empty() {
+                        ws
+                    } else {
+                        enrich_native_windows(
+                            ws,
+                            wayland_atspi_windows(filter_pid),
+                            is_inject_mode(),
+                        )
+                    }
+                })
+            },
+        );
         match native {
             Ok(ws) if !ws.is_empty() => {
                 if let Some(pid) = filter_pid {
@@ -4575,6 +4598,68 @@ pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
         }
     }
     listed_windows(ws)
+}
+
+/// The native foreign-toplevel window list, from `ext` (the staging
+/// `ext_foreign_toplevel_list_v1`) or `wlr` (`zwlr_foreign_toplevel_manager_v1`).
+///
+/// An ext id names one toplevel across connections and is what per-toplevel
+/// ext capture takes, while a wlroots handle id only lives as long as one
+/// connection. So the ext list comes first wherever it lists windows; the
+/// other list is consulted when the first is empty or absent. Under Sway
+/// (`sway_ipc`) the wlroots list carries Sway's own container ids, which
+/// every Sway route (focus, raise, frame, ownership) resolves, so it stays
+/// first there.
+fn native_window_list(
+    sway_ipc: bool,
+    ext: impl FnOnce() -> anyhow::Result<Vec<WindowInfo>>,
+    wlr: impl FnOnce() -> anyhow::Result<Vec<WindowInfo>>,
+) -> anyhow::Result<Vec<WindowInfo>> {
+    let prefer_ext = !sway_ipc;
+    let mut ext = Some(ext);
+    let mut ext_result = None;
+    if prefer_ext {
+        match ext.take().map(|list| list()) {
+            Some(Ok(ws)) if !ws.is_empty() => return Ok(remember_ext_identities(ws)),
+            other => ext_result = other,
+        }
+    }
+    let wlr_error = match wlr() {
+        Ok(ws) if !ws.is_empty() => return Ok(ws),
+        Ok(_) => None,
+        Err(error) => Some(error),
+    };
+    let ext_result = match (ext_result, ext) {
+        (Some(result), _) => result,
+        (None, Some(list)) => list().map(remember_ext_identities),
+        (None, None) => Ok(Vec::new()),
+    };
+    match (wlr_error, ext_result) {
+        (Some(wlr_error), Err(ext_error)) => Err(anyhow::anyhow!(
+            "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
+        )),
+        (_, result) => result,
+    }
+}
+
+/// Remember the title and app id behind each ext id, so routes that act
+/// through a wlroots handle can still find the toplevel an ext id names.
+fn remember_ext_identities(windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    for window in windows
+        .iter()
+        .filter(|window| ext_toplevel::is_ext_window_id(window.xid))
+    {
+        remember_identity(
+            window.xid,
+            &Toplevel {
+                title: window.title.clone(),
+                app_id: window.app_name.clone(),
+                closed: false,
+                activated: false,
+            },
+        );
+    }
+    windows
 }
 
 fn merge_atspi_windows(
@@ -4798,6 +4883,103 @@ const _BTN_LEFT_ALIAS: u32 = BTN_LEFT;
 #[cfg(test)]
 mod generic_window_route_tests {
     use super::{generic_window_route, ExtInterfaceProbe, GenericWindowRoute, WindowRouteFacts};
+
+    fn window(xid: u64, title: &str) -> crate::x11::WindowInfo {
+        crate::x11::WindowInfo {
+            xid,
+            pid: Some(42),
+            app_name: "app".to_owned(),
+            title: title.to_owned(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    #[test]
+    fn an_ext_id_reaches_a_wlroots_handle_only_through_one_exact_match() {
+        use super::{unique_toplevel, Toplevel, ToplevelIdentity};
+        let toplevel = |title: &str, app_id: &str| Toplevel {
+            title: title.to_owned(),
+            app_id: app_id.to_owned(),
+            closed: false,
+            activated: false,
+        };
+        let identity = ToplevelIdentity {
+            title: "Notes".to_owned(),
+            app_id: "editor".to_owned(),
+        };
+        let one: std::collections::HashMap<u32, Toplevel> = [
+            (1, toplevel("Notes", "editor")),
+            (2, toplevel("Notes", "viewer")),
+            (3, toplevel("Other", "editor")),
+        ]
+        .into();
+        assert_eq!(unique_toplevel(one.iter(), &identity), Some(1));
+        // Two windows with the same title and app id: act on neither.
+        let two: std::collections::HashMap<u32, Toplevel> = [
+            (1, toplevel("Notes", "editor")),
+            (2, toplevel("Notes", "editor")),
+        ]
+        .into();
+        assert_eq!(unique_toplevel(two.iter(), &identity), None);
+        let none: std::collections::HashMap<u32, Toplevel> =
+            [(3, toplevel("Other", "editor"))].into();
+        assert_eq!(unique_toplevel(none.iter(), &identity), None);
+    }
+
+    #[test]
+    fn the_ext_list_comes_first_so_its_toplevels_take_ext_capture() {
+        use super::{ext_toplevel::is_ext_window_id, identity_for, native_window_list};
+        let ext_id = 0xF000_0123_u64;
+        let ext = || Ok(vec![window(ext_id, "ext-listed")]);
+        let wlr = || Ok(vec![window(7, "ext-listed")]);
+
+        // Both protocols advertised on a wlroots compositor (labwc).
+        let listed = native_window_list(false, ext, wlr).unwrap();
+        assert_eq!(listed[0].xid, ext_id);
+        let facts = |kwin_session| WindowRouteFacts {
+            ext_window_id: is_ext_window_id(listed[0].xid),
+            kwin_session,
+            ext_toplevel_capture: true,
+        };
+        assert_eq!(
+            generic_window_route(facts(false)),
+            GenericWindowRoute::ExtToplevelCopy
+        );
+        // KWin stays on its fail-closed route even with an ext id.
+        assert_eq!(
+            generic_window_route(facts(true)),
+            GenericWindowRoute::AttestedCrop
+        );
+        // A wlroots handle can still be matched to the ext id.
+        assert_eq!(identity_for(ext_id).unwrap().title, "ext-listed");
+
+        // Sway's container ids stay first under Sway.
+        assert_eq!(native_window_list(true, ext, wlr).unwrap()[0].xid, 7);
+        assert_eq!(
+            native_window_list(true, ext, || Ok(Vec::new())).unwrap()[0].xid,
+            ext_id
+        );
+        // An empty or absent ext list falls back to wlroots.
+        assert_eq!(
+            native_window_list(false, || Ok(Vec::new()), wlr).unwrap()[0].xid,
+            7
+        );
+        assert_eq!(
+            native_window_list(false, || Err(anyhow::anyhow!("absent")), wlr).unwrap()[0].xid,
+            7
+        );
+        assert!(native_window_list(
+            false,
+            || Err(anyhow::anyhow!("no ext")),
+            || Err(anyhow::anyhow!("no wlr"))
+        )
+        .is_err());
+    }
 
     const EXT: WindowRouteFacts = WindowRouteFacts {
         ext_window_id: true,

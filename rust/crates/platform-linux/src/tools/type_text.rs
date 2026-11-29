@@ -726,10 +726,10 @@ impl Tool for TypeTextTool {
                 return refusal;
             }
         }
-        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel_for_window(
             "type_text",
             pid,
-            Some(xid),
+            xid,
             crate::save_panel::Intent::Type { text: text.clone() },
             None,
         )

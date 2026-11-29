@@ -26,8 +26,8 @@
 //!
 //! Limits: a Qt dialog in another language is recognized only through the
 //! portal or the accessible role. Without X11 window facts (native Wayland),
-//! a process's secondary window whose tree cannot be read in full is taken
-//! as not a chooser.
+//! nothing rules a process's secondary window out as a chooser, so one whose
+//! tree cannot be read in full refuses a commit as `chooser_unverified`.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -149,10 +149,27 @@ fn restricted(path: &Path, ctx: &PathContext) -> bool {
         ".xsessionrc",
         ".pam_environment",
         ".config/fish/config.fish",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".git/hooks",
+        ".git/config",
     ];
     !allowed
         || runtime.as_ref().is_some_and(|p| path.starts_with(p))
         || (ctx.home.is_absolute() && sensitive.iter().any(|p| path.starts_with(home.join(p))))
+        || git_internal(path)
+}
+
+/// Whether `path` is inside any repository's `.git/hooks` or is (or is
+/// under) its `.git/config`: either runs code the next time git runs there.
+fn git_internal(path: &Path) -> bool {
+    let parts: Vec<_> = path.components().collect();
+    parts.windows(2).any(|pair| {
+        pair[0] == Component::Normal(".git".as_ref())
+            && (pair[1] == Component::Normal("hooks".as_ref())
+                || pair[1] == Component::Normal("config".as_ref()))
+    })
 }
 
 fn executable_extension(path: &Path) -> bool {
@@ -592,6 +609,28 @@ pub(crate) fn walk_left_open(likely_or_dialog: bool, walk_complete: bool) -> boo
     likely_or_dialog && !walk_complete
 }
 
+/// Whether a walked candidate's unfinished walk leaves the question open
+/// (see [`walk_left_open`]).
+pub(crate) fn unfinished_walk_counts(likely_or_dialog: bool, x11_facts: bool) -> bool {
+    // Without X11 facts nothing rules a walked window out as a chooser.
+    likely_or_dialog || !x11_facts
+}
+
+/// A process's main window among `(id, width, height)`: its largest. With
+/// any size unknown the main window cannot be told apart, so there is none.
+pub(crate) fn main_window(sizes: &[(u64, u32, u32)]) -> Option<u64> {
+    if sizes
+        .iter()
+        .any(|&(_, width, height)| width == 0 || height == 0)
+    {
+        return None;
+    }
+    sizes
+        .iter()
+        .max_by_key(|&&(_, width, height)| u64::from(width) * u64::from(height))
+        .map(|&(id, _, _)| id)
+}
+
 /// The name of the chooser button at `bounds` (an element-token click knows
 /// its frame but not its label).
 fn button_named_at(state: &ChooserState, bounds: Frame) -> Option<String> {
@@ -788,10 +827,12 @@ mod live {
             .collect();
         let wayland = crate::wayland::is_wayland();
         let portal = portal_owner(pid);
-        let largest = windows
-            .iter()
-            .max_by_key(|window| u64::from(window.width) * u64::from(window.height))
-            .map(|window| window.xid);
+        let largest = main_window(
+            &windows
+                .iter()
+                .map(|window| (window.xid, window.width, window.height))
+                .collect::<Vec<_>>(),
+        );
         let mut candidates = Vec::new();
         for window in &windows {
             let facts = if wayland {
@@ -815,22 +856,27 @@ mod live {
                 // A walk that cannot finish leaves the question open for a
                 // likely chooser and for any X11 dialog: a chooser with a
                 // long file list can outgrow the walk before its labels.
-                // Without X11 facts a secondary window may be any large
-                // window (a second browser window), so it does not count.
-                candidates.push((window.xid, signals, strong || dialog));
+                // Without X11 facts a secondary window could be a chooser
+                // just as well, so its unfinished walk counts too.
+                candidates.push((
+                    window.xid,
+                    signals,
+                    strong || dialog,
+                    unfinished_walk_counts(strong || dialog, facts.is_some()),
+                ));
             }
         }
         // The named window first, then the likely choosers.
-        candidates.sort_by_key(|(xid, _, strong)| (Some(*xid) != window_id, !*strong));
+        candidates.sort_by_key(|(xid, _, strong, _)| (Some(*xid) != window_id, !*strong));
         let mut inconclusive = None;
-        for (xid, signals, strong) in candidates.into_iter().take(MAX_CANDIDATES) {
+        for (xid, signals, _, counts) in candidates.into_iter().take(MAX_CANDIDATES) {
             let walked = walk(pid, xid);
             let complete = walked.as_ref().is_some_and(|(_, complete)| *complete);
             let nodes = walked.map(|(nodes, _)| nodes).unwrap_or_default();
             if let Some(state) = read_chooser(&nodes, &signals) {
                 return Discovery::Found(xid, state);
             }
-            if walk_left_open(strong, complete) {
+            if walk_left_open(counts, complete) {
                 inconclusive.get_or_insert(xid);
             }
         }
@@ -985,6 +1031,42 @@ pub(crate) async fn refuse_if_save_panel(
             .map(|restriction| refusal(tool, pid, window_id, &restriction));
     }
     live::gate(tool, pid, window_id, intent, element_bounds).await
+}
+
+/// [`refuse_if_save_panel`] for input to `window_id` whose owner may be
+/// unknown (`pid` 0): the window's owner is looked up, and when none is
+/// found, input a chooser would check is refused as unverified rather than
+/// searched for under no process at all.
+#[cfg(target_os = "linux")]
+pub(crate) async fn refuse_if_save_panel_for_window(
+    tool: &str,
+    pid: u32,
+    window_id: u64,
+    intent: Intent,
+    element_bounds: Option<Frame>,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    let mut pid = pid;
+    if pid == 0 && classify(&intent) != Verdict::Allow {
+        pid = tokio::task::spawn_blocking(move || {
+            crate::wayland::list_windows_dispatch(None)
+                .into_iter()
+                .find(|window| window.xid == window_id)
+                .and_then(|window| window.pid)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+        if pid == 0 {
+            return Some(refusal(
+                tool,
+                0,
+                Some(window_id),
+                &Restriction::ChooserUnverified,
+            ));
+        }
+    }
+    refuse_if_save_panel(tool, pid, Some(window_id), intent, element_bounds).await
 }
 
 /// [`refuse_if_save_panel`] for screen-absolute pointer input: the topmost
@@ -1512,6 +1594,14 @@ mod tool_tests {
                 json!({"scope": "desktop", "text": "/etc/cron.d/job\n"}),
             ),
             (
+                "type_text_chars",
+                json!({"pid": pid, "window_id": 1, "text": "/etc/cron.d/job\n"}),
+            ),
+            (
+                "set_value",
+                json!({"pid": pid, "window_id": 1, "value": "/etc/cron.d/job"}),
+            ),
+            (
                 "press_key",
                 json!({"pid": pid, "window_id": 1, "key": "Return"}),
             ),
@@ -1550,6 +1640,24 @@ mod tool_tests {
         }
         target.kill().unwrap();
         target.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn typing_a_path_into_a_window_with_no_known_owner_is_refused() {
+        let registry = crate::tools::build_registry(false);
+        // type_text_chars is routed to type_text; both names are checked.
+        for tool in ["type_text", "type_text_chars"] {
+            let result = registry
+                .invoke(tool, json!({"window_id": 1, "text": "/etc/cron.d/job\n"}))
+                .await;
+            let structured = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(
+                structured["refusal"]["code"], SAVE_PANEL_RESTRICTED,
+                "{tool}: {result:?}"
+            );
+            assert_eq!(structured["refusal"]["reason"], "chooser_unverified");
+            assert_eq!(structured["effect_started"], false);
+        }
     }
 }
 
@@ -1631,7 +1739,56 @@ mod review_round_four_tests {
         assert!(walk_left_open(true, false));
         // A dialog read in full that is not a chooser.
         assert!(!walk_left_open(true, true));
-        // A secondary window without X11 facts, read only in part.
-        assert!(!walk_left_open(false, false));
+    }
+
+    #[test]
+    fn an_unfinished_walk_of_a_secondary_window_without_x11_facts_fails_closed() {
+        // Native Wayland: no window role or dialog type to rule a chooser
+        // out, so a secondary window read only in part stays open.
+        assert!(unfinished_walk_counts(false, false));
+        assert!(walk_left_open(unfinished_walk_counts(false, false), false));
+        // X11 facts that name neither a chooser nor a dialog rule it out.
+        assert!(!unfinished_walk_counts(false, true));
+        assert!(unfinished_walk_counts(true, true));
+    }
+
+    #[test]
+    fn no_window_is_skipped_as_the_main_one_without_every_size() {
+        assert_eq!(main_window(&[(1, 800, 600), (2, 400, 300)]), Some(1));
+        // Ext toplevels without AT-SPI geometry report no size.
+        assert_eq!(main_window(&[(1, 0, 0), (2, 0, 0)]), None);
+        assert_eq!(main_window(&[(1, 800, 600), (2, 0, 0)]), None);
+    }
+
+    #[test]
+    fn credentials_and_git_internals_are_restricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let ctx = PathContext {
+            home: home.to_path_buf(),
+            runtime_dir: None,
+            user: None,
+        };
+        for path in [
+            "~/.aws/credentials",
+            "~/.kube/config",
+            "~/.docker/config.json",
+            "~/.git/hooks/pre-commit",
+            "~/.git/config",
+            "~/src/app/.git/hooks/post-checkout",
+            "~/src/app/.git/config",
+            "/tmp/repo/.git/hooks/pre-push",
+        ] {
+            assert_eq!(
+                assess_destination(path, None, Purpose::Save, &ctx)
+                    .unwrap_err()
+                    .reason(),
+                "restricted_path",
+                "{path}"
+            );
+        }
+        std::fs::create_dir_all(home.join("src/app")).unwrap();
+        assert!(assess_destination("~/src/app/.gitignore", None, Purpose::Save, &ctx).is_ok());
+        assert!(assess_destination("~/src/app/config", None, Purpose::Save, &ctx).is_ok());
     }
 }
