@@ -87,7 +87,9 @@ async fn every_mutating_tool_refuses_before_any_input() {
             Box::new(ClickTool {
                 state: state.clone(),
             }),
-            with(json!({"x": 15, "y": 15, "_native_coordinates": true})),
+            with(
+                json!({"x": 15, "y": 15, "_native_coordinates": true, "_native_window_pixels": true}),
+            ),
             "click",
         ),
         (
@@ -95,7 +97,9 @@ async fn every_mutating_tool_refuses_before_any_input() {
             Box::new(DoubleClickTool {
                 state: state.clone(),
             }),
-            with(json!({"x": 15, "y": 15, "_native_coordinates": true})),
+            with(
+                json!({"x": 15, "y": 15, "_native_coordinates": true, "_native_window_pixels": true}),
+            ),
             "click",
         ),
         (
@@ -103,7 +107,9 @@ async fn every_mutating_tool_refuses_before_any_input() {
             Box::new(RightClickTool {
                 state: state.clone(),
             }),
-            with(json!({"x": 15, "y": 15, "_native_coordinates": true})),
+            with(
+                json!({"x": 15, "y": 15, "_native_coordinates": true, "_native_window_pixels": true}),
+            ),
             "target",
         ),
         (
@@ -113,7 +119,7 @@ async fn every_mutating_tool_refuses_before_any_input() {
             }),
             with(json!({
                 "from_x": 15, "from_y": 15, "to_x": 60, "to_y": 15,
-                "_native_coordinates": true
+                "_native_coordinates": true, "_native_window_pixels": true
             })),
             "target",
         ),
