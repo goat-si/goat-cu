@@ -1298,6 +1298,18 @@ fn screenshot_dispatch_for_pid(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec
         if let Some(result) = gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
             return result;
         }
+        let ext_window_id = ext_toplevel::is_ext_window_id(xid);
+        let route = generic_window_route(WindowRouteFacts {
+            ext_window_id,
+            kwin_session: kwin_capture::may_be_session(),
+            ext_toplevel_capture: ext_window_id && ext_toplevel::supports_ext_toplevel_capture(),
+        });
+        if route == GenericWindowRoute::ExtToplevelCopy {
+            return ext_screencopy::screenshot_window_via_ext_copy(xid).map_err(|error| {
+                tracing::debug!("ext toplevel capture refused: {error:#}");
+                surface_identity_unproven(xid, "the compositor could not capture this toplevel")
+            });
+        }
     }
     screenshot_window_bytes_with_dispatch(
         is_wayland(),
@@ -1329,6 +1341,36 @@ fn gnome_window_capture(
             gnome_helper_too_old_reason(api),
         ))),
         shell_helper::WindowCapture::NoHelper => None,
+    }
+}
+
+/// Facts the generic Wayland window route is chosen from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WindowRouteFacts {
+    /// The id came from the ext toplevel list.
+    ext_window_id: bool,
+    /// The session may be KWin, whose windows only take the KWin route.
+    kwin_session: bool,
+    /// The compositor advertises per-toplevel ext copy capture.
+    ext_toplevel_capture: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenericWindowRoute {
+    /// Capture the toplevel itself through its ext capture source.
+    ExtToplevelCopy,
+    /// The attested-geometry crop, which fails closed without attestation.
+    AttestedCrop,
+}
+
+/// Route for a window no compositor-specific route claimed. KWin keeps its
+/// fail-closed contract: a window the KWin route did not capture is refused,
+/// never substituted by another capture.
+fn generic_window_route(facts: WindowRouteFacts) -> GenericWindowRoute {
+    if facts.ext_window_id && facts.ext_toplevel_capture && !facts.kwin_session {
+        GenericWindowRoute::ExtToplevelCopy
+    } else {
+        GenericWindowRoute::AttestedCrop
     }
 }
 
@@ -1499,7 +1541,7 @@ pub fn screenshot_display_dispatch() -> anyhow::Result<Vec<u8>> {
         }
         // Tier 5: xdg-desktop-portal (GNOME, KDE, COSMIC fallback), then X11.
         return portal_or_x11(
-            portal_screenshot::screenshot_via_portal,
+            portal_display_capture,
             crate::capture::screenshot_display_bytes_x11,
         );
     }
@@ -1600,6 +1642,19 @@ fn portal_or_x11(
         return Ok(bytes);
     }
     x11()
+}
+
+/// The portal tier. Builds with PipeWire capture try a ScreenCast still
+/// first: its consent persists across captures and processes, where the
+/// Screenshot portal may ask again. A refusal there ends the tier rather
+/// than raising a second dialog; an unavailable ScreenCast falls back to the
+/// Screenshot portal.
+fn portal_display_capture() -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(feature = "portal-capture")]
+    if let Some(bytes) = portal_screencast::screenshot_via_screencast()? {
+        return Ok(Some(bytes));
+    }
+    portal_screenshot::screenshot_via_portal()
 }
 
 /// Per-window capture dispatcher. Kept as the explicit window-capture entry
@@ -4632,6 +4687,11 @@ pub struct WaylandManagers {
     /// Companion `ext-output-image-capture-source-v1` source manager —
     /// required to capture a `wl_output` via the staging protocol.
     pub ext_output_image_capture_source: bool,
+    /// Staging `ext-foreign-toplevel-list-v1` window list.
+    pub ext_foreign_toplevel_list: bool,
+    /// `ext-foreign-toplevel-image-capture-source-manager-v1` — captures one
+    /// listed toplevel by itself.
+    pub ext_toplevel_image_capture_source: bool,
 }
 
 /// Perform a single registry roundtrip and report which of the manager
@@ -4656,6 +4716,8 @@ pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
         wl_shm: state.shm.is_some(),
         ext_image_copy_capture: ext_probe.image_copy_capture,
         ext_output_image_capture_source: ext_probe.output_image_capture_source,
+        ext_foreign_toplevel_list: ext_probe.foreign_toplevel_list,
+        ext_toplevel_image_capture_source: ext_probe.toplevel_image_capture_source,
     })
 }
 
@@ -4663,6 +4725,19 @@ pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
 struct ExtInterfaceProbe {
     image_copy_capture: bool,
     output_image_capture_source: bool,
+    foreign_toplevel_list: bool,
+    toplevel_image_capture_source: bool,
+    wl_shm: bool,
+}
+
+impl ExtInterfaceProbe {
+    /// Every global a per-toplevel ext copy capture binds is advertised.
+    fn toplevel_capture(&self) -> bool {
+        self.foreign_toplevel_list
+            && self.toplevel_image_capture_source
+            && self.image_copy_capture
+            && self.wl_shm
+    }
 }
 
 /// Probe registry for `ext-image-copy-capture-v1` + companion source manager
@@ -4700,6 +4775,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
                 "ext_output_image_capture_source_manager_v1" => {
                     state.probe.output_image_capture_source = true;
                 }
+                "ext_foreign_toplevel_list_v1" => {
+                    state.probe.foreign_toplevel_list = true;
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    state.probe.toplevel_image_capture_source = true;
+                }
+                "wl_shm" => {
+                    state.probe.wl_shm = true;
+                }
                 _ => {}
             }
         }
@@ -4710,6 +4794,86 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
 // compatibility with earlier slice constants.
 #[allow(dead_code)]
 const _BTN_LEFT_ALIAS: u32 = BTN_LEFT;
+
+#[cfg(test)]
+mod generic_window_route_tests {
+    use super::{generic_window_route, ExtInterfaceProbe, GenericWindowRoute, WindowRouteFacts};
+
+    const EXT: WindowRouteFacts = WindowRouteFacts {
+        ext_window_id: true,
+        kwin_session: false,
+        ext_toplevel_capture: true,
+    };
+
+    #[test]
+    fn listed_toplevel_on_a_capable_compositor_is_captured_by_itself() {
+        assert_eq!(
+            generic_window_route(EXT),
+            GenericWindowRoute::ExtToplevelCopy
+        );
+    }
+
+    #[test]
+    fn kwin_windows_stay_on_the_fail_closed_route() {
+        let kwin = WindowRouteFacts {
+            kwin_session: true,
+            ..EXT
+        };
+        assert_eq!(generic_window_route(kwin), GenericWindowRoute::AttestedCrop);
+    }
+
+    #[test]
+    fn other_ids_or_missing_protocols_keep_the_attested_crop() {
+        let foreign_id = WindowRouteFacts {
+            ext_window_id: false,
+            ..EXT
+        };
+        let unsupported = WindowRouteFacts {
+            ext_toplevel_capture: false,
+            ..EXT
+        };
+        assert_eq!(
+            generic_window_route(foreign_id),
+            GenericWindowRoute::AttestedCrop
+        );
+        assert_eq!(
+            generic_window_route(unsupported),
+            GenericWindowRoute::AttestedCrop
+        );
+    }
+
+    #[test]
+    fn toplevel_capture_needs_every_global_it_binds() {
+        let all = ExtInterfaceProbe {
+            image_copy_capture: true,
+            output_image_capture_source: false,
+            foreign_toplevel_list: true,
+            toplevel_image_capture_source: true,
+            wl_shm: true,
+        };
+        assert!(all.toplevel_capture());
+        for missing in [
+            ExtInterfaceProbe {
+                image_copy_capture: false,
+                ..all
+            },
+            ExtInterfaceProbe {
+                foreign_toplevel_list: false,
+                ..all
+            },
+            ExtInterfaceProbe {
+                toplevel_image_capture_source: false,
+                ..all
+            },
+            ExtInterfaceProbe {
+                wl_shm: false,
+                ..all
+            },
+        ] {
+            assert!(!missing.toplevel_capture(), "{missing:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod output_transform_tests {

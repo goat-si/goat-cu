@@ -15,6 +15,7 @@
 use self::snapshot as cache;
 use anyhow::Result;
 
+mod cache_batch;
 pub mod native;
 pub mod snapshot;
 pub use native::ensure_listener_active;

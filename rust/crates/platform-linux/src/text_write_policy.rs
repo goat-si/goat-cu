@@ -104,7 +104,24 @@ impl DispatchLedger {
 pub enum Toolkit {
     Gtk,
     Qt,
+    Gecko,
     Unknown,
+}
+
+impl Toolkit {
+    /// Classify an AT-SPI `Application.ToolkitName` (case-insensitive).
+    pub fn from_toolkit_name(name: &str) -> Self {
+        let name = name.trim().to_ascii_lowercase();
+        if name.starts_with("gtk") {
+            Self::Gtk
+        } else if name.starts_with("qt") {
+            Self::Qt
+        } else if name.starts_with("gecko") || name.starts_with("mozilla") {
+            Self::Gecko
+        } else {
+            Self::Unknown
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reason {
@@ -151,7 +168,10 @@ pub fn checked_length(length: usize) -> Result<i32, Reason> {
 }
 pub fn text_units(text: &str, toolkit: Toolkit) -> Result<i32, Reason> {
     let length = match toolkit {
-        Toolkit::Gtk => text.len(),
+        // Gecko exposes AT-SPI through the ATK bridge like GTK, and its
+        // editable-text insert converts the UTF-8 argument using the given
+        // length as a byte count, so both take the UTF-8 byte length.
+        Toolkit::Gtk | Toolkit::Gecko => text.len(),
         Toolkit::Qt => text.encode_utf16().count(),
         Toolkit::Unknown if text.is_ascii() => text.len(),
         Toolkit::Unknown => return Err(Reason::UnsupportedUnits),
@@ -428,7 +448,24 @@ mod tests {
         assert_eq!(text_units("é😀", Toolkit::Qt), Ok(3));
         assert!(text_units("é😀", Toolkit::Unknown).is_err());
         assert_eq!(text_units("abc", Toolkit::Unknown), Ok(3));
+        assert_eq!(text_units("abc", Toolkit::Gecko), Ok(3));
+        assert_eq!(text_units("é😀", Toolkit::Gecko), Ok(6));
         assert!(checked_length(i32::MAX as usize + 1).is_err());
+    }
+    #[test]
+    fn toolkit_names_classify_case_insensitively() {
+        for (name, toolkit) in [
+            ("GTK", Toolkit::Gtk),
+            ("gtk4", Toolkit::Gtk),
+            ("Qt", Toolkit::Qt),
+            (" QT6 ", Toolkit::Qt),
+            ("Gecko", Toolkit::Gecko),
+            ("mozilla", Toolkit::Gecko),
+            ("Chromium", Toolkit::Unknown),
+            ("", Toolkit::Unknown),
+        ] {
+            assert_eq!(Toolkit::from_toolkit_name(name), toolkit, "{name:?}");
+        }
     }
     #[test]
     fn insert_passes_caret_and_toolkit_units_unchanged() {
