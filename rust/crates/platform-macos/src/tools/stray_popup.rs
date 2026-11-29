@@ -1,0 +1,297 @@
+//! Close popup menus the agent left open in a background app.
+//!
+//! A pointer or key action aimed at a background app can open a popup menu
+//! there (a dropdown, a context menu). The menu window sits at the popup
+//! layer above every app, and menu tracking takes the keyboard, so a menu
+//! left behind covers and steals input from whatever the person is doing.
+//!
+//! The menu is the agent's for as long as the agent keeps working in that
+//! app: the next action there may pick an item from it. It becomes stray when
+//! the agent's next pointer or key action targets another app. Then, if the
+//! menu is still open and its app is still in the background, it is closed
+//! with `AXCancel`. When the person brought that app to the front, the menu is
+//! theirs now and is left alone.
+
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::tool::{ProtectedResourceOwnership, Tool, ToolDef};
+use serde_json::Value;
+
+/// The window layer of popup menus.
+const POPUP_MENU_LAYER: i32 = 101;
+
+/// Popup menu windows of one app, left open by the agent's last action there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPopups {
+    pub pid: i32,
+    pub window_ids: Vec<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StrayDecision {
+    /// Leave the record as it is.
+    Keep,
+    /// Close these menus and drop the record.
+    Close(OpenPopups),
+    /// Drop the record without touching anything.
+    Forget,
+}
+
+/// What to do with the recorded menus before an action aimed at
+/// `next_target`. `frontmost` is the front app now (`None` when unreadable)
+/// and `still_open` the popup windows the recorded app has on screen now.
+pub(crate) fn stray_popup_decision(
+    recorded: Option<&OpenPopups>,
+    next_target: Option<i32>,
+    frontmost: Option<i32>,
+    still_open: &[u32],
+) -> StrayDecision {
+    let Some(recorded) = recorded else {
+        return StrayDecision::Keep;
+    };
+    // The agent keeps working in that app and may use the menu.
+    if next_target == Some(recorded.pid) {
+        return StrayDecision::Keep;
+    }
+    match frontmost {
+        // The person switched to the app; its menu is theirs.
+        Some(front) if front == recorded.pid => return StrayDecision::Forget,
+        Some(_) => {}
+        // Without the front app the menu may be the person's: try again later.
+        None => return StrayDecision::Keep,
+    }
+    let open: Vec<u32> = recorded
+        .window_ids
+        .iter()
+        .copied()
+        .filter(|id| still_open.contains(id))
+        .collect();
+    if open.is_empty() {
+        StrayDecision::Forget
+    } else {
+        StrayDecision::Close(OpenPopups {
+            pid: recorded.pid,
+            window_ids: open,
+        })
+    }
+}
+
+static RECORD: Mutex<Option<OpenPopups>> = Mutex::new(None);
+
+fn record() -> std::sync::MutexGuard<'static, Option<OpenPopups>> {
+    RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// On-screen popup menu windows owned by `pid`.
+fn popup_window_ids(pid: i32) -> Vec<u32> {
+    crate::windows::on_screen_windows_any_layer()
+        .into_iter()
+        .filter(|window| window.pid == pid && window.layer == POPUP_MENU_LAYER)
+        .map(|window| window.window_id)
+        .collect()
+}
+
+/// Send `AXCancel` to each open menu that is a direct child of `pid`'s
+/// application element. Returns how many menus accepted it.
+fn cancel_app_menus(pid: i32) -> usize {
+    use crate::ax::bindings::{
+        copy_children_checked, copy_string_attr, perform_action, AXUIElementCreateApplication,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    // SAFETY: every element created or copied here is released before return.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return 0;
+        }
+        let mut cancelled = 0;
+        for child in copy_children_checked(app).unwrap_or_default() {
+            if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu")
+                && perform_action(child, "AXCancel") == 0
+            {
+                cancelled += 1;
+            }
+            CFRelease(child as CFTypeRef);
+        }
+        CFRelease(app as CFTypeRef);
+        cancelled
+    }
+}
+
+/// Before an action aimed at `target`: close the menus the previous action
+/// left open in another background app.
+fn sweep_before(target: Option<i32>) {
+    let Some(recorded) = record().clone() else {
+        return;
+    };
+    if target == Some(recorded.pid) {
+        return;
+    }
+    let frontmost = crate::apps::frontmost_pid();
+    let still_open = popup_window_ids(recorded.pid);
+    let decision = stray_popup_decision(Some(&recorded), target, frontmost, &still_open);
+    let mut slot = record();
+    // Another action may have replaced the record while windows were read.
+    if slot.as_ref() != Some(&recorded) {
+        return;
+    }
+    match decision {
+        StrayDecision::Keep => {}
+        StrayDecision::Forget => *slot = None,
+        StrayDecision::Close(popups) => {
+            *slot = None;
+            drop(slot);
+            let cancelled = cancel_app_menus(popups.pid);
+            tracing::debug!(
+                pid = popups.pid,
+                windows = ?popups.window_ids,
+                cancelled,
+                "closed popup menus left open in a background app"
+            );
+        }
+    }
+}
+
+/// After an action aimed at `pid`: remember the popup menus it has open
+/// while it is in the background. The window list is read only then.
+fn record_after(pid: i32) {
+    let popups = if crate::apps::frontmost_pid() == Some(pid) {
+        None
+    } else {
+        let window_ids = popup_window_ids(pid);
+        (!window_ids.is_empty()).then_some(OpenPopups { pid, window_ids })
+    };
+    *record() = popups;
+}
+
+/// Runs the stray-menu sweep around a pid-targeted pointer or key tool.
+pub(crate) struct StrayPopupSweep {
+    inner: Box<dyn Tool>,
+}
+
+impl StrayPopupSweep {
+    pub(crate) fn new(inner: Box<dyn Tool>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl Tool for StrayPopupSweep {
+    fn def(&self) -> &ToolDef {
+        self.inner.def()
+    }
+
+    fn has_independent_input_lane(&self, args: &Value) -> bool {
+        self.inner.has_independent_input_lane(args)
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        self.inner
+            .protected_resource_ownership(adapter_id, args)
+            .await
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, cua_driver_core::tool::ProtectedResourceScopeError> {
+        self.inner.protected_resource_scope(adapter_id, args).await
+    }
+
+    async fn validate_protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+        approved_scope: &Value,
+    ) -> Result<(), cua_driver_core::tool::ProtectedResourceScopeError> {
+        self.inner
+            .validate_protected_resource_scope(adapter_id, args, approved_scope)
+            .await
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let target = args
+            .get("pid")
+            .and_then(Value::as_i64)
+            .and_then(|pid| i32::try_from(pid).ok());
+        if record().is_some() {
+            let _ = crate::goat::action_latency::spawn_blocking(move || sweep_before(target)).await;
+        }
+        let result = self.inner.invoke(args).await;
+        if let Some(pid) = target {
+            let _ = crate::goat::action_latency::spawn_blocking(move || record_after(pid)).await;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn left_open(pid: i32, ids: &[u32]) -> OpenPopups {
+        OpenPopups {
+            pid,
+            window_ids: ids.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_menu_stays_while_the_agent_works_in_its_app() {
+        let recorded = left_open(10, &[5]);
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), Some(10), Some(99), &[5]),
+            StrayDecision::Keep
+        );
+    }
+
+    #[test]
+    fn a_menu_left_in_a_background_app_closes_when_the_agent_moves_on() {
+        let recorded = left_open(10, &[5, 6]);
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), Some(20), Some(99), &[6, 7]),
+            StrayDecision::Close(left_open(10, &[6]))
+        );
+        // A desktop action without a pid moves on too.
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), None, Some(99), &[5]),
+            StrayDecision::Close(left_open(10, &[5]))
+        );
+    }
+
+    #[test]
+    fn a_menu_in_an_app_the_person_brought_forward_is_left_alone() {
+        let recorded = left_open(10, &[5]);
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), Some(20), Some(10), &[5]),
+            StrayDecision::Forget
+        );
+    }
+
+    #[test]
+    fn closed_menus_and_unreadable_front_apps_close_nothing() {
+        let recorded = left_open(10, &[5]);
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), Some(20), Some(99), &[]),
+            StrayDecision::Forget
+        );
+        assert_eq!(
+            stray_popup_decision(Some(&recorded), Some(20), None, &[5]),
+            StrayDecision::Keep
+        );
+        assert_eq!(
+            stray_popup_decision(None, Some(20), Some(99), &[5]),
+            StrayDecision::Keep
+        );
+    }
+}
+

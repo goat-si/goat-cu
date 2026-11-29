@@ -23,11 +23,59 @@
 //! [`note_intentional`]. Putting the user's app back (`apps::reactivate_app`,
 //! `skylight::return_key_to`) does not, so an undo never cancels the watcher
 //! that made it, or another watcher armed for the same action.
+//!
+//! It also owns the human-yield rule ([`human_yield`]): a run that delivers
+//! in the foreground pauses when the person used the hardware a moment ago,
+//! because its input would land where they are working. A background run
+//! never pauses for that reason; its input does not reach the person's front
+//! app.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::focus_steal::SuppressionLease;
+
+/// How a run delivers its input, for the human-yield rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunDelivery {
+    /// Input goes through the HID stream to the front app.
+    Foreground,
+    /// Input is addressed to a background process.
+    Background,
+}
+
+/// What a paused foreground run shows the person.
+pub const HUMAN_YIELD_NOTICE: &str = "Paused, you used the screen \u{b7} Resume";
+
+/// A foreground run that must wait for the person, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HumanYield {
+    /// Milliseconds since the person's last physical input.
+    pub idle_ms: u64,
+}
+
+impl HumanYield {
+    pub fn notice(self) -> &'static str {
+        HUMAN_YIELD_NOTICE
+    }
+}
+
+/// Whether a run should pause for the person. Only foreground delivery
+/// pauses, and only when their last physical input is younger than
+/// `threshold_ms`. An unreadable idle clock never pauses: the separate
+/// foreground idle gate decides what to do with it.
+pub fn human_yield(
+    delivery: RunDelivery,
+    physical_idle_ms: Option<u64>,
+    threshold_ms: u64,
+) -> Option<HumanYield> {
+    match (delivery, physical_idle_ms) {
+        (RunDelivery::Foreground, Some(idle_ms)) if idle_ms < threshold_ms => {
+            Some(HumanYield { idle_ms })
+        }
+        _ => None,
+    }
+}
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -197,6 +245,22 @@ fn user_switched_recently() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_foreground_runs_yield_to_recent_physical_input() {
+        assert_eq!(
+            human_yield(RunDelivery::Foreground, Some(999), 1000),
+            Some(HumanYield { idle_ms: 999 })
+        );
+        assert_eq!(human_yield(RunDelivery::Foreground, Some(1000), 1000), None);
+        assert_eq!(human_yield(RunDelivery::Foreground, None, 1000), None);
+        // An approved background run is never paused, however recent the input.
+        assert_eq!(human_yield(RunDelivery::Background, Some(0), 1000), None);
+        assert_eq!(
+            HumanYield { idle_ms: 0 }.notice(),
+            "Paused, you used the screen \u{b7} Resume"
+        );
+    }
 
     #[test]
     fn an_undo_needs_its_own_epoch_and_no_user_input() {
