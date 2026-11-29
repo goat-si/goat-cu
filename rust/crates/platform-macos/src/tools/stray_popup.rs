@@ -5,6 +5,10 @@
 //! layer above every app, and menu tracking takes the keyboard, so a menu
 //! left behind covers and steals input from whatever the person is doing.
 //!
+//! Only a menu that appeared during a successful action is the agent's; a
+//! menu that was already open, or one left after a refused or failed call,
+//! belongs to someone else and is never recorded.
+//!
 //! The menu is the agent's for as long as the agent keeps working in that
 //! app: the next action there may pick an item from it. It becomes stray when
 //! the agent's next pointer or key action targets another app. Then, if the
@@ -76,6 +80,15 @@ pub(crate) fn stray_popup_decision(
             window_ids: open,
         })
     }
+}
+
+/// Popup windows in `after` that were not in `before`.
+pub(crate) fn newly_opened(before: &[u32], after: &[u32]) -> Vec<u32> {
+    after
+        .iter()
+        .copied()
+        .filter(|id| !before.contains(id))
+        .collect()
 }
 
 static RECORD: Mutex<Option<OpenPopups>> = Mutex::new(None);
@@ -156,13 +169,23 @@ fn sweep_before(target: Option<i32>) {
     }
 }
 
-/// After an action aimed at `pid`: remember the popup menus it has open
-/// while it is in the background. The window list is read only then.
-fn record_after(pid: i32) {
+/// Before an action aimed at `pid`: the popup menus it already has open while
+/// it is in the background. `None` when it is frontmost (nothing is read).
+fn popups_before(pid: i32) -> Option<Vec<u32>> {
+    (crate::apps::frontmost_pid() != Some(pid)).then(|| popup_window_ids(pid))
+}
+
+/// After a successful action aimed at `pid`: remember the popup menus it
+/// opened while the app is in the background. `before` is what
+/// [`popups_before`] read.
+fn record_after(pid: i32, before: Option<Vec<u32>>) {
     let popups = if crate::apps::frontmost_pid() == Some(pid) {
         None
     } else {
-        let window_ids = popup_window_ids(pid);
+        let window_ids = newly_opened(
+            before.as_deref().unwrap_or_default(),
+            &popup_window_ids(pid),
+        );
         (!window_ids.is_empty()).then_some(OpenPopups { pid, window_ids })
     };
     *record() = popups;
@@ -226,9 +249,18 @@ impl Tool for StrayPopupSweep {
         if record().is_some() {
             let _ = crate::goat::action_latency::spawn_blocking(move || sweep_before(target)).await;
         }
+        let before = match target {
+            Some(pid) => crate::goat::action_latency::spawn_blocking(move || popups_before(pid))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         let result = self.inner.invoke(args).await;
-        if let Some(pid) = target {
-            let _ = crate::goat::action_latency::spawn_blocking(move || record_after(pid)).await;
+        // A refused or failed call opened nothing the agent can claim.
+        if let (Some(pid), false) = (target, result.is_error == Some(true)) {
+            let _ = crate::goat::action_latency::spawn_blocking(move || record_after(pid, before))
+                .await;
         }
         result
     }
@@ -292,5 +324,13 @@ mod tests {
             stray_popup_decision(None, Some(20), Some(99), &[5]),
             StrayDecision::Keep
         );
+    }
+
+    /// A menu that was open before the action is not the agent's.
+    #[test]
+    fn only_menus_that_appeared_during_the_action_are_recorded() {
+        assert_eq!(newly_opened(&[5], &[5, 6]), [6]);
+        assert!(newly_opened(&[5], &[5]).is_empty());
+        assert_eq!(newly_opened(&[], &[7]), [7]);
     }
 }

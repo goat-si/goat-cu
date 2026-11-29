@@ -172,7 +172,9 @@ fn with_journal(f: impl FnOnce(&mut Journal) -> io::Result<()>) {
     let mut guard = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(j) = guard.as_mut() {
         if let Err(e) = f(j) {
-            tracing::debug!(%e, "held input journal failed");
+            // Delivery goes on: its own release on return and unwind still
+            // holds, only recovery after a killed process is lost.
+            tracing::warn!(%e, "held input journal write failed; a crash could leave this input down");
         }
     }
 }
@@ -216,10 +218,30 @@ extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
+/// How long the hardware must be untouched before the sweep releases
+/// anything. The held state does not say who holds a key, so a person who
+/// is typing or holding a key right now could have it released under them.
+const SWEEP_IDLE_MS: u64 = 1_000;
+
+/// Whether the sweep may release now, given the time since the last
+/// physical input. An unreadable clock defers too.
+fn sweep_allowed(physical_idle_ms: Option<u64>) -> bool {
+    physical_idle_ms.is_some_and(|idle| idle >= SWEEP_IDLE_MS)
+}
+
 /// Release what dead driver processes left held. Runs once at startup; a
-/// no-op in unit tests, which have no journal directory.
+/// no-op in unit tests, which have no journal directory. While the person is
+/// using the hardware the journals are kept for the next start: an input
+/// they press and release in the meantime is up again and needs nothing.
 pub(crate) fn startup_sweep() {
-    if let Some(dir) = directory() {
+    let Some(dir) = directory() else {
+        return;
+    };
+    if !sweep_allowed(crate::tools::physical_input_idle_ms()) {
+        tracing::info!("held input sweep deferred: physical input is recent");
+        return;
+    }
+    {
         sweep_orphans(
             &dir,
             &|owner| {
@@ -276,6 +298,15 @@ mod tests {
         assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
+    /// A person using the hardware right now could be holding a journaled
+    /// key; the sweep waits for a quiet moment.
+    #[test]
+    fn the_sweep_waits_while_the_person_uses_the_hardware() {
+        assert!(!sweep_allowed(Some(999)));
+        assert!(!sweep_allowed(None));
+        assert!(sweep_allowed(Some(1_000)));
+    }
+
     #[test]
     fn sweep_dead_live_and_corrupt() {
         let (dir, owner) = setup();

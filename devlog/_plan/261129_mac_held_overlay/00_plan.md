@@ -102,6 +102,17 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
 - gate_user_takeover (background) is unchanged: it refuses input into the app the person is typing
   in and is not a run pause; the yield notice is foreground-only.
 
+## Review round 1 dispositions
+
+- Sweep could release a key the person holds: fixed. The sweep defers (keeping the journals)
+  unless the hardware has been idle for 1 s. A key the person pressed and released since the crash
+  reads up and is never released.
+- Popup record could claim a menu that was already open or left by a refused call: fixed. Only
+  menus that appeared during a successful action are recorded.
+- Refuse a HID down when the journal cannot be written: declined. An unwritable cache would turn
+  off foreground typing to protect a recovery feature; return and unwind cleanup still apply. The
+  failure is logged at warn. Open for the coordinator to overrule.
+
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.
 - Unit tests: journal crash recovery (dead owner swept, live owner kept, refcount, only-held
