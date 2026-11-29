@@ -21,11 +21,13 @@
 //!   path. Typed paths are checked as they are typed.
 //!
 //! A search that cannot finish, or a likely chooser (GTK's chooser window
-//! role, a portal window) whose tree cannot be read in full, refuses the
-//! commit as `chooser_unverified`.
+//! role, a portal window, any X11 dialog window) whose tree cannot be read
+//! in full, refuses the commit as `chooser_unverified`.
 //!
-//! Limit: a Qt dialog in another language is recognized only through the
-//! portal or the accessible role.
+//! Limits: a Qt dialog in another language is recognized only through the
+//! portal or the accessible role. Without X11 window facts (native Wayland),
+//! a process's secondary window whose tree cannot be read in full is taken
+//! as not a chooser.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -583,6 +585,13 @@ pub(crate) fn read_chooser(nodes: &[ChooserNode], signals: &WindowSignals) -> Op
     })
 }
 
+/// Whether a candidate window that did not read as a chooser still leaves the
+/// question open: it is a likely chooser or an X11 dialog, and its tree could
+/// not be read in full.
+pub(crate) fn walk_left_open(likely_or_dialog: bool, walk_complete: bool) -> bool {
+    likely_or_dialog && !walk_complete
+}
+
 /// The name of the chooser button at `bounds` (an element-token click knows
 /// its frame but not its label).
 fn button_named_at(state: &ChooserState, bounds: Frame) -> Option<String> {
@@ -803,7 +812,12 @@ mod live {
                     portal_owner: portal,
                     title: window.title.clone(),
                 };
-                candidates.push((window.xid, signals, strong));
+                // A walk that cannot finish leaves the question open for a
+                // likely chooser and for any X11 dialog: a chooser with a
+                // long file list can outgrow the walk before its labels.
+                // Without X11 facts a secondary window may be any large
+                // window (a second browser window), so it does not count.
+                candidates.push((window.xid, signals, strong || dialog));
             }
         }
         // The named window first, then the likely choosers.
@@ -816,7 +830,7 @@ mod live {
             if let Some(state) = read_chooser(&nodes, &signals) {
                 return Discovery::Found(xid, state);
             }
-            if strong && !complete {
+            if walk_left_open(strong, complete) {
                 inconclusive.get_or_insert(xid);
             }
         }
@@ -1604,5 +1618,20 @@ mod review_tests {
             reason(conclude("press_key", &commit, None, Ok(None), 7)),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod review_round_four_tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_walk_of_a_dialog_or_likely_chooser_stays_open() {
+        // A dialog (a Qt chooser with a long file list) whose walk ran out.
+        assert!(walk_left_open(true, false));
+        // A dialog read in full that is not a chooser.
+        assert!(!walk_left_open(true, true));
+        // A secondary window without X11 facts, read only in part.
+        assert!(!walk_left_open(false, false));
     }
 }
