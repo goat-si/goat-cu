@@ -17,7 +17,9 @@ pub mod guarded_dispatch;
 pub mod inject;
 pub mod keyboard;
 pub mod mouse;
+pub mod swallow_probe;
 pub mod uipi;
+pub mod window_state_journal;
 
 pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
 pub use inject::{

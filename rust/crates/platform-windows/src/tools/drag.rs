@@ -111,6 +111,13 @@ impl Tool for DragTool {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Drag,
+            )
+            .await
+            {
+                return result;
+            }
             let native_drag = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized(
@@ -315,6 +322,13 @@ impl Tool for DragTool {
         // and never start tracking). Like the foreground click, it activates
         // the target and refuses rather than drag in a window that covers it.
         if delivery == DeliveryMode::Foreground {
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Drag,
+            )
+            .await
+            {
+                return result;
+            }
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
             let prev_fg_addr = unsafe {

@@ -85,6 +85,8 @@ pub fn build_registry_with_provider(
     compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
+    #[cfg(all(target_os = "windows", not(test)))]
+    crate::input::window_state_journal::start_sweep();
     #[cfg(target_os = "windows")]
     return impl_::build_registry_with_provider(compat, provider);
 

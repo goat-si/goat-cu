@@ -196,7 +196,7 @@ unsafe fn inject_pointer(
 ///
 /// Not armed on a window parked on another Task View desktop (Win+Ctrl+D):
 /// toggling the style re-registers its taskbar button, and the shell files it
-/// under the desktop the user is viewing, so it lands there still cloaked
+/// under the desktop the user is viewing, so it appears on the wrong desktop
 /// (#5711).
 pub struct NoActivateGuard {
     _lease: Option<Arc<StyleGuardLease>>,
@@ -627,6 +627,7 @@ fn arm_noactivate_on_worker(root: HWND) -> Result<(bool, Option<(u32, u32)>), St
     if previous & noactivate != 0 {
         return Ok((false, Some(identity)));
     }
+    crate::input::window_state_journal::pending(root, identity.0, identity.1)?;
     unsafe {
         SetWindowLongPtrW(root, GWL_EXSTYLE, previous | noactivate);
     }
@@ -640,6 +641,10 @@ fn arm_noactivate_on_worker(root: HWND) -> Result<(bool, Option<(u32, u32)>), St
                 .to_owned(),
         );
     }
+    if let Err(error) = crate::input::window_state_journal::applied(root) {
+        restore_noactivate_on_worker(root, Some(identity));
+        return Err(format!("could not record window-style guard: {error}"));
+    }
     Ok((true, Some(identity)))
 }
 
@@ -650,13 +655,8 @@ fn restore_noactivate_on_worker(root: HWND, identity: Option<(u32, u32)>) {
     if root_process_identity(root) != Some(identity) {
         return;
     }
-    unsafe {
-        let current = GetWindowLongPtrW(root, GWL_EXSTYLE);
-        let noactivate = WS_EX_NOACTIVATE.0 as isize;
-        // Clear only the bit this guard added; preserve unrelated style changes.
-        if current & noactivate != 0 {
-            SetWindowLongPtrW(root, GWL_EXSTYLE, current & !noactivate);
-        }
+    if let Err(error) = crate::input::window_state_journal::restore_owned(root) {
+        tracing::warn!(%error, "could not restore window-style journal entry");
     }
 }
 
@@ -761,9 +761,8 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
 
 /// Inject a click at **screen** coordinates `(sx, sy)`, routed by the system to
 /// whatever window is under that point — without a foreground swap and without
-/// moving the user's cursor. The target is cloaked for the duration so any
-/// click-activation raise stays invisible, then the user's foreground is
-/// restored.
+/// moving the user's cursor. The target is temporarily made non-activatable,
+/// then the user's foreground is restored.
 ///
 /// - `left`  → synthetic-pen primary tap (proven path; promoted to a left click
 ///   for non-pointer-aware apps, and accepted directly by Chromium/WPF/UWP).
@@ -1431,7 +1430,7 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
 /// input arrives through the system input queue and is accepted directly
 /// (Chromium/WPF) or promoted to mouse for legacy Win32. `left` → primary
 /// stroke, `right` → barrel-held secondary stroke; the target is held
-/// non-activatable + cloaked so any transient raise stays invisible.
+/// non-activatable during the stroke.
 pub fn inject_drag_screen(
     target: u64,
     sx0: i32,

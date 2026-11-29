@@ -99,6 +99,13 @@ impl Tool for ScrollTool {
             };
             let ticks = sign * amount as i32;
             let dir_disp = direction.as_str();
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Scroll,
+            )
+            .await
+            {
+                return result;
+            }
             let result = tokio::task::spawn_blocking(move || {
                 crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
             })
@@ -374,6 +381,13 @@ impl Tool for ScrollTool {
             };
             let dir_disp = direction.clone();
             let tick_disp = ticks.abs();
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Scroll,
+            )
+            .await
+            {
+                return result;
+            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {

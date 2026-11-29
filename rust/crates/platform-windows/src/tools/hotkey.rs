@@ -130,6 +130,13 @@ impl Tool for HotkeyTool {
                 Err(error) => return ToolResult::error(error.to_string()),
             };
             let key_display = full_keys.join("+");
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Chord,
+            )
+            .await
+            {
+                return result;
+            }
             return match tokio::task::spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
@@ -391,6 +398,15 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
+        if use_send_input && has_modifiers {
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Chord,
+            )
+            .await
+            {
+                return result;
+            }
+        }
         let focus_target = elem_idx.map(|idx| {
             let point = admitted.as_ref().map(|element| element.center);
             (idx, point)
