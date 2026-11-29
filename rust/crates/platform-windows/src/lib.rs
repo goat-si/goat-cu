@@ -183,6 +183,8 @@ pub mod msaa;
 
 #[cfg(target_os = "windows")]
 pub mod input;
+#[cfg(all(test, target_os = "windows"))]
+mod w32_fixture_tests;
 #[cfg(not(target_os = "windows"))]
 pub mod input {
     pub mod delivery;
