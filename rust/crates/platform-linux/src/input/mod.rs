@@ -3661,10 +3661,13 @@ impl Delivered {
         detail: u8,
         send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
     ) -> Result<C> {
+        // The release ticket is this press's own generation, taken before the
+        // send: any press of the code begun later, from anywhere, keeps the
+        // journal entry.
+        let key = kind == KEY_PRESS_EVENT;
+        let ticket = held_journal::begin_xtest_press(key, detail);
         let sent = admitted(send)?;
-        // The release ticket is this press's own generation: any later press
-        // of the code, wherever it comes from, keeps the journal entry.
-        let ticket = held_journal::note_xtest_press(kind == KEY_PRESS_EVENT, detail);
+        held_journal::note_xtest_press(key, detail);
         self.0.push((kind + 1, detail, true, ticket));
         Ok(sent)
     }
@@ -4841,6 +4844,21 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_press_reserves_its_generation_before_it_is_sent() {
+        let mut delivered = Delivered::default();
+        let mut seen_while_sending = 0;
+        delivered
+            .press(KEY_PRESS_EVENT, 206, || {
+                seen_while_sending = held_journal::release_ticket(true, 206).2;
+                Ok::<_, x11rb::errors::ConnectionError>(())
+            })
+            .unwrap();
+        // Older release tickets were already stale when the press went out.
+        assert_eq!(seen_while_sending, delivered.0[0].3);
+        delivered.0.clear();
+    }
+
+    #[test]
     fn abandoned_cleanup_keeps_each_press_generation() {
         let mut delivered = Delivered::default();
         delivered
@@ -4850,6 +4868,7 @@ mod admission_tests {
             .unwrap();
         let own = delivered.0[0].3;
         // Another route presses the same key before cleanup runs.
+        held_journal::begin_xtest_press(true, 205);
         held_journal::note_xtest_press(true, 205);
         assert_eq!(
             abandoned_tickets(&delivered.0),

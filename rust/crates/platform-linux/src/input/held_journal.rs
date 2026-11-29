@@ -455,18 +455,25 @@ fn generations() -> std::sync::MutexGuard<'static, std::collections::HashMap<(bo
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// An XTest key (`key`) or button press went to the X server. Returns the
-/// code's press generation now: a release ticket that any later press of the
-/// code, on any route, makes stale.
-pub(crate) fn note_xtest_press(key: bool, code: u8) -> u64 {
+/// An XTest key (`key`) or button press is about to go to the X server.
+/// Call before sending it: from here on, every older release ticket of the
+/// code is stale, whatever order the server takes connections in, so no
+/// confirmation clears the entry [`note_xtest_press`] then records. Returns
+/// this press's generation, a ticket for its own release.
+pub(crate) fn begin_xtest_press(key: bool, code: u8) -> u64 {
     let mut generations = generations();
     let generation = generations.entry((key, code)).or_default();
     *generation += 1;
-    let generation = *generation;
+    *generation
+}
+
+/// The XTest key (`key`) or button press begun with [`begin_xtest_press`]
+/// went to the X server.
+pub(crate) fn note_xtest_press(key: bool, code: u8) {
+    let _ordered = generations();
     if let Some(held) = xtest_held(key, code) {
         note(Backend::Xtest, true, &[held]);
     }
-    generation
 }
 
 /// The release of an XTest key (`key`) or button is about to go out: it
@@ -818,6 +825,7 @@ mod system_releaser_tests {
     #[test]
     fn unit_tests_never_write_the_users_journal() {
         assert!(global().is_none());
+        begin_xtest_press(true, 50);
         note_xtest_press(true, 50);
     }
 
@@ -827,12 +835,14 @@ mod system_releaser_tests {
         let key = release_ticket(true, 201);
         let button = release_ticket(false, 3);
         // The key is pressed again, on any route, before the round trip.
-        note_xtest_press(true, 201);
+        begin_xtest_press(true, 201);
         // A call's own press is its release ticket; a later press elsewhere
         // makes it stale, and the latest press's ticket stays current.
-        let mine = note_xtest_press(true, 202);
+        let mine = begin_xtest_press(true, 202);
+        // Another press begins (even before either press is recorded).
+        begin_xtest_press(true, 202);
         note_xtest_press(true, 202);
-        let latest = note_xtest_press(true, 203);
+        let latest = begin_xtest_press(true, 203);
         let generations = generations();
         assert_eq!(
             current_releases(&generations, [key, button]),

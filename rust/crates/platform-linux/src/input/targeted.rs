@@ -623,6 +623,9 @@ pub(crate) fn fake_button(
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
     let ticket = (!press).then(|| crate::input::held_journal::release_ticket(false, button));
     if press {
+        crate::input::held_journal::begin_xtest_press(false, button);
+    }
+    if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
@@ -645,6 +648,9 @@ pub(crate) fn fake_key(
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
     let ticket = (!press).then(|| crate::input::held_journal::release_ticket(true, keycode));
+    if press {
+        crate::input::held_journal::begin_xtest_press(true, keycode);
+    }
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
