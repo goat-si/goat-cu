@@ -110,8 +110,9 @@ fn text_commits(input: &DialogInput<'_>) -> bool {
     matches!(input, DialogInput::TypeText { text } if text.contains(['\r', '\n', '\t']))
 }
 
-/// A single click. Only one can be exempt as Cancel: after the first click
-/// of a double click closes the dialog, the next lands on whatever window
+/// A single click. A double or triple click into a file dialog is refused
+/// outright: if its first click closes the dialog (on Save, Open or Cancel,
+/// wherever the element has scrolled to), the next lands on whatever window
 /// is exposed, which nothing has checked.
 fn is_single_click(input: &DialogInput<'_>) -> bool {
     matches!(input, DialogInput::Click { double: false, .. })
@@ -375,14 +376,11 @@ pub fn decide(
     if is_plain_escape(input.input) {
         return Ok(());
     }
-    // The first click of a double click on a dialog button can close the
-    // dialog; the next lands on whatever window is exposed, which nothing
-    // has checked.
-    if matches!(input.input, DialogInput::Click { double: true, .. }) && input.cancel_hit {
-        return Err(refusal("multi_click_on_button"));
-    }
     if matches!(input.input, DialogInput::Click { double: true, .. }) && input.item_list_hit {
         return Err(refusal("item_list_double_click"));
+    }
+    if matches!(input.input, DialogInput::Click { double: true, .. }) {
+        return Err(refusal("multi_click"));
     }
     if chord_pastes(input.input) {
         return Err(refusal("paste_unverified"));
@@ -586,15 +584,12 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         }
         let mut cancel_hit = false;
         let mut item_list_hit = false;
-        // Unknown until a hit test finds the point inside the dialog.
-        let mut button_hit = true;
         if let DialogInput::Click {
             screen_point: Some((x, y)),
             ..
         } = input
         {
             if let Some(first) = hit_in(root, *x, *y) {
-                button_hit = class(first) == "Button";
                 let mut hit = first;
                 while !hit.0.is_null() && hit != root {
                     item_list_hit |= GetDlgCtrlID(hit) == 1120 || class(hit) == "SHELLDLL_DefView";
@@ -617,14 +612,11 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         if (cancel_hit && is_single_click(input)) || is_plain_escape(input) {
             return Ok(());
         }
-        // The first click of a double click on a dialog button (Save, Open,
-        // Cancel) can close the dialog; the next lands on whatever window is
-        // exposed, which nothing has checked.
-        if matches!(input, DialogInput::Click { double: true, .. }) && button_hit {
-            return Err(refusal("multi_click_on_button"));
-        }
         if matches!(input, DialogInput::Click { double: true, .. }) && item_list_hit {
             return Err(refusal("item_list_double_click"));
+        }
+        if matches!(input, DialogInput::Click { double: true, .. }) {
+            return Err(refusal("multi_click"));
         }
         if chord_pastes(input) {
             return Err(refusal("paste_unverified"));
@@ -862,7 +854,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_double_click_on_cancel_is_not_exempt() {
+    fn a_multi_click_into_a_file_dialog_is_refused() {
         let double = DialogInput::Click {
             screen_point: Some((10, 10)),
             double: true,
@@ -872,14 +864,22 @@ mod tests {
             cancel_hit: true,
             item_list_hit: false,
         };
-        // Refused even when the destination itself is fine.
-        for state in [None, Some(state("good.txt"))] {
-            assert_eq!(
-                decide(&on_cancel, state.as_ref(), Some(&folders()))
-                    .unwrap_err()
-                    .reason,
-                "multi_click_on_button"
-            );
+        // Refused even when the destination itself is fine, and wherever the
+        // point is: an element can scroll before the click is sent.
+        let elsewhere = DialogFacts {
+            input: &double,
+            cancel_hit: false,
+            item_list_hit: false,
+        };
+        for facts in [&on_cancel, &elsewhere] {
+            for state in [None, Some(state("good.txt"))] {
+                assert_eq!(
+                    decide(facts, state.as_ref(), Some(&folders()))
+                        .unwrap_err()
+                        .reason,
+                    "multi_click"
+                );
+            }
         }
     }
 
@@ -903,10 +903,14 @@ mod tests {
             .reason,
             "item_list_double_click"
         );
+        let single = DialogInput::Click {
+            screen_point: Some((1, 2)),
+            double: false,
+        };
         assert_eq!(
             decide(
                 &DialogFacts {
-                    input: &click,
+                    input: &single,
                     cancel_hit: false,
                     item_list_hit: false
                 },
