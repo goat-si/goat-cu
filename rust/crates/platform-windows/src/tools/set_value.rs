@@ -90,6 +90,13 @@ impl Tool for SetValueTool {
                 "set_value requires a UIA element; MSAA value writes are unsupported.",
             );
         }
+        if let Err(refusal) = crate::input_preflight::check(
+            &args,
+            hwnd,
+            &crate::save_panel::DialogInput::SetValue { value: &value },
+        ) {
+            return refusal;
+        }
 
         let clock = super::actionability::TokioClock::new();
         let probe_target = admitted.clone();

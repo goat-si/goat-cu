@@ -89,20 +89,63 @@ pub fn point_hits_target(
 
 /// The top-level window a real click at a screen point reaches: hidden and
 /// click-through windows (the Driver's own cursor overlay among them) are
-/// skipped the way the system skips them for mouse input.
+/// skipped the way the system skips them for mouse input, and so are cloaked
+/// windows (on another virtual desktop, or suspended), which DWM does not
+/// show and which receive no clicks.
 #[cfg(target_os = "windows")]
 pub fn click_recipient(x: i32, y: i32) -> (u64, u32, bool) {
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetClassNameW, GetDesktopWindow, GetWindowThreadProcessId,
-        CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+        ChildWindowFromPointEx, GetClassNameW, GetDesktopWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, CWP_SKIPINVISIBLE,
+        CWP_SKIPTRANSPARENT, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TRANSPARENT,
     };
+    unsafe fn cloaked(hwnd: HWND) -> bool {
+        let mut value = 0u32;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut value as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && value != 0
+    }
+    // The next top-level window below `above` in z-order that a click at
+    // the point could reach.
+    unsafe fn next_below(above: HWND, x: i32, y: i32) -> HWND {
+        let mut next = GetWindow(above, GW_HWNDNEXT).unwrap_or_default();
+        while !next.0.is_null() {
+            let mut rect = RECT::default();
+            let contains = GetWindowRect(next, &mut rect).is_ok()
+                && x >= rect.left
+                && x < rect.right
+                && y >= rect.top
+                && y < rect.bottom;
+            let transparent =
+                GetWindowLongPtrW(next, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
+            if receives_clicks(
+                IsWindowVisible(next).as_bool(),
+                transparent,
+                false,
+                contains,
+            ) {
+                return next;
+            }
+            next = GetWindow(next, GW_HWNDNEXT).unwrap_or_default();
+        }
+        HWND::default()
+    }
     unsafe {
-        let root = ChildWindowFromPointEx(
+        let mut root = ChildWindowFromPointEx(
             GetDesktopWindow(),
             POINT { x, y },
             CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT,
         );
+        while !root.0.is_null() && cloaked(root) {
+            root = next_below(root, x, y);
+        }
         if root.0.is_null() {
             return (0, 0, false);
         }
@@ -113,6 +156,11 @@ pub fn click_recipient(x: i32, y: i32) -> (u64, u32, bool) {
         let is_dialog = String::from_utf16_lossy(&class[..n]) == "#32770";
         (root.0 as u64, pid, is_dialog)
     }
+}
+
+/// Whether a top-level window can be the one a click at a point reaches.
+pub fn receives_clicks(visible: bool, transparent: bool, cloaked: bool, contains: bool) -> bool {
+    visible && !transparent && !cloaked && contains
 }
 
 #[cfg(target_os = "windows")]
@@ -247,6 +295,57 @@ pub use probe::{own_token_facts, preflight_target, process_token_facts};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_shown_solid_uncloaked_windows_under_the_point_receive_clicks() {
+        assert!(receives_clicks(true, false, false, true));
+        assert!(!receives_clicks(false, false, false, true));
+        assert!(!receives_clicks(true, true, false, true));
+        assert!(!receives_clicks(true, false, true, true));
+        assert!(!receives_clicks(true, false, false, false));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_cloaked_window_does_not_receive_clicks() {
+        use windows::core::{w, BOOL};
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP, WS_VISIBLE,
+        };
+        if let Some(reason) = crate::w32_fixture_tests::input_desktop_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                300,
+                300,
+                80,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create window");
+            assert_eq!(click_recipient(340, 340).0, hwnd.0 as u64);
+            let on = BOOL(1);
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&on as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .expect("cloak window");
+            let hit = click_recipient(340, 340).0;
+            let _ = DestroyWindow(hwnd);
+            assert_ne!(hit, hwnd.0 as u64, "a cloaked window received the click");
+        }
+    }
     fn token(rid: u32, elevated: bool, ui_access: bool) -> Result<TokenFacts, ProbeError> {
         Ok(TokenFacts {
             integrity_rid: rid,

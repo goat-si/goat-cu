@@ -210,7 +210,6 @@ impl Tool for PressKeyTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: None,
-                    automation_id: None,
                     double: false,
                 },
             ) {

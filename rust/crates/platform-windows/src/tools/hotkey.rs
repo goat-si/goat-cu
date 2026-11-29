@@ -130,6 +130,13 @@ impl Tool for HotkeyTool {
                 Err(error) => return ToolResult::error(error.to_string()),
             };
             let key_display = full_keys.join("+");
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Hotkey { keys: &full_keys },
+            ) {
+                return refusal;
+            }
             let fallback_key = key.clone();
             if let Some(result) = crate::input::swallow_probe::message_fallback(
                 hwnd,
@@ -250,6 +257,28 @@ impl Tool for HotkeyTool {
         // where K1+K2+... is `keys.joined(separator: "+")` of the FULL keys
         // array as the caller supplied it (modifiers + non-modifier in order).
         let key_display = full_keys.join("+");
+
+        // Before the px form's focus click: that click is input too, and its
+        // final point is computed later.
+        if args.get("x").is_some() && args.get("y").is_some() {
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: None,
+                    double: false,
+                },
+            ) {
+                return refusal;
+            }
+        }
+        if let Err(refusal) = crate::input_preflight::check(
+            &args,
+            hwnd,
+            &crate::save_panel::DialogInput::Hotkey { keys: &full_keys },
+        ) {
+            return refusal;
+        }
 
         if delivery.is_background() && args.get("x").is_some() && args.get("y").is_some() {
             let kind = if mods.is_empty() {

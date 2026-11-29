@@ -383,7 +383,6 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
         hwnd,
         &crate::save_panel::DialogInput::Click {
             screen_point: Some((sx32, sy32)),
-            automation_id: None,
             double: count >= 2,
         },
     ) {
@@ -664,7 +663,6 @@ impl Tool for ClickTool {
                 hwnd_u,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some((sx, sy)),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {
@@ -821,6 +819,12 @@ impl Tool for ClickTool {
                 }
             }
         };
+        // The no-activate guard below changes the target's window style, so
+        // the target checks run first; the file-dialog check runs once the
+        // click point is known.
+        if let Err(refusal) = crate::input_preflight::check_target(&args, hwnd) {
+            return refusal;
+        }
         let capture_point = if args.get("capture_id").is_some() {
             if elem_idx.is_some()
                 || x.is_none()
@@ -877,7 +881,6 @@ impl Tool for ClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: admitted.as_ref().map(|element| element.center),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {
@@ -1550,7 +1553,6 @@ impl Tool for ClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some((sx_i, sy_i)),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {

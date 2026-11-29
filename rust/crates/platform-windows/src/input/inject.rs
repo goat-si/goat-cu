@@ -649,12 +649,14 @@ fn arm_noactivate_on_worker(root: HWND) -> Result<(bool, Option<(u32, u32)>), St
 }
 
 fn restore_noactivate_on_worker(root: HWND, identity: Option<(u32, u32)>) {
-    let Some(identity) = identity else {
-        return;
-    };
-    if root_process_identity(root) != Some(identity) {
+    // Nothing was armed, so nothing was journaled.
+    if identity.is_none() {
         return;
     }
+    // The entry is restored or dropped even when the window closed or its
+    // handle now names another window: `restore_owned` leaves a closed or
+    // reused window untouched and removes the entry, so a reused handle can
+    // be armed again.
     if let Err(error) = crate::input::window_state_journal::restore_owned(root) {
         tracing::warn!(%error, "could not restore window-style journal entry");
     }
@@ -1529,3 +1531,49 @@ pub fn inject_drag_screen(
 // WPF/terminal text) is now reported as `background_unavailable`; the agent
 // escalates to `delivery_mode:"foreground"`, which uses the explicit
 // SetForegroundWindow path (send_key_synthesized / send_text_synthesized).
+
+#[cfg(test)]
+mod window_state_cleanup_tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+
+    #[test]
+    fn a_window_closed_under_the_guard_leaves_no_journal_entry() {
+        let root = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create window");
+        let identity = root_process_identity(root).expect("window identity");
+        crate::input::window_state_journal::pending(root, identity.0, identity.1)
+            .expect("journal pending");
+        crate::input::window_state_journal::applied(root).expect("journal applied");
+        assert!(crate::input::window_state_journal::is_journaled(root));
+        unsafe { DestroyWindow(root) }.expect("destroy window");
+
+        restore_noactivate_on_worker(root, Some(identity));
+        assert!(
+            !crate::input::window_state_journal::is_journaled(root),
+            "a closed window's entry stayed journaled"
+        );
+        // A later window that reuses the handle can be armed again.
+        crate::input::window_state_journal::pending(root, identity.0, identity.1)
+            .expect("re-arm a reused handle");
+        crate::input::window_state_journal::restore_owned(root).expect("clean up");
+    }
+}

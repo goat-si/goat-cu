@@ -29,8 +29,8 @@ pub const POINT_OUTSIDE_DESKTOP: &str = "point_outside_desktop";
 /// The target window asks Windows to keep it out of screen captures.
 pub const CAPTURE_EXCLUDED: &str = "capture_excluded";
 /// A file dialog's destination is one the Driver does not save to or open
-/// from.
-pub const SAVE_DESTINATION_RESTRICTED: &str = "save_destination_restricted";
+/// from. The same code as on the other platforms.
+pub const SAVE_PANEL_RESTRICTED: &str = "save_panel_restricted";
 
 /// Input refused before anything was sent.
 #[derive(Debug, Clone, PartialEq)]

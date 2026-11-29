@@ -9,11 +9,11 @@ use crate::input_refusal::InputRefused;
 #[derive(Debug, Clone, Copy)]
 pub enum DialogInput<'a> {
     /// A click (`double` for a double click). `screen_point` is the physical
-    /// screen pixel when known; `automation_id` is the target element's UIA
-    /// AutomationId when the click goes to a cached element.
+    /// screen pixel when known. Only a hit test at that point can show the
+    /// click lands on the dialog's own Cancel button; an element's
+    /// AutomationId is not proof.
     Click {
         screen_point: Option<(i32, i32)>,
-        automation_id: Option<&'a str>,
         double: bool,
     },
     /// A key press with its modifiers.
@@ -21,6 +21,17 @@ pub enum DialogInput<'a> {
         key: &'a str,
         modifiers: &'a [String],
     },
+    /// A key chord as the caller listed it, modifiers and keys together.
+    Hotkey { keys: &'a [String] },
+    /// Text typed into the focused control. In the file-name box it extends
+    /// or becomes the destination, and a line break commits it.
+    TypeText { text: &'a str },
+    /// A value written through UI Automation. In the file-name box it
+    /// replaces the destination.
+    SetValue { value: &'a str },
+    /// Any other input that can change the dialog without naming a
+    /// destination: a right click, a drag, a scroll or a menu command.
+    Generic,
 }
 
 #[derive(Debug)]
@@ -45,10 +56,92 @@ pub struct KnownFolders {
 
 fn refusal(reason: &'static str) -> InputRefused {
     InputRefused::new(
-        crate::input_refusal::SAVE_DESTINATION_RESTRICTED,
+        crate::input_refusal::SAVE_PANEL_RESTRICTED,
         reason,
         "This file dialog destination cannot be safely used. Nothing was sent.",
     )
+}
+
+fn is_ctrl(modifier: &str) -> bool {
+    modifier.eq_ignore_ascii_case("ctrl") || modifier.eq_ignore_ascii_case("control")
+}
+
+fn is_shift(modifier: &str) -> bool {
+    modifier.eq_ignore_ascii_case("shift")
+}
+
+/// Whether a chord pastes the clipboard. Pasted text cannot be checked
+/// before it lands in the file-name box, so a paste into a file dialog is
+/// refused.
+fn is_paste<'k>(key: &str, mut modifiers: impl Iterator<Item = &'k str> + Clone) -> bool {
+    (key.eq_ignore_ascii_case("v") && modifiers.clone().any(is_ctrl))
+        || ((key.eq_ignore_ascii_case("insert") || key.eq_ignore_ascii_case("ins"))
+            && modifiers.any(is_shift))
+}
+
+fn is_modifier(key: &str) -> bool {
+    [
+        "ctrl", "control", "shift", "alt", "win", "super", "meta", "cmd", "command",
+    ]
+    .iter()
+    .any(|m| key.eq_ignore_ascii_case(m))
+}
+
+fn chord_pastes(input: &DialogInput<'_>) -> bool {
+    match input {
+        DialogInput::Key { key, modifiers } => is_paste(key, modifiers.iter().map(String::as_str)),
+        DialogInput::Hotkey { keys } => {
+            let modifiers = keys.iter().map(String::as_str).filter(|k| is_modifier(k));
+            keys.iter()
+                .filter(|k| !is_modifier(k))
+                .any(|key| is_paste(key, modifiers.clone()))
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_escape(input: &DialogInput<'_>) -> bool {
+    match input {
+        DialogInput::Key { key, modifiers } => {
+            modifiers.is_empty()
+                && (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+        }
+        DialogInput::Hotkey { keys } => {
+            keys.len() == 1
+                && (keys[0].eq_ignore_ascii_case("escape") || keys[0].eq_ignore_ascii_case("esc"))
+        }
+        _ => false,
+    }
+}
+
+/// Every file name the dialog may commit once this input lands: the name
+/// already in the box, and for typed or written text the names it produces.
+/// Typed text may be appended to the current name or replace a selection;
+/// a tab or line break moves on, so each piece is checked on its own too.
+pub fn candidate_names(input: &DialogInput<'_>, current: &str) -> Vec<String> {
+    let mut candidates = vec![current.to_owned()];
+    match input {
+        DialogInput::TypeText { text } => {
+            let mut pieces = text
+                .split(['\r', '\n', '\t'])
+                .map(str::trim)
+                .filter(|piece| !piece.is_empty());
+            if let Some(first) = pieces.next() {
+                candidates.push(format!("{current}{first}"));
+                candidates.push(first.to_owned());
+            }
+            candidates.extend(pieces.map(str::to_owned));
+        }
+        DialogInput::SetValue { value } => {
+            let value = value.trim();
+            if !value.is_empty() {
+                candidates.push(value.to_owned());
+            }
+        }
+        _ => {}
+    }
+    candidates.dedup();
+    candidates
 }
 
 /// Whether the deepest window under a click is the dialog's own Cancel
@@ -135,8 +228,36 @@ fn names(text: &str) -> Option<Vec<&str>> {
 
 const RESTRICTED_EXTENSIONS: &[&str] = &[
     "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "wsf", "hta", "lnk", "url", "scf", "exe", "com",
-    "scr", "pif", "msi", "reg",
+    "scr", "pif", "msi", "reg", "js", "jse", "wsh", "msc", "cpl", "msp", "inf",
 ];
+
+/// Folders anywhere on a path that hold credentials or run code on their
+/// own: SSH, GnuPG, cloud and cluster credentials.
+const SENSITIVE_FOLDERS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube"];
+
+/// Adjacent path segments that run code or change tool behavior when a file
+/// lands there: git hooks and config, and PowerShell profiles.
+const SENSITIVE_PAIRS: &[(&str, &str)] = &[
+    (".git", "hooks"),
+    (".git", "config"),
+    ("documents", "windowspowershell"),
+    ("documents", "powershell"),
+];
+
+/// Whether a normalized (lowercase, backslash) path lies in a sensitive
+/// user folder.
+fn in_sensitive_folder(normalized: &str) -> bool {
+    let segments: Vec<&str> = normalized
+        .get(3..)
+        .unwrap_or("")
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    segments.iter().any(|s| SENSITIVE_FOLDERS.contains(s))
+        || segments
+            .windows(2)
+            .any(|pair| SENSITIVE_PAIRS.contains(&(pair[0], pair[1])))
+}
 
 fn final_path(path: &str) -> Result<String, &'static str> {
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -213,6 +334,9 @@ fn restricted(path: &str, folders: &KnownFolders) -> Result<String, (&'static st
             return Err(("protected_folder", normalized));
         }
     }
+    if in_sensitive_folder(&normalized) {
+        return Err(("sensitive_folder", normalized));
+    }
     let name = normalized.rsplit('\\').next().unwrap_or("");
     let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     if RESTRICTED_EXTENSIONS.contains(&ext) {
@@ -226,38 +350,37 @@ pub fn decide(
     state: Option<&DialogState>,
     folders: Option<&KnownFolders>,
 ) -> Result<(), InputRefused> {
-    match input.input {
-        DialogInput::Click { automation_id, .. }
-            if input.cancel_hit || *automation_id == Some("2") =>
-        {
-            return Ok(())
-        }
-        DialogInput::Key { key, modifiers }
-            if modifiers.is_empty()
-                && (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")) =>
-        {
-            return Ok(())
-        }
-        DialogInput::Click { double: true, .. } if input.item_list_hit => {
-            return Err(refusal("item_list_double_click"))
-        }
-        _ => {}
+    // Only a hit test that found the dialog's own Cancel button exempts a
+    // click; an element's AutomationId alone is not proof.
+    if matches!(input.input, DialogInput::Click { .. }) && input.cancel_hit {
+        return Ok(());
+    }
+    if is_plain_escape(input.input) {
+        return Ok(());
+    }
+    if matches!(input.input, DialogInput::Click { double: true, .. }) && input.item_list_hit {
+        return Err(refusal("item_list_double_click"));
+    }
+    if chord_pastes(input.input) {
+        return Err(refusal("paste_unverified"));
     }
     let state = state.ok_or_else(|| refusal("folder_unreadable"))?;
     if state.folder.trim().is_empty() {
         return Err(refusal("folder_unreadable"));
     }
     let folders = folders.ok_or_else(|| refusal("known_folders_unavailable"))?;
-    let names = names(&state.filename).ok_or_else(|| refusal("folder_unreadable"))?;
-    for name in names {
-        let path = destination_path(&state.folder, name);
-        if let Err((rule, normalized)) = restricted(&path, folders) {
-            if rule == "known_folders_unavailable" {
-                return Err(refusal(rule));
+    for candidate in candidate_names(input.input, &state.filename) {
+        let names = names(&candidate).ok_or_else(|| refusal("folder_unreadable"))?;
+        for name in names {
+            let path = destination_path(&state.folder, name);
+            if let Err((rule, normalized)) = restricted(&path, folders) {
+                if rule == "known_folders_unavailable" {
+                    return Err(refusal(rule));
+                }
+                return Err(refusal("restricted_destination")
+                    .with("path", normalized)
+                    .with("rule", rule));
             }
-            return Err(refusal("restricted_destination")
-                .with("path", normalized)
-                .with("rule", rule));
         }
     }
     Ok(())
@@ -267,6 +390,7 @@ pub fn decide(
 pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefused> {
     use windows::core::{BOOL, GUID, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
@@ -278,9 +402,9 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, GetParent, SendMessageTimeoutW,
-        WindowFromPoint, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, GA_ROOT,
-        SMTO_ABORTIFHUNG, WM_GETTEXT,
+        ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID,
+        GetParent, SendMessageTimeoutW, CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
+        CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, SMTO_ABORTIFHUNG, WM_GETTEXT,
     };
 
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -291,6 +415,29 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         let mut buf = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
         String::from_utf16_lossy(&buf[..n])
+    }
+    // The deepest visible, hit-testable window of `root` under a screen
+    // point, or None when the point reaches another top-level window first.
+    // Invisible and click-through windows are skipped the way the system
+    // skips them for mouse input.
+    unsafe fn hit_in(root: HWND, x: i32, y: i32) -> Option<HWND> {
+        let (top, _, _) = crate::input::uipi::click_recipient(x, y);
+        if top != root.0 as u64 {
+            return None;
+        }
+        let mut current = root;
+        loop {
+            let mut point = POINT { x, y };
+            if !ScreenToClient(current, &mut point).as_bool() {
+                return Some(current);
+            }
+            let child =
+                ChildWindowFromPointEx(current, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if child.0.is_null() || child == current {
+                return Some(current);
+            }
+            current = child;
+        }
     }
     unsafe fn text(hwnd: HWND) -> Option<String> {
         let mut buf = vec![0u16; 32768];
@@ -418,21 +565,18 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             ..
         } = input
         {
-            let first = WindowFromPoint(POINT { x: *x, y: *y });
-            let mut hit = first;
-            while !hit.0.is_null() && hit != root {
-                item_list_hit |= GetDlgCtrlID(hit) == 1120 || class(hit) == "SHELLDLL_DefView";
-                hit = GetParent(hit).unwrap_or_default();
-            }
-            if hit == root {
+            if let Some(first) = hit_in(root, *x, *y) {
+                let mut hit = first;
+                while !hit.0.is_null() && hit != root {
+                    item_list_hit |= GetDlgCtrlID(hit) == 1120 || class(hit) == "SHELLDLL_DefView";
+                    hit = GetParent(hit).unwrap_or_default();
+                }
                 cancel_hit = is_dialog_cancel_button(
                     first == root,
                     GetDlgCtrlID(first),
                     &class(first),
                     GetParent(first).ok() == Some(root),
                 );
-            } else {
-                item_list_hit = false;
             }
         }
         let facts = DialogFacts {
@@ -441,20 +585,14 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             item_list_hit,
         };
         // Check unconditional exits before querying any dialog text.
-        if cancel_hit
-            || matches!(
-                input,
-                DialogInput::Click {
-                    automation_id: Some("2"),
-                    ..
-                }
-            )
-            || matches!(input, DialogInput::Key { key, modifiers } if modifiers.is_empty() && (key.eq_ignore_ascii_case("esc") || key.eq_ignore_ascii_case("escape")))
-        {
+        if (cancel_hit && matches!(input, DialogInput::Click { .. })) || is_plain_escape(input) {
             return Ok(());
         }
         if matches!(input, DialogInput::Click { double: true, .. }) && item_list_hit {
             return Err(refusal("item_list_double_click"));
+        }
+        if chord_pastes(input) {
+            return Err(refusal("paste_unverified"));
         }
         let folder = children
             .iter()
@@ -501,7 +639,10 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         // A filter control that cannot be identified may still append an
         // extension, so it counts as unreadable.
         let selected = filter.and_then(|w| selected_filter(w));
-        check_file_type(Some(selected.as_deref()), &state.filename)?;
+        let candidates = candidate_names(input, &state.filename);
+        for candidate in &candidates {
+            check_file_type(Some(selected.as_deref()), candidate)?;
+        }
         let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
         let resolved_folders = KnownFolders {
             windows: resolve_known(&folders.windows)
@@ -511,28 +652,30 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             common_startup: resolve_known(&folders.common_startup)
                 .ok_or_else(|| refusal("known_folders_unavailable"))?,
         };
-        for name in names(&state.filename).ok_or_else(|| refusal("folder_unreadable"))? {
-            let path = normalize(&destination_path(&state.folder, name))
-                .map_err(|_| refusal("folder_unreadable"))?;
-            let (parent, leaf) = path
-                .rsplit_once('\\')
-                .ok_or_else(|| refusal("folder_unreadable"))?;
-            let parent = if parent.len() == 2 && parent.ends_with(':') {
-                format!("{parent}\\")
-            } else {
-                parent.to_owned()
-            };
-            let resolved =
-                resolve_directory(&parent).ok_or_else(|| refusal("folder_unreadable"))?;
-            let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
-                refusal("restricted_destination")
-                    .with("path", path.clone())
-                    .with("rule", rule)
-            })?;
-            if let Err((rule, normalized)) = restricted(&resolved, &resolved_folders) {
-                return Err(refusal("restricted_destination")
-                    .with("path", normalized)
-                    .with("rule", rule));
+        for candidate in &candidates {
+            for name in names(candidate).ok_or_else(|| refusal("folder_unreadable"))? {
+                let path = normalize(&destination_path(&state.folder, name))
+                    .map_err(|_| refusal("folder_unreadable"))?;
+                let (parent, leaf) = path
+                    .rsplit_once('\\')
+                    .ok_or_else(|| refusal("folder_unreadable"))?;
+                let parent = if parent.len() == 2 && parent.ends_with(':') {
+                    format!("{parent}\\")
+                } else {
+                    parent.to_owned()
+                };
+                let resolved =
+                    resolve_directory(&parent).ok_or_else(|| refusal("folder_unreadable"))?;
+                let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
+                    refusal("restricted_destination")
+                        .with("path", path.clone())
+                        .with("rule", rule)
+                })?;
+                if let Err((rule, normalized)) = restricted(&resolved, &resolved_folders) {
+                    return Err(refusal("restricted_destination")
+                        .with("path", normalized)
+                        .with("rule", rule));
+                }
             }
         }
         Ok(())
@@ -629,24 +772,8 @@ mod tests {
     }
     #[test]
     fn cancel_and_escape_remain_available() {
-        let cancel = DialogInput::Click {
-            screen_point: None,
-            automation_id: Some("2"),
-            double: false,
-        };
-        assert!(decide(
-            &DialogFacts {
-                input: &cancel,
-                cancel_hit: false,
-                item_list_hit: false
-            },
-            None,
-            None
-        )
-        .is_ok());
         let pointed_cancel = DialogInput::Click {
             screen_point: Some((10, 10)),
-            automation_id: None,
             double: false,
         };
         assert!(decide(
@@ -700,7 +827,6 @@ mod tests {
     fn item_double_click_and_unreadable_state_refuse() {
         let click = DialogInput::Click {
             screen_point: Some((1, 2)),
-            automation_id: None,
             double: true,
         };
         assert_eq!(
@@ -742,5 +868,182 @@ mod tests {
         assert!(!is_dialog_cancel_button(false, 2, "Button", false));
         assert!(!is_dialog_cancel_button(false, 1, "Button", true));
         assert!(!is_dialog_cancel_button(true, 2, "Button", true));
+    }
+
+    fn facts<'a>(input: &'a DialogInput<'a>) -> DialogFacts<'a> {
+        DialogFacts {
+            input,
+            cancel_hit: false,
+            item_list_hit: false,
+        }
+    }
+
+    fn state(filename: &str) -> DialogState {
+        DialogState {
+            folder: r"C:\Users\u\Documents".into(),
+            filename: filename.into(),
+        }
+    }
+
+    #[test]
+    fn refusals_use_the_shared_save_panel_code() {
+        let refused = check(r"C:\Windows", "a.txt").unwrap_err();
+        assert_eq!(refused.code, "save_panel_restricted");
+        let structured = refused.tool_result().structured_content.unwrap();
+        assert_eq!(structured["code"], "save_panel_restricted");
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(structured["nothing_sent"], true);
+    }
+
+    #[test]
+    fn a_click_is_exempt_only_when_the_hit_test_found_cancel() {
+        let unconfirmed = DialogInput::Click {
+            screen_point: None,
+            double: false,
+        };
+        assert_eq!(
+            decide(&facts(&unconfirmed), None, None).unwrap_err().reason,
+            "folder_unreadable"
+        );
+        assert!(decide(
+            &facts(&unconfirmed),
+            Some(&DialogState {
+                folder: r"C:\Windows".into(),
+                filename: "bad.exe".into()
+            }),
+            Some(&folders())
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn script_and_installer_extensions_are_restricted() {
+        for name in ["a.js", "a.JSE", "a.wsh", "a.msc", "a.cpl", "a.msp", "a.inf"] {
+            assert!(check(r"C:\Users\u\Documents", name).is_err(), "{name}");
+        }
+        assert!(check_file_type(Some(Some("Scripts (*.js)")), "a").is_err());
+        assert!(check(r"C:\Users\u\Documents", "notes.json").is_ok());
+    }
+
+    #[test]
+    fn sensitive_user_folders_are_restricted() {
+        for (folder, name) in [
+            (r"C:\Users\u\.ssh", "authorized_keys"),
+            (r"C:\Users\u", r".ssh\config"),
+            (r"C:\Users\u\.gnupg", "a.txt"),
+            (r"C:\Users\u\.aws", "credentials"),
+            (r"C:\Users\u\.kube", "config"),
+            (r"C:\src\repo\.git\hooks", "pre-commit"),
+            (r"C:\src\repo\.git", "config"),
+            (r"C:\Users\u\Documents\WindowsPowerShell", "profile.txt"),
+            (r"C:\Users\u\OneDrive\Documents\PowerShell", "a.txt"),
+            (r"C:\Users\u\.SSH.", "a.txt"),
+        ] {
+            let refused = check(folder, name).unwrap_err();
+            assert_eq!(
+                refused.detail["rule"], "sensitive_folder",
+                "{folder} {name}"
+            );
+        }
+        for (folder, name) in [
+            (r"C:\src\repo", "config"),
+            (r"C:\src\repo\hooks", "a.txt"),
+            (r"C:\Users\u\Documents", "powershell.txt"),
+            (r"C:\Users\u\ssh", "a.txt"),
+        ] {
+            assert!(check(folder, name).is_ok(), "{folder} {name}");
+        }
+    }
+
+    #[test]
+    fn typed_text_is_checked_as_the_file_name() {
+        for text in [
+            r"C:\Windows\System32\a.txt",
+            r"\\server\share\a.txt",
+            "evil.bat\n",
+            "ok.txt\tC:\\Windows\\x",
+            r"..\.ssh\id_rsa",
+            r#""a.txt" "b.lnk""#,
+        ] {
+            let input = DialogInput::TypeText { text };
+            assert!(
+                decide(&facts(&input), Some(&state("")), Some(&folders())).is_err(),
+                "{text:?}"
+            );
+        }
+        // Appended to the name already in the box.
+        let input = DialogInput::TypeText { text: ".exe" };
+        assert!(decide(&facts(&input), Some(&state("report")), Some(&folders())).is_err());
+        let input = DialogInput::TypeText {
+            text: "report.txt\n",
+        };
+        assert!(decide(&facts(&input), Some(&state("")), Some(&folders())).is_ok());
+        assert!(decide(&facts(&input), None, Some(&folders())).is_err());
+    }
+
+    #[test]
+    fn written_values_are_checked_as_the_file_name() {
+        let input = DialogInput::SetValue {
+            value: r"C:\Users\u\Startup\run.txt",
+        };
+        assert!(decide(&facts(&input), Some(&state("")), Some(&folders())).is_err());
+        let input = DialogInput::SetValue { value: "x.lnk" };
+        assert!(decide(&facts(&input), Some(&state("")), Some(&folders())).is_err());
+        let input = DialogInput::SetValue {
+            value: "report.txt",
+        };
+        assert!(decide(&facts(&input), Some(&state("")), Some(&folders())).is_ok());
+    }
+
+    #[test]
+    fn chords_commit_the_current_name_and_paste_is_refused() {
+        let paste = ["ctrl".to_string(), "v".to_string()];
+        let input = DialogInput::Hotkey { keys: &paste };
+        assert_eq!(
+            decide(&facts(&input), Some(&state("")), Some(&folders()))
+                .unwrap_err()
+                .reason,
+            "paste_unverified"
+        );
+        let shift = ["Shift".to_string()];
+        let input = DialogInput::Key {
+            key: "Insert",
+            modifiers: &shift,
+        };
+        assert_eq!(
+            decide(&facts(&input), Some(&state("")), Some(&folders()))
+                .unwrap_err()
+                .reason,
+            "paste_unverified"
+        );
+        let save = ["alt".to_string(), "s".to_string()];
+        let input = DialogInput::Hotkey { keys: &save };
+        assert!(decide(&facts(&input), Some(&state("bad.exe")), Some(&folders())).is_err());
+        assert!(decide(&facts(&input), Some(&state("good.txt")), Some(&folders())).is_ok());
+        assert!(decide(&facts(&input), None, Some(&folders())).is_err());
+        let escape = ["escape".to_string()];
+        let input = DialogInput::Hotkey { keys: &escape };
+        assert!(decide(&facts(&input), None, None).is_ok());
+    }
+
+    #[test]
+    fn other_input_needs_a_readable_safe_dialog() {
+        let input = DialogInput::Generic;
+        assert_eq!(
+            decide(&facts(&input), None, None).unwrap_err().reason,
+            "folder_unreadable"
+        );
+        assert!(decide(&facts(&input), Some(&state("bad.lnk")), Some(&folders())).is_err());
+        assert!(decide(&facts(&input), Some(&state("good.txt")), Some(&folders())).is_ok());
+        // An empty name in a protected folder still refuses.
+        assert!(decide(
+            &facts(&input),
+            Some(&DialogState {
+                folder: r"C:\Windows".into(),
+                filename: String::new()
+            }),
+            Some(&folders())
+        )
+        .is_err());
     }
 }

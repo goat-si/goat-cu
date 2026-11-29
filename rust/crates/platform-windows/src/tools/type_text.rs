@@ -115,6 +115,13 @@ impl Tool for TypeTextTool {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::TypeText { text: &text },
+            ) {
+                return refusal;
+            }
             let text_len = text.chars().count();
             if args.get("element_token").is_none()
                 && args.get("x").is_none()
@@ -214,6 +221,28 @@ impl Tool for TypeTextTool {
                 }
             }
         };
+
+        // Before the px form's focus click: that click is input too, and its
+        // final point is computed later.
+        if args.get("x").is_some() && args.get("y").is_some() {
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: None,
+                    double: false,
+                },
+            ) {
+                return refusal;
+            }
+        }
+        if let Err(refusal) = crate::input_preflight::check(
+            &args,
+            hwnd,
+            &crate::save_panel::DialogInput::TypeText { text: &text },
+        ) {
+            return refusal;
+        }
 
         if delivery.is_background() && args.get("x").is_some() && args.get("y").is_some() {
             if let Some(result) =

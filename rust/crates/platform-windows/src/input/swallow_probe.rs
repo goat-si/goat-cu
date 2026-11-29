@@ -55,6 +55,19 @@ fn identity_change(previous: &(u32, String), current: &(u32, String)) -> Option<
     }
 }
 
+/// The verdict to report and whether to cache it, given whether Windows
+/// would drop the Driver's input to the foreground window around the probe.
+/// A probe key sent to an elevated foreground window is dropped by the
+/// system, which looks exactly like swallowed input; caching that would
+/// refuse input to every other window for the cache's lifetime.
+pub fn settle(probed: Verdict, foreground_blocked: bool) -> (Verdict, bool) {
+    if foreground_blocked && probed == Verdict::Swallowed {
+        (Verdict::Unknown, false)
+    } else {
+        (probed, true)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub verdict: Verdict,
@@ -138,9 +151,24 @@ mod platform {
             }
             cache.last_invalidation_reason = Some("expired".into());
         }
-        let value = probe();
-        cache.value = Some((value, Instant::now()));
+        if foreground_blocked() {
+            // A probe would only measure the integrity boundary.
+            return Verdict::Unknown;
+        }
+        let (value, cacheable) = super::settle(probe(), foreground_blocked());
+        if cacheable {
+            cache.value = Some((value, Instant::now()));
+        }
         value
+    }
+
+    /// Whether Windows would drop the Driver's input to the current
+    /// foreground window: a higher-integrity or elevated process, or one
+    /// whose level cannot be read.
+    fn foreground_blocked() -> bool {
+        let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        !foreground.0.is_null()
+            && crate::input::uipi::preflight_target(foreground.0 as u64).is_err()
     }
 
     fn override_verdict() -> Option<Verdict> {
@@ -204,7 +232,9 @@ mod platform {
         if unsafe { GetAsyncKeyState(0xfc) } < 0 {
             return Verdict::Unknown;
         }
-        let sent = unsafe { crate::input::delivery::send_input(&[key(false)]) };
+        // The probe tap is released below, so it bypasses the held-input
+        // journal.
+        let sent = unsafe { crate::input::delivery::send_input_unjournaled(&[key(false)]) };
         let start = Instant::now();
         let mut down = false;
         if sent != 0 {
@@ -216,7 +246,7 @@ mod platform {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        let up = unsafe { crate::input::delivery::send_input(&[key(true)]) };
+        let up = unsafe { crate::input::delivery::send_input_unjournaled(&[key(true)]) };
         if sent == 0 || up == 0 {
             Verdict::Unknown
         } else if down {
@@ -445,5 +475,18 @@ mod tests {
             identity_change(&original, &(5, "Default".into())),
             Some("session_changed")
         );
+    }
+
+    #[test]
+    fn a_probe_blocked_by_an_elevated_foreground_is_not_cached_as_swallowed() {
+        assert_eq!(settle(Verdict::Swallowed, true), (Verdict::Unknown, false));
+        assert_eq!(
+            settle(Verdict::Swallowed, false),
+            (Verdict::Swallowed, true)
+        );
+        for verdict in [Verdict::Ok, Verdict::Unknown] {
+            assert_eq!(settle(verdict, true), (verdict, true));
+            assert_eq!(settle(verdict, false), (verdict, true));
+        }
     }
 }

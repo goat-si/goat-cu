@@ -111,6 +111,19 @@ impl Tool for DragTool {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            for target in [
+                hwnd,
+                crate::input_preflight::desktop_target(Some((from_x, from_y))),
+                crate::input_preflight::desktop_target(Some((to_x, to_y))),
+            ] {
+                if let Err(refusal) = crate::input_preflight::check(
+                    &args,
+                    target,
+                    &crate::save_panel::DialogInput::Generic,
+                ) {
+                    return refusal;
+                }
+            }
             if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
                 crate::input::swallow_probe::Action::Drag,
             )
@@ -248,6 +261,12 @@ impl Tool for DragTool {
                 }
             }
         };
+
+        if let Err(refusal) =
+            crate::input_preflight::check(&args, hwnd, &crate::save_panel::DialogInput::Generic)
+        {
+            return refusal;
+        }
 
         // Compute screen-coord endpoints. Same correction as the click
         // tools — bitmap pixels are anchored to the DWM-frame top-left,
