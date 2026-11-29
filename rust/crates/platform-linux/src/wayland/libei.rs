@@ -833,6 +833,7 @@ impl EmissionSink for ReisSink<'_> {
                 ButtonState::Released
             },
         );
+        crate::input::held_journal::note_libei(pressed, false, code);
     }
     fn key(&mut self, code: u32, pressed: bool) {
         use reis::ei::keyboard::KeyState;
@@ -844,6 +845,7 @@ impl EmissionSink for ReisSink<'_> {
                 KeyState::Released
             },
         );
+        crate::input::held_journal::note_libei(pressed, true, code);
     }
     fn frame(&mut self) {
         self.device.frame(self.serial, event_time_us());

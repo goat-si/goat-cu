@@ -336,9 +336,12 @@ pub fn register_tools_with_cursor_and_provider(
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:
 /// read-only commands such as describe/list-tools must not mutate X11 devices.
+/// Besides orphaned MPX devices, this releases keys and buttons that a driver
+/// which exited left held (see [`input::held_journal`]).
 #[cfg(target_os = "linux")]
 pub fn recover_orphaned_mpx_devices() {
     input::release_orphaned_master_pairs();
+    input::held_journal::sweep_at_startup();
 }
 
 #[cfg(test)]

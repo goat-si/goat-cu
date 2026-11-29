@@ -1,6 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+//! Crash-safe record of the keys and mouse buttons this driver holds down.
+//!
+//! A key or button pressed through XTest or libei stays down in the display
+//! server until something releases it. When the driver dies between a press
+//! and its release (killed, crashed, aborted), the user is left with a stuck
+//! modifier or a dragging pointer. Each press is therefore written to
+//! `$XDG_RUNTIME_DIR/goat-cu/held-journal.json` before the next one, and each
+//! release removes it; the next driver start releases what processes that
+//! are gone left behind ([`sweep_at_startup`]).
+//!
+//! - The directory is the user's own (`0700`, not a symlink, owned by the
+//!   effective uid); the files are `0600` and never followed through
+//!   symlinks. Without `XDG_RUNTIME_DIR` there is no journal.
+//! - Writers serialize on `flock` of a separate lock file, and replace the
+//!   journal atomically (temporary file, `fsync`, rename, directory `fsync`).
+//!   A file that does not parse is set aside and the journal starts empty.
+//! - An entry names its process by pid and kernel start time, so a reused
+//!   pid is never mistaken for the process that pressed.
+
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -12,6 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const JOURNAL_FILE: &str = "held-journal.json";
+const LOCK_FILE: &str = "held-journal.lock";
 
 #[derive(Clone, Debug)]
 pub struct Journal {
@@ -61,13 +83,9 @@ pub struct SweepReport {
     pub kept_live: usize,
 }
 
+/// The kernel start time (field 22) in the contents of `/proc/<pid>/stat`.
 pub fn parse_start_ticks(stat: &str) -> Option<u64> {
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    crate::proc_fs::process_start_time_from_stat(stat)
 }
 pub fn process_start_ticks(pid: u32) -> Option<u64> {
     parse_start_ticks(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
@@ -111,11 +129,11 @@ impl Journal {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join("held-journal.lock"))?;
+            .open(self.dir.join(LOCK_FILE))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let path = self.dir.join("held-journal.json");
+        let path = self.dir.join(JOURNAL_FILE);
         let mut state = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -268,6 +286,150 @@ impl Journal {
         })
     }
 }
+
+/// The journal this process writes, under `$XDG_RUNTIME_DIR/goat-cu`; none
+/// when the runtime directory is unset. Unit tests never touch the user's
+/// journal.
+fn global() -> Option<&'static Journal> {
+    static GLOBAL: std::sync::OnceLock<Option<Journal>> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            if cfg!(test) {
+                None
+            } else {
+                Journal::from_env()
+            }
+        })
+        .as_ref()
+}
+
+/// Record one press or release. Best effort: input never waits on or fails
+/// because of the journal, which only helps a later start recover from a
+/// crash. The first failure is logged.
+fn note(backend: Backend, press: bool, held: Held) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(journal) = global() else {
+        return;
+    };
+    let display = match backend {
+        Backend::Xtest => std::env::var("DISPLAY").ok(),
+        Backend::Libei => None,
+    };
+    let result = if press {
+        journal.record_press(backend, display.as_deref(), held)
+    } else {
+        journal.record_release(backend, display.as_deref(), held)
+    };
+    if let Err(error) = result {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("held-input journal unavailable: {error:#}");
+        }
+    }
+}
+
+/// An XTest key (`key`) or button press or release went to the X server.
+/// Wheel and side buttons (4 and up) are released in the same breath as
+/// they are pressed, so only keys and buttons 1 to 3 are recorded.
+pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
+    if !key && !(1..=3).contains(&code) {
+        return;
+    }
+    let code = u32::from(code);
+    note(
+        Backend::Xtest,
+        press,
+        if key {
+            Held::Key(code)
+        } else {
+            Held::Button(code)
+        },
+    );
+}
+
+/// A libei key or button press or release went to the EIS server.
+#[cfg(feature = "portal-input")]
+pub(crate) fn note_libei(press: bool, key: bool, code: u32) {
+    note(
+        Backend::Libei,
+        press,
+        if key {
+            Held::Key(code)
+        } else {
+            Held::Button(code)
+        },
+    );
+}
+
+/// Releases what dead drivers left held.
+///
+/// - XTest: on the entry's X display, only the journaled keys and buttons
+///   that are down right now are released ([`x11_releases`]), so nothing
+///   the server already let go of gets a stray release.
+/// - libei: an EIS server releases a client's devices when the client
+///   disconnects, which a dead process always has, so nothing is left to
+///   send and no portal session is opened for it.
+pub struct SystemReleaser;
+
+impl Releaser for SystemReleaser {
+    fn release(&mut self, entry: &Entry) -> Result<()> {
+        match entry.backend {
+            Backend::Libei => Ok(()),
+            Backend::Xtest => release_xtest(entry),
+        }
+    }
+}
+
+fn release_xtest(entry: &Entry) -> Result<()> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, BUTTON_RELEASE_EVENT, KEY_RELEASE_EVENT};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(entry.display.as_deref())?;
+    let root = conn.setup().roots[screen].root;
+    let keymap = conn.query_keymap()?.reply()?;
+    let pointer = conn.query_pointer(root)?.reply()?;
+    let (keys, buttons) = x11_releases(
+        &entry.keys,
+        &entry.buttons,
+        &keymap.keys,
+        u16::from(pointer.mask),
+    );
+    for code in keys {
+        conn.xtest_fake_input(KEY_RELEASE_EVENT, code as u8, 0, x11rb::NONE, 0, 0, 0)?;
+    }
+    for button in buttons {
+        conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button as u8, 0, x11rb::NONE, 0, 0, 0)?;
+    }
+    conn.get_input_focus()?.reply()?;
+    Ok(())
+}
+
+/// Startup recovery: release what drivers that died left held, and forget
+/// them. Cheap when there is no journal. Entries whose release failed stay
+/// for the next start.
+pub fn sweep_at_startup() -> Option<SweepReport> {
+    let journal = global()?;
+    if !journal.dir.join(JOURNAL_FILE).exists() {
+        return None;
+    }
+    match journal.sweep_abandoned(&mut SystemReleaser) {
+        Ok(report) => {
+            if report.released + report.failed > 0 {
+                tracing::info!(
+                    released = report.released,
+                    failed = report.failed,
+                    kept_live = report.kept_live,
+                    "released input left held by a driver that exited"
+                );
+            }
+            Some(report)
+        }
+        Err(error) => {
+            tracing::warn!("held-input journal sweep failed: {error:#}");
+            None
+        }
+    }
+}
+
 pub fn x11_releases(
     held_keys: &[u32],
     held_buttons: &[u32],
@@ -438,5 +600,49 @@ mod tests {
             ),
             (vec![9, 255], vec![1, 5])
         );
+    }
+}
+
+#[cfg(test)]
+mod system_releaser_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_libei_client_is_forgotten_without_sending_anything() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Journal::at(temp.path().join("journal"));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        journal
+            .with_locked(|state| {
+                state.entries.push(Entry {
+                    pid: dead,
+                    start_ticks: 0,
+                    backend: Backend::Libei,
+                    display: None,
+                    keys: vec![42],
+                    buttons: vec![272],
+                })
+            })
+            .unwrap();
+        let report = journal.sweep_abandoned(&mut SystemReleaser).unwrap();
+        assert_eq!(
+            report,
+            SweepReport {
+                released: 1,
+                failed: 0,
+                kept_live: 0
+            }
+        );
+        assert!(journal
+            .with_locked(|state| state.entries.is_empty())
+            .unwrap());
+    }
+
+    #[test]
+    fn unit_tests_never_write_the_users_journal() {
+        assert!(global().is_none());
+        note_xtest(true, true, 50);
     }
 }

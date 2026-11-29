@@ -408,6 +408,9 @@ pub(crate) fn refusal(
     }))
 }
 
+/// A screen frame: x, y, width, height.
+type Frame = (i32, i32, u32, u32);
+
 /// What a file chooser window shows, as far as the gate needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChooserState {
@@ -418,7 +421,7 @@ pub(crate) struct ChooserState {
     /// (a Qt "Look in" box does; GTK shows folder names only).
     pub folder: Option<PathBuf>,
     /// Push buttons with their screen frames, to name an element-token click.
-    pub buttons: Vec<(String, Option<(i32, i32, u32, u32)>)>,
+    pub buttons: Vec<(String, Option<Frame>)>,
 }
 
 /// One walked accessibility node, as the decision reads it.
@@ -427,7 +430,7 @@ pub(crate) struct ChooserNode {
     pub role: String,
     pub name: Option<String>,
     pub value: Option<String>,
-    pub bounds: Option<(i32, i32, u32, u32)>,
+    pub bounds: Option<Frame>,
 }
 
 /// Signals about a window that do not need its accessibility tree.
@@ -485,7 +488,7 @@ pub(crate) fn read_chooser(nodes: &[ChooserNode], signals: &WindowSignals) -> Op
     if !chooser {
         return None;
     }
-    let buttons: Vec<(String, Option<(i32, i32, u32, u32)>)> = nodes
+    let buttons: Vec<(String, Option<Frame>)> = nodes
         .iter()
         .filter(|node| matches!(node.role.as_str(), "push button" | "button"))
         .map(|node| (node.name.clone().unwrap_or_default(), node.bounds))
@@ -523,7 +526,7 @@ pub(crate) fn read_chooser(nodes: &[ChooserNode], signals: &WindowSignals) -> Op
 
 /// The name of the chooser button at `bounds` (an element-token click knows
 /// its frame but not its label).
-fn button_named_at(state: &ChooserState, bounds: (i32, i32, u32, u32)) -> Option<String> {
+fn button_named_at(state: &ChooserState, bounds: Frame) -> Option<String> {
     state
         .buttons
         .iter()
@@ -534,7 +537,7 @@ fn button_named_at(state: &ChooserState, bounds: (i32, i32, u32, u32)) -> Option
 /// The refusal for `intent` on a chooser showing `state`, if any.
 pub(crate) fn decide(
     intent: &Intent,
-    element_bounds: Option<(i32, i32, u32, u32)>,
+    element_bounds: Option<Frame>,
     state: &ChooserState,
     ctx: &PathContext,
 ) -> Option<Restriction> {
@@ -746,7 +749,7 @@ mod live {
         pid: u32,
         window_id: Option<u64>,
         intent: Intent,
-        element_bounds: Option<(i32, i32, u32, u32)>,
+        element_bounds: Option<Frame>,
     ) -> Option<ToolResult> {
         if classify(&intent) == Verdict::Allow {
             return None;
@@ -778,7 +781,7 @@ pub(crate) async fn refuse_if_save_panel(
     pid: u32,
     window_id: Option<u64>,
     intent: Intent,
-    element_bounds: Option<(i32, i32, u32, u32)>,
+    element_bounds: Option<Frame>,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
     #[cfg(test)]
     if let Some(state) = fixture::shown() {
