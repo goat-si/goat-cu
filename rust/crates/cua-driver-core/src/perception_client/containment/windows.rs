@@ -49,6 +49,13 @@ use super::{
     containment_error, error, os_detail, spawn_error, ContainedChild, ContainmentLimits,
     FilesystemBoundary, RawExit,
 };
+#[cfg(test)]
+use crate::windows_sandbox::classify_app_container_delete;
+use crate::windows_sandbox::{
+    AppContainerCreateError, AppContainerProfile, AttributeListError, ProcThreadAttributeList,
+    SecurityCapabilities, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+};
 
 pub(super) type WorkerStdin = NamedPipeServer;
 pub(super) type WorkerStdout = NamedPipeServer;
@@ -94,9 +101,6 @@ const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
 const SW_HIDE: u16 = 0;
-
-const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
-const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 
 const JOB_OBJECT_LIMIT_PROCESS_TIME: u32 = 0x0000_0002;
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -262,15 +266,6 @@ struct JobBasicUiRestrictions {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct SecurityCapabilities {
-    app_container_sid: *mut c_void,
-    capabilities: *mut c_void,
-    capability_count: u32,
-    reserved: u32,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
 struct SidAndAttributes {
     sid: *mut c_void,
     attributes: u32,
@@ -386,22 +381,6 @@ extern "system" {
     ) -> Bool;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
     fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
-    fn InitializeProcThreadAttributeList(
-        list: *mut c_void,
-        attribute_count: u32,
-        flags: u32,
-        size: *mut usize,
-    ) -> Bool;
-    fn UpdateProcThreadAttribute(
-        list: *mut c_void,
-        flags: u32,
-        attribute: usize,
-        value: *mut c_void,
-        size: usize,
-        previous_value: *mut c_void,
-        return_size: *mut usize,
-    ) -> Bool;
-    fn DeleteProcThreadAttributeList(list: *mut c_void);
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 
@@ -452,7 +431,6 @@ extern "system" {
         dacl: *mut c_void,
         sacl: *mut c_void,
     ) -> u32;
-    fn FreeSid(sid: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "user32")]
@@ -466,19 +444,6 @@ extern "system" {
         attributes: *const SecurityAttributes,
     ) -> Handle;
     fn CloseDesktop(desktop: Handle) -> Bool;
-}
-
-#[link(name = "userenv")]
-extern "system" {
-    fn CreateAppContainerProfile(
-        name: *const u16,
-        display_name: *const u16,
-        description: *const u16,
-        capabilities: *mut c_void,
-        capability_count: u32,
-        sid: *mut *mut c_void,
-    ) -> i32;
-    fn DeleteAppContainerProfile(name: *const u16) -> i32;
 }
 
 /// Owns the job, primary-process duplicate, private desktop and temporary
@@ -1221,12 +1186,7 @@ fn create_suspended(
         std::mem::size_of_val(&handles),
         "failed to restrict the perception worker's inherited handles",
     )?;
-    let mut capabilities = SecurityCapabilities {
-        app_container_sid: container,
-        capabilities: std::ptr::null_mut(),
-        capability_count: 0,
-        reserved: 0,
-    };
+    let mut capabilities = SecurityCapabilities::zero_capability(container);
     attributes.set(
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
         std::ptr::addr_of_mut!(capabilities).cast(),
@@ -1276,39 +1236,28 @@ fn create_suspended(
     })
 }
 
-/// A `PROC_THREAD_ATTRIBUTE_LIST` in a pointer-aligned allocation.
-struct AttributeList {
-    storage: Vec<usize>,
-}
+/// The worker's process attribute list, reporting failures in the
+/// perception worker's error vocabulary.
+struct AttributeList(ProcThreadAttributeList);
 
 impl AttributeList {
     fn new(count: u32) -> Result<Self, VisualParseError> {
-        let mut size: usize = 0;
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size);
-        }
-        if size == 0 {
-            return Err(last_error(
-                "failed to size the perception worker process attribute list",
-            ));
-        }
-        // `Vec<usize>` guarantees the pointer alignment the attribute list
-        // requires; a byte vector does not. The list is only wrapped in the
-        // guard once it initializes, so `Drop` never deletes an unformed list.
-        let mut storage = vec![0_usize; size.div_ceil(std::mem::size_of::<usize>())];
-        if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size)
-        } == FALSE
-        {
-            return Err(last_error(
-                "failed to create the perception worker process attribute list",
-            ));
-        }
-        Ok(Self { storage })
+        ProcThreadAttributeList::new(count)
+            .map(Self)
+            .map_err(|cause| match cause {
+                AttributeListError::Size(cause) => containment_error(
+                    "failed to size the perception worker process attribute list",
+                    os_detail(&cause),
+                ),
+                AttributeListError::Initialize(cause) => containment_error(
+                    "failed to create the perception worker process attribute list",
+                    os_detail(&cause),
+                ),
+            })
     }
 
     fn pointer(&mut self) -> *mut c_void {
-        self.storage.as_mut_ptr().cast()
+        self.0.as_mut_ptr()
     }
 
     fn set(
@@ -1318,38 +1267,15 @@ impl AttributeList {
         size: usize,
         message: &'static str,
     ) -> Result<(), VisualParseError> {
-        let list = self.pointer();
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                attribute,
-                value,
-                size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == FALSE
-        {
-            return Err(last_error(message));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for AttributeList {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteProcThreadAttributeList(self.storage.as_mut_ptr().cast());
-        }
+        // Every caller passes a local that outlives process creation.
+        unsafe { self.0.set(attribute, value, size) }
+            .map_err(|cause| containment_error(message, os_detail(&cause)))
     }
 }
 
 /// The worker's AppContainer identity.
 struct AppContainerSid {
-    sid: *mut c_void,
-    name: Vec<u16>,
-    profile_deleted: bool,
+    profile: AppContainerProfile,
 }
 
 struct AppContainerJournal {
@@ -1710,51 +1636,33 @@ fn recover_acl_profile_journal_with(
     remove_journal_tombstone(path)
 }
 
-// The SID is an owned allocation released by `FreeSid`; no thread-local state
-// is associated with the pointer.
-unsafe impl Send for AppContainerSid {}
-
 impl AppContainerSid {
     fn create(profile_name: &str) -> Result<Self, VisualParseError> {
         validate_profile_name(profile_name)?;
-        let name = wide(profile_name);
-        let display = wide(APP_CONTAINER_DISPLAY_NAME);
-        let description = wide(APP_CONTAINER_DESCRIPTION);
-        let mut sid: *mut c_void = std::ptr::null_mut();
-        let created = unsafe {
-            CreateAppContainerProfile(
-                name.as_ptr(),
-                display.as_ptr(),
-                description.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                &mut sid,
-            )
-        };
-        if created < 0 {
-            return Err(containment_error(
+        let profile = AppContainerProfile::create(
+            profile_name,
+            APP_CONTAINER_DISPLAY_NAME,
+            APP_CONTAINER_DESCRIPTION,
+        )
+        .map_err(|cause| match cause {
+            AppContainerCreateError::Create(status) => containment_error(
                 "failed to create the perception worker AppContainer identity",
-                Some(format!("hresult {created:#010x}")),
-            ));
-        }
-        if sid.is_null() {
-            unsafe {
-                DeleteAppContainerProfile(name.as_ptr());
-            }
-            return Err(containment_error(
+                Some(format!("hresult {status:#010x}")),
+            ),
+            AppContainerCreateError::EmptySid => containment_error(
                 "the perception worker AppContainer identity was empty",
                 None,
-            ));
-        }
-        Ok(Self {
-            sid,
-            name,
-            profile_deleted: false,
-        })
+            ),
+            AppContainerCreateError::InvalidName(cause) => containment_error(
+                "failed to create the perception worker AppContainer identity",
+                Some(cause.to_string()),
+            ),
+        })?;
+        Ok(Self { profile })
     }
 
     fn sid(&self) -> *mut c_void {
-        self.sid
+        self.profile.sid()
     }
 
     #[cfg(test)]
@@ -1766,26 +1674,18 @@ impl AppContainerSid {
     }
 
     fn delete_profile(&mut self) -> Result<(), VisualParseError> {
-        if self.profile_deleted {
-            return Ok(());
-        }
-        let status = unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
-        classify_app_container_delete(status).map_err(|status| {
+        self.profile.delete_profile().map_err(|status| {
             containment_error(
                 "failed to delete the perception worker AppContainer profile",
                 Some(format!("hresult {status:#010x}")),
             )
-        })?;
-        self.profile_deleted = true;
-        Ok(())
+        })
     }
 }
 
 fn delete_app_container_profile(profile_name: &str) -> Result<(), VisualParseError> {
     validate_profile_name(profile_name)?;
-    let name = wide(profile_name);
-    let status = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
-    classify_app_container_delete(status).map_err(|status| {
+    crate::windows_sandbox::delete_app_container_profile(profile_name).map_err(|status| {
         containment_error(
             "failed to delete the perception worker AppContainer profile",
             Some(format!("hresult {status:#010x}")),
@@ -1805,23 +1705,10 @@ impl Drop for AppContainerSid {
                 }
             }
         }
-        if let Some(cause) = failure.filter(|_| !self.profile_deleted) {
+        if let Some(cause) = failure.filter(|_| !self.profile.is_deleted()) {
             tracing::warn!(error = %visual_error_to_io(cause), "failed to delete perception worker AppContainer profile during drop");
         }
-        unsafe {
-            FreeSid(self.sid);
-        }
-    }
-}
-
-fn classify_app_container_delete(status: i32) -> Result<(), i32> {
-    const HRESULT_FILE_NOT_FOUND: i32 = -2_147_024_894;
-    const HRESULT_NOT_FOUND: i32 = -2_147_023_728;
-
-    if status >= 0 || matches!(status, HRESULT_FILE_NOT_FOUND | HRESULT_NOT_FOUND) {
-        Ok(())
-    } else {
-        Err(status)
+        // Dropping the profile frees its SID.
     }
 }
 
