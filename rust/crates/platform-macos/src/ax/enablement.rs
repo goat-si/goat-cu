@@ -526,6 +526,107 @@ pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> boo
     }
 }
 
+/// Invalidate any cached Chromium/Electron enablement state for `pid` (e.g.
+/// after a renderer reload or macOS sleep/wake transition).
+pub fn invalidate_process_enablement(pid: i32) {
+    if let Ok(mut state) = ENABLEMENT_STATE.lock() {
+        state.remove(&pid);
+    }
+}
+
+/// Decision for waking a Chromium/Electron window whose cached enablement may
+/// have gone stale across sleep/wake or a renderer restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WakeAction {
+    /// Native process or within retry backoff; do nothing.
+    NoOp,
+    /// Opted-in process already has a live web area; flush pending updates.
+    FlushOnly,
+    /// Opted-in process lost its web area (or cache is absent/stale); re-opt-in
+    /// and flush pending web updates.
+    ReEnableAndFlush,
+}
+
+pub(super) fn wake_action(
+    cached: Option<&ProcessEnablement>,
+    observed: Option<ProcessStartStamp>,
+    probe_web_content_present: impl FnOnce() -> bool,
+    now: Instant,
+) -> WakeAction {
+    let Some(observed) = observed else {
+        return WakeAction::NoOp;
+    };
+    let Some(cached) = cached else {
+        return WakeAction::ReEnableAndFlush;
+    };
+    if cached.stamp != observed {
+        return WakeAction::ReEnableAndFlush;
+    }
+    match cached.wait {
+        Wait::NotNeeded => WakeAction::NoOp,
+        Wait::Complete => {
+            if probe_web_content_present() {
+                WakeAction::FlushOnly
+            } else {
+                WakeAction::ReEnableAndFlush
+            }
+        }
+        Wait::TimedOut { .. } | Wait::Refused { .. } => {
+            match next_attempt(Some(cached), Some(observed), now) {
+                Attempt::Skip => {
+                    if matches!(cached.wait, Wait::TimedOut { .. }) && probe_web_content_present() {
+                        WakeAction::FlushOnly
+                    } else {
+                        WakeAction::NoOp
+                    }
+                }
+                Attempt::Run { .. } => WakeAction::ReEnableAndFlush,
+            }
+        }
+    }
+}
+
+/// Ensure a Chromium/Electron window's web accessibility tree is awake and
+/// flushed before an observation read.
+///
+/// If the process was previously enabled (`Wait::Complete`) yet its `AXWebArea`
+/// disappeared after sleep/wake or a tab/renderer restart, this invalidates the
+/// stale cache entry, re-asserts `AXManualAccessibility`, and flushes pending
+/// updates. Native processes (`Wait::NotNeeded`) and processes in refusal
+/// backoff are left untouched without walking their AX tree.
+///
+/// # Safety
+///
+/// `app_element` and `window` must be valid `AXUIElementRef`s for `pid`.
+pub unsafe fn wake_chromium_web_content(
+    pid: i32,
+    app_element: AXUIElementRef,
+    window: AXUIElementRef,
+) -> bool {
+    let stamp = process_start_stamp(pid);
+    let cached = ENABLEMENT_STATE
+        .lock()
+        .ok()
+        .and_then(|state| state.get(&pid).copied());
+    let action = wake_action(
+        cached.as_ref(),
+        stamp,
+        || matches!(probe_web_content(window), WebContent::Present { .. }),
+        Instant::now(),
+    );
+    match action {
+        WakeAction::NoOp => false,
+        WakeAction::FlushOnly => flush_pending_web_updates(pid, window),
+        WakeAction::ReEnableAndFlush => {
+            if cached.is_some_and(|c| matches!(c.wait, Wait::Complete)) {
+                invalidate_process_enablement(pid);
+            }
+            ensure_chromium_ax_enabled(pid, app_element);
+            flush_pending_web_updates(pid, window)
+        }
+    }
+}
+
 /// [`flush_pending_web_updates`] for the window holding `element`.
 ///
 /// # Safety
@@ -940,6 +1041,88 @@ mod tests {
             !log.iter()
                 .any(|e| e == &format!("settle:{CHROMIUM_SETTLE_POLL_SECONDS}")),
             "no post-materialization settle when nothing materialized"
+        );
+    }
+
+    #[test]
+    fn wake_action_re_enables_stale_complete_tree_and_respects_backoffs() {
+        let now = Instant::now();
+        let stamp = (200, 30);
+
+        let complete = ProcessEnablement {
+            stamp,
+            wait: Wait::Complete,
+        };
+        assert_eq!(
+            wake_action(Some(&complete), Some(stamp), || true, now),
+            WakeAction::FlushOnly
+        );
+        assert_eq!(
+            wake_action(Some(&complete), Some(stamp), || false, now),
+            WakeAction::ReEnableAndFlush,
+            "missing web area after wake/reload must trigger re-enablement"
+        );
+
+        let native = ProcessEnablement {
+            stamp,
+            wait: Wait::NotNeeded,
+        };
+        assert_eq!(
+            wake_action(
+                Some(&native),
+                Some(stamp),
+                || panic!("native app must not probe AX tree"),
+                now
+            ),
+            WakeAction::NoOp
+        );
+
+        let refused = ProcessEnablement {
+            stamp,
+            wait: Wait::Refused {
+                prior_timeouts: 0,
+                attempted_at: now,
+            },
+        };
+        assert_eq!(
+            wake_action(
+                Some(&refused),
+                Some(stamp),
+                || panic!("refused backoff must not probe AX tree"),
+                now + Duration::from_secs(1)
+            ),
+            WakeAction::NoOp,
+            "must respect refused retry backoff"
+        );
+        assert_eq!(
+            wake_action(
+                Some(&refused),
+                Some(stamp),
+                || panic!("expired backoff re-enables without pre-probing"),
+                now + Duration::from_secs_f64(REFUSED_RETRY_BACKOFF_SECONDS)
+            ),
+            WakeAction::ReEnableAndFlush
+        );
+
+        // Recycled PID with different start stamp triggers fresh enablement without probing.
+        assert_eq!(
+            wake_action(
+                Some(&native),
+                Some((201, 40)),
+                || panic!("recycled pid re-enables without pre-probing"),
+                now
+            ),
+            WakeAction::ReEnableAndFlush
+        );
+        // Unreadable process lifetime fails closed to NoOp without probing.
+        assert_eq!(
+            wake_action(
+                Some(&complete),
+                None,
+                || panic!("dead pid must not probe AX tree"),
+                now
+            ),
+            WakeAction::NoOp
         );
     }
 }

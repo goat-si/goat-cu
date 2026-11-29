@@ -1581,7 +1581,8 @@ fn screencapture_disabled() -> bool {
 
 /// Set once for the life of a runtime a host app owns without `--embedded`:
 /// the SDK's private worker, whose cleared environment has no embedded marker.
-static HOST_OWNED_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_OWNED_RUNTIME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Gives this process the embedded default for `screencapture` (off unless the
 /// host sets `CUA_DRIVER_DISABLE_SCREENCAPTURE=0`), without the rest of
@@ -1693,7 +1694,9 @@ fn overlay_exclusion_method(mode: crate::cursor::overlay::OverlaySharingMode) ->
 /// Whether an overlay window that ScreenCaptureKit does not list is out of the
 /// capture anyway: true for a window marked as not shared, which capture
 /// lists may omit. A shared window missing from the list is an error.
-fn unlisted_overlay_is_excluded(mode: crate::cursor::overlay::OverlaySharingMode) -> bool {
+pub(crate) fn unlisted_overlay_is_excluded(
+    mode: crate::cursor::overlay::OverlaySharingMode,
+) -> bool {
     mode == crate::cursor::overlay::OverlaySharingMode::None
 }
 
@@ -1785,14 +1788,119 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     })
 }
 
+/// Default macOS security, credential-prompt, and password-vault bundle IDs
+/// excluded from display captures at the OS compositor level via
+/// `SCContentFilter(display:excludingWindows:)`.
+pub const DEFAULT_EXCLUDED_SECURITY_BUNDLE_IDS: &[&str] = &[
+    "com.apple.Passwords",
+    "com.apple.keychainaccess",
+    "com.apple.SecurityAgent",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.LocalAuthenticationRemoteService",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+];
+
+/// Compositor-level exclusion policy applied when building a ScreenCaptureKit
+/// display filter (`SCContentFilter::with_excluding_windows`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayMaskPolicy {
+    pub overlay_window_ids: Vec<u32>,
+    /// When `None`, only overlay and denied security/vault bundles are excluded.
+    /// When `Some(set)`, windows owned by PIDs outside `set` are also excluded
+    /// at the compositor level.
+    pub allowed_pids: Option<std::collections::HashSet<i32>>,
+    pub excluded_bundle_ids: Vec<String>,
+}
+
+impl DisplayMaskPolicy {
+    /// Policy that excludes standard macOS security prompts and password vaults.
+    pub fn default_security() -> Self {
+        Self {
+            overlay_window_ids: Vec::new(),
+            allowed_pids: None,
+            excluded_bundle_ids: DEFAULT_EXCLUDED_SECURITY_BUNDLE_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+        }
+    }
+
+    pub fn with_overlay_window_id(mut self, window_id: u32) -> Self {
+        if !self.overlay_window_ids.contains(&window_id) {
+            self.overlay_window_ids.push(window_id);
+        }
+        self
+    }
+
+    pub fn with_allowed_pids(mut self, pids: impl IntoIterator<Item = i32>) -> Self {
+        self.allowed_pids = Some(pids.into_iter().collect());
+        self
+    }
+}
+
+/// Pure selector: given `(window_id, pid, bundle_id)` entries from
+/// `SCShareableContent`, returns the deduplicated list of window IDs to mask
+/// out in `SCContentFilter(display:excludingWindows:)`.
+pub fn select_compositor_excluded_window_ids<'a, I>(
+    windows: I,
+    policy: &DisplayMaskPolicy,
+) -> Vec<u32>
+where
+    I: IntoIterator<Item = (u32, i32, Option<&'a str>)>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut excluded = Vec::new();
+    for (wid, pid, bundle_id) in windows {
+        let is_overlay = policy.overlay_window_ids.contains(&wid);
+        let is_denied_bundle = bundle_id.is_some_and(|b| {
+            policy
+                .excluded_bundle_ids
+                .iter()
+                .any(|deny| deny.eq_ignore_ascii_case(b))
+        });
+        let is_unapproved_pid = policy
+            .allowed_pids
+            .as_ref()
+            .is_some_and(|allow| !allow.contains(&pid));
+        if (is_overlay || is_denied_bundle || is_unapproved_pid) && seen.insert(wid) {
+            excluded.push(wid);
+        }
+    }
+    excluded
+}
+
+/// Capture the main display through ScreenCaptureKit using an explicit
+/// [`DisplayMaskPolicy`] to exclude overlay, security-vault, and unapproved
+/// windows at the compositor level.
+pub fn screenshot_display_bytes_with_policy(policy: &DisplayMaskPolicy) -> anyhow::Result<Vec<u8>> {
+    refuse_without_direct_capture_consent()?;
+    let policy = policy.clone();
+    run_native_capture_worker(
+        display_capture_gate(),
+        DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+        move || screenshot_main_display_sck_with_policy(&policy),
+    )
+}
+
 /// Main display at native pixel size through a ScreenCaptureKit display
-/// filter, with `excluded_window_id` (the overlay) left out. Requires macOS 14
-/// for `SCScreenshotManager`.
+/// filter, excluding `excluded_window_id` (if any) plus default security/vault
+/// bundles. Requires macOS 14 for `SCScreenshotManager`.
 ///
 /// `SCScreenshotManager.captureImage(in:)` would skip the shareable-content
 /// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
 /// for the life of the process.
 fn screenshot_main_display_sck(excluded_window_id: Option<u32>) -> anyhow::Result<Vec<u8>> {
+    let mut policy = DisplayMaskPolicy::default_security();
+    if let Some(wid) = excluded_window_id {
+        policy = policy.with_overlay_window_id(wid);
+    }
+    screenshot_main_display_sck_with_policy(&policy)
+}
+
+fn screenshot_main_display_sck_with_policy(policy: &DisplayMaskPolicy) -> anyhow::Result<Vec<u8>> {
     use core_graphics::display::CGMainDisplayID;
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
@@ -1809,23 +1917,35 @@ fn screenshot_main_display_sck(excluded_window_id: Option<u32>) -> anyhow::Resul
             anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
         })?;
     let windows = content.windows();
-    let excluded: Vec<_> = match excluded_window_id {
-        None => Vec::new(),
-        Some(excluded_window_id) => {
-            match windows
-                .iter()
-                .find(|window| window.window_id() == excluded_window_id)
-            {
-                Some(window) => vec![window],
-                None if unlisted_overlay_is_excluded(crate::cursor::overlay::sharing_mode()) => {
-                    Vec::new()
-                }
-                None => anyhow::bail!(
-                    "ScreenCaptureKit does not list the overlay window {excluded_window_id}"
-                ),
-            }
+    let window_meta: Vec<(u32, i32, Option<String>)> = windows
+        .iter()
+        .map(|window| {
+            let app = window.owning_application();
+            let pid = app.as_ref().map(|a| a.process_id()).unwrap_or(0);
+            let bundle = app.map(|a| a.bundle_identifier()).filter(|b| !b.is_empty());
+            (window.window_id(), pid, bundle)
+        })
+        .collect();
+
+    for &overlay_wid in &policy.overlay_window_ids {
+        let listed = window_meta.iter().any(|(wid, _, _)| *wid == overlay_wid);
+        if !listed && !unlisted_overlay_is_excluded(crate::cursor::overlay::sharing_mode()) {
+            anyhow::bail!("ScreenCaptureKit does not list the overlay window {overlay_wid}");
         }
-    };
+    }
+
+    let excluded_ids: std::collections::HashSet<u32> = select_compositor_excluded_window_ids(
+        window_meta
+            .iter()
+            .map(|(wid, pid, bundle)| (*wid, *pid, bundle.as_deref())),
+        policy,
+    )
+    .into_iter()
+    .collect();
+    let excluded: Vec<_> = windows
+        .iter()
+        .filter(|window| excluded_ids.contains(&window.window_id()))
+        .collect();
 
     let mut filter = SCContentFilter::create()
         .with_display(&display)
@@ -2347,6 +2467,42 @@ mod tests {
         assert_eq!(
             overlay_exclusion_method(OverlaySharingMode::ReadOnly),
             OVERLAY_EXCLUSION_METHOD
+        );
+    }
+
+    #[test]
+    fn display_mask_policy_excludes_vaults_unapproved_pids_and_overlays() {
+        let policy = DisplayMaskPolicy::default_security()
+            .with_overlay_window_id(900)
+            .with_allowed_pids([100, 101]);
+
+        let windows = [
+            (10, 100, Some("com.apple.TextEdit")),
+            (11, 101, Some("com.apple.Passwords")),
+            (12, 101, Some("com.1password.1password")),
+            (13, 101, Some("com.bitwarden.desktop")),
+            (14, 200, Some("com.apple.Safari")),
+            (900, 100, Some("com.example.overlay")),
+            (15, 101, Some("com.apple.Notes")),
+        ];
+
+        let excluded = select_compositor_excluded_window_ids(windows, &policy);
+        assert_eq!(excluded, vec![11, 12, 13, 14, 900]);
+    }
+
+    #[test]
+    fn display_mask_policy_without_pid_allowlist_masks_only_overlays_and_denied_bundles() {
+        let policy = DisplayMaskPolicy::default_security().with_overlay_window_id(77);
+        let windows = [
+            (1, 50, Some("com.apple.SecurityAgent")),
+            (2, 51, Some("com.apple.LocalAuthenticationRemoteService")),
+            (3, 52, Some("com.apple.TextEdit")),
+            (77, 53, None),
+            (77, 53, None), // duplicate window ID must appear once
+        ];
+        assert_eq!(
+            select_compositor_excluded_window_ids(windows, &policy),
+            vec![1, 2, 77]
         );
     }
     use std::cell::Cell;

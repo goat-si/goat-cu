@@ -82,6 +82,12 @@ extern "C" {
         max_values: CFIndex,
         values: *mut CFArrayRef,
     ) -> AXError;
+    pub fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        parameterized_attribute: CFStringRef,
+        parameter: CFTypeRef,
+        result: *mut CFTypeRef,
+    ) -> AXError;
     pub fn AXUIElementCopyAttributeNames(
         element: AXUIElementRef,
         names: *mut CFArrayRef,
@@ -242,6 +248,120 @@ struct CGPointValue {
 struct CGSizeValue {
     width: f64,
     height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CFRange {
+    pub location: CFIndex,
+    pub length: CFIndex,
+}
+
+// ── AXObserver opaque type & functions ───────────────────────────────────────
+
+pub type AXObserverRef = *mut c_void;
+
+pub type AXObserverCallback = unsafe extern "C" fn(
+    observer: AXObserverRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+    refcon: *mut c_void,
+);
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    pub fn AXObserverCreate(
+        application: i32,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> AXError;
+    pub fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> AXError;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> AXError;
+    pub fn AXObserverGetRunLoopSource(
+        observer: AXObserverRef,
+    ) -> core_foundation::runloop::CFRunLoopSourceRef;
+}
+
+/// Read the visible character slice of a long-text AX element using
+/// `AXVisibleCharacterRange` + `AXStringForRange`, clamping the requested
+/// slice to `max_chars` so massive documents do not copy their entire buffer.
+///
+/// Returns `Some((location, visible_length, text))` when the element supports
+/// both attributes and the visible slice is non-empty.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn copy_visible_character_range_string(
+    element: AXUIElementRef,
+    max_chars: usize,
+) -> Option<(usize, usize, String)> {
+    if max_chars == 0 {
+        return None;
+    }
+    let range_attr = CFStr::new("AXVisibleCharacterRange");
+    let mut range_value: CFTypeRef = std::ptr::null();
+    let err =
+        AXUIElementCopyAttributeValue(element, range_attr.as_concrete_TypeRef(), &mut range_value);
+    if err != kAXErrorSuccess || range_value.is_null() {
+        return None;
+    }
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    let extracted = core_foundation::base::CFGetTypeID(range_value) == AXValueGetTypeID()
+        && AXValueGetType(range_value as AXValueRef) == kAXValueCFRangeType
+        && AXValueGetValue(
+            range_value as AXValueRef,
+            kAXValueCFRangeType,
+            (&mut range as *mut CFRange).cast(),
+        );
+    CFRelease(range_value);
+    if !extracted || range.location < 0 || range.length <= 0 {
+        return None;
+    }
+
+    let loc = usize::try_from(range.location).ok()?;
+    let visible_len = usize::try_from(range.length).ok()?;
+    let request_len = visible_len.min(max_chars);
+    let clamped_len = CFIndex::try_from(request_len).ok()?;
+    range.location.checked_add(clamped_len)?;
+    let clamped = CFRange {
+        location: range.location,
+        length: clamped_len,
+    };
+    let param = AXValueCreate(kAXValueCFRangeType, (&clamped as *const CFRange).cast());
+    if param.is_null() {
+        return None;
+    }
+
+    let string_attr = CFStr::new("AXStringForRange");
+    let mut out_value: CFTypeRef = std::ptr::null();
+    let text_err = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        string_attr.as_concrete_TypeRef(),
+        param as CFTypeRef,
+        &mut out_value,
+    );
+    CFRelease(param as CFTypeRef);
+    if text_err != kAXErrorSuccess || out_value.is_null() {
+        return None;
+    }
+    let slice = string_from_cf(out_value);
+    CFRelease(out_value);
+    slice
+        .filter(|s| !s.is_empty())
+        .map(|s| (loc, visible_len, s))
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────────
@@ -1237,13 +1357,19 @@ pub unsafe fn enable_chromium_accessibility(
 fn choose_accessibility_opt_in(
     mut set_true: impl FnMut(&str) -> AXError,
     is_chromium_family: impl FnOnce() -> bool,
-    reads_true: impl FnOnce(&str) -> bool,
+    mut reads_true: impl FnMut(&str) -> bool,
 ) -> AccessibilityOptIn {
     let manual = set_true("AXManualAccessibility");
     if manual == kAXErrorSuccess {
         return AccessibilityOptIn::ManualAccessibility;
     }
-    if manual != kAXErrorAttributeUnsupported {
+    if manual != kAXErrorAttributeUnsupported && manual != kAXErrorNotImplemented {
+        // Some Chromium/Electron builds return an error on redundant writes
+        // when `AXManualAccessibility` is already active; confirm via readback
+        // before declaring the opt-in rejected.
+        if reads_true("AXManualAccessibility") {
+            return AccessibilityOptIn::ManualAccessibility;
+        }
         // A transient error (e.g. timeout / app busy) rather than a hard
         // "this app has no such attribute" — don't bother with the legacy
         // fallback, and don't claim enablement happened.
@@ -1938,5 +2064,43 @@ mod tests {
             assert_eq!(unsafe { string_from_cf(value.as_CFTypeRef()) }, None);
         }
         assert_eq!(unsafe { stringish_from_cf(value.as_CFTypeRef()) }, None);
+    }
+
+    #[test]
+    fn manual_accessibility_readback_accepts_already_enabled_chromium() {
+        let mut writes = Vec::new();
+        let outcome = choose_accessibility_opt_in(
+            |attr| {
+                writes.push(attr.to_owned());
+                kAXErrorFailure
+            },
+            || true,
+            |attr| attr == "AXManualAccessibility",
+        );
+        assert_eq!(outcome, AccessibilityOptIn::ManualAccessibility);
+        assert_eq!(
+            writes,
+            vec!["AXManualAccessibility"],
+            "must not fall back to AXEnhancedUserInterface when AXManualAccessibility reads true"
+        );
+    }
+
+    #[test]
+    fn not_implemented_manual_accessibility_falls_back_for_chromium_only() {
+        let chromium = choose_accessibility_opt_in(
+            |attr| {
+                if attr == "AXManualAccessibility" {
+                    kAXErrorNotImplemented
+                } else {
+                    kAXErrorSuccess
+                }
+            },
+            || true,
+            |_| false,
+        );
+        assert_eq!(chromium, AccessibilityOptIn::EnhancedUserInterface);
+
+        let native = choose_accessibility_opt_in(|_| kAXErrorNotImplemented, || false, |_| false);
+        assert_eq!(native, AccessibilityOptIn::NotNeeded);
     }
 }

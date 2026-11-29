@@ -795,4 +795,74 @@ mod tests {
         );
         assert!(plain.structured_content.is_none());
     }
+
+    #[test]
+    fn multi_monitor_negative_origin_and_notch_offset_preserve_retina_roundtrip_invariants() {
+        // External 1x monitor left of primary (negative origin) + built-in 2x
+        // display with 37pt notch menu bar offset.
+        let cases = [
+            (
+                WindowBounds {
+                    x: -1920.0,
+                    y: -120.0,
+                    width: 1280.0,
+                    height: 800.0,
+                },
+                1.0,
+                (312.5, 418.25),
+            ),
+            (
+                WindowBounds {
+                    x: 0.0,
+                    y: 37.0,
+                    width: 1512.0,
+                    height: 945.0,
+                },
+                2.0,
+                (755.4, 472.6),
+            ),
+            (
+                WindowBounds {
+                    x: -400.0,
+                    y: 38.0,
+                    width: 1000.0,
+                    height: 700.0,
+                },
+                2.0,
+                (500.25, 349.75),
+            ),
+        ];
+
+        for (bounds, scale, (pt_x, pt_y)) in cases {
+            let b = basis(bounds.x, bounds.y, bounds.width, bounds.height);
+            let resolved = resolve_window_points(42, &b, &[(pt_x, pt_y)], Some(bounds.clone()))
+                .expect("window points inside multi-monitor frame must resolve");
+            recheck(
+                PointSpace::WindowPoints(b),
+                42,
+                resolved.frame.as_ref(),
+                Some(bounds.clone()),
+            )
+            .expect("unchanged multi-monitor frame must pass recheck");
+
+            // Check WindowPoints (scale 1.0) screen projection agrees with Retina px roundtrip.
+            let (wp_sx, wp_sy, lx, ly) = resolved.frame.as_ref().unwrap().to_screen(pt_x, pt_y);
+            assert_eq!((lx, ly), (pt_x, pt_y));
+
+            let retina_frame = super::super::px_frame::WindowPxFrame {
+                bounds: bounds.clone(),
+                scale,
+            };
+            let (rt_sx, rt_sy) =
+                super::super::px_frame::verify_retina_roundtrip(&retina_frame, pt_x, pt_y, scale)
+                    .expect("Retina DPI roundtrip must stay within 0.5/scale pt");
+            let max_err = 0.5 / scale + 1e-6;
+            assert!((wp_sx - rt_sx).abs() <= max_err);
+            assert!((wp_sy - rt_sy).abs() <= max_err);
+            assert!(
+                max_err <= BASIS_TOLERANCE_PT,
+                "Retina rounding error must always remain strictly within BASIS_TOLERANCE_PT"
+            );
+        }
+    }
 }

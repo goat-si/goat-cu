@@ -40,6 +40,53 @@ impl WindowPxFrame {
     }
 }
 
+/// Verify the `point -> rounded pixel -> screen point` Retina DPI roundtrip
+/// invariant against `frame`, guaranteeing drift stays within `0.5 / scale`
+/// logical points across 1×–4× backing scales and arbitrary display origins.
+pub fn verify_retina_roundtrip(
+    frame: &WindowPxFrame,
+    pt_x: f64,
+    pt_y: f64,
+    scale: f64,
+) -> Result<(f64, f64), String> {
+    if !(scale.is_finite() && (1.0..=4.0).contains(&scale)) {
+        return Err(format!("invalid backing scale factor: {scale}"));
+    }
+    if !(frame.scale.is_finite() && frame.scale > 0.0) {
+        return Err(format!("invalid frame scale factor: {}", frame.scale));
+    }
+    if (frame.scale - scale).abs() > 1e-6 {
+        return Err(format!(
+            "frame scale {} does not match requested backing scale {scale}",
+            frame.scale
+        ));
+    }
+    if !(frame.bounds.x.is_finite() && frame.bounds.y.is_finite()) {
+        return Err(format!(
+            "non-finite window origin: ({}, {})",
+            frame.bounds.x, frame.bounds.y
+        ));
+    }
+    if !(pt_x.is_finite() && pt_y.is_finite()) {
+        return Err(format!("non-finite local point: ({pt_x}, {pt_y})"));
+    }
+    let px_x = (pt_x * scale).round();
+    let px_y = (pt_y * scale).round();
+    let (sx, sy, _, _) = frame.to_screen(px_x, px_y);
+    let expected_sx = frame.bounds.x + pt_x;
+    let expected_sy = frame.bounds.y + pt_y;
+    let max_err = 0.5 / scale + 1e-6;
+    if !(sx.is_finite() && sy.is_finite())
+        || (sx - expected_sx).abs() > max_err
+        || (sy - expected_sy).abs() > max_err
+    {
+        return Err(format!(
+            "Retina DPI roundtrip drift ({sx}, {sy}) vs ({expected_sx}, {expected_sy}) at scale {scale}"
+        ));
+    }
+    Ok((sx, sy))
+}
+
 /// Why a window-local pixel action cannot be translated.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PxFrameError {
@@ -714,5 +761,64 @@ mod tests {
                 .contains("list_windows"),
             "the refusal must name the retry path"
         );
+    }
+
+    #[test]
+    fn verify_retina_roundtrip_holds_across_scales_negative_origins_and_notch_offsets() {
+        let origins = [
+            (0.0, 0.0),        // primary display top-left
+            (0.0, 37.0),       // built-in Retina display below notch menu bar
+            (0.0, 38.0),       // alternate notch menu bar height
+            (-1920.0, 0.0),    // left external monitor
+            (-2560.0, -320.0), // upper-left external monitor
+            (1512.0, -140.0),  // right external monitor offset upward
+        ];
+        let local_points = [
+            (0.0, 0.0),
+            (0.3, 0.7),
+            (127.25, 255.75),
+            (499.6, 333.4),
+            (1023.8, 767.1),
+        ];
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for (ox, oy) in origins {
+                let frame = WindowPxFrame {
+                    bounds: WindowBounds {
+                        x: ox,
+                        y: oy,
+                        width: 1200.0,
+                        height: 800.0,
+                    },
+                    scale,
+                };
+                for (pt_x, pt_y) in local_points {
+                    let (sx, sy) = verify_retina_roundtrip(&frame, pt_x, pt_y, scale)
+                        .unwrap_or_else(|e| panic!("failed at scale={scale} origin=({ox},{oy}) pt=({pt_x},{pt_y}): {e}"));
+                    let max_err = 0.5 / scale + 1e-6;
+                    assert!((sx - (ox + pt_x)).abs() <= max_err);
+                    assert!((sy - (oy + pt_y)).abs() <= max_err);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_retina_roundtrip_rejects_invalid_and_mismatched_scales() {
+        let f2 = frame(2.0);
+        for bad_scale in [0.0, -1.0, 0.5, 4.5, f64::NAN, f64::INFINITY] {
+            assert!(verify_retina_roundtrip(&f2, 50.0, 50.0, bad_scale).is_err());
+        }
+        // Frame scale 1.0 vs requested scale 2.0 must fail even at local (0, 0).
+        let f1 = frame(1.0);
+        assert!(verify_retina_roundtrip(&f1, 0.0, 0.0, 2.0).is_err());
+        assert!(verify_retina_roundtrip(&f1, 50.0, 50.0, 2.0).is_err());
+        // Non-finite coordinates and non-finite window origins are rejected.
+        assert!(verify_retina_roundtrip(&f2, f64::NAN, 10.0, 2.0).is_err());
+        let mut nan_origin = frame(2.0);
+        nan_origin.bounds.x = f64::NAN;
+        assert!(verify_retina_roundtrip(&nan_origin, 10.0, 10.0, 2.0).is_err());
+        nan_origin.bounds.x = 0.0;
+        nan_origin.bounds.y = f64::INFINITY;
+        assert!(verify_retina_roundtrip(&nan_origin, 10.0, 10.0, 2.0).is_err());
     }
 }

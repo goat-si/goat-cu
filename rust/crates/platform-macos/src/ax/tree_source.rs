@@ -101,6 +101,12 @@ pub(crate) trait AxTreeSource {
     fn position(&self, element: &Self::Element) -> Read<(f64, f64)>;
     fn size(&self, element: &Self::Element) -> Read<(f64, f64)>;
     fn value(&self, element: &Self::Element) -> Result<Option<StringishAttrValue>, AXError>;
+    /// Optional viewport-clipped text read (`AXVisibleCharacterRange` +
+    /// `AXStringForRange`) for long-text elements. Returning `None` falls back
+    /// to [`Self::observed_value`].
+    fn visible_range_value(&self, _element: &Self::Element) -> Option<(usize, usize, String)> {
+        None
+    }
     fn observed_value(
         &self,
         element: &Self::Element,

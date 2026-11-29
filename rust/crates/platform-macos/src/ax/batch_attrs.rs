@@ -181,6 +181,54 @@ pub(super) unsafe fn finish_batch(error: AXError, value: CFTypeRef, expected: us
     }
 }
 
+/// Const-compatible check ensuring `"AXValue"` never enters a first-pass
+/// classification batch before security screening runs.
+pub(crate) const fn contains_value_attribute(names: &[&str]) -> bool {
+    const VALUE: &[u8] = b"AXValue";
+    let mut i = 0;
+    while i < names.len() {
+        let candidate = names[i].as_bytes();
+        if candidate.len() == VALUE.len() {
+            let mut j = 0;
+            let mut same = true;
+            while j < VALUE.len() {
+                if candidate[j] != VALUE[j] {
+                    same = false;
+                    break;
+                }
+                j += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Compile-time guarded attribute list for pre-classification AX batches.
+///
+/// Constructing this type with `"AXValue"` in `names` fails at compile time
+/// (or panics immediately in dynamic contexts), preventing accidental
+/// pre-classification reads of password/secure field values.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClassificationBatchNames(&'static [&'static str]);
+
+impl ClassificationBatchNames {
+    pub(crate) const fn new(names: &'static [&'static str]) -> Self {
+        assert!(
+            !contains_value_attribute(names),
+            "classification batch must never include AXValue"
+        );
+        Self(names)
+    }
+
+    pub(crate) const fn as_slice(self) -> &'static [&'static str] {
+        self.0
+    }
+}
+
 /// `element` must be a live AX element; the result owns any copied array.
 pub(crate) unsafe fn copy_attrs_batch(element: AXUIElementRef, names: &[&str]) -> BatchRead {
     let names: Vec<_> = names.iter().map(|name| CFString::new(name)).collect();
@@ -193,6 +241,14 @@ pub(crate) unsafe fn copy_attrs_batch(element: AXUIElementRef, names: &[&str]) -
         &mut values,
     );
     finish_batch(error, values as CFTypeRef, names.len())
+}
+
+/// Batched classification read that statically forbids `"AXValue"`.
+pub(crate) unsafe fn copy_classification_batch(
+    element: AXUIElementRef,
+    names: ClassificationBatchNames,
+) -> BatchRead {
+    copy_attrs_batch(element, names.as_slice())
 }
 
 /// Identity and scope reads require an answered, well-typed slot for every
@@ -537,5 +593,23 @@ mod tests {
                 BatchFailureAction::Replay
             );
         }
+    }
+
+    #[test]
+    fn classification_batch_names_rejects_ax_value_and_accepts_metadata() {
+        assert!(!contains_value_attribute(&[
+            "AXRole",
+            "AXTitle",
+            "AXSubrole"
+        ]));
+        assert!(contains_value_attribute(&["AXRole", "AXValue"]));
+        let guard = ClassificationBatchNames::new(&["AXRole", "AXTitle"]);
+        assert_eq!(guard.as_slice(), &["AXRole", "AXTitle"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "classification batch must never include AXValue")]
+    fn classification_batch_names_panics_when_ax_value_is_present() {
+        let _ = ClassificationBatchNames::new(&["AXRole", "AXValue"]);
     }
 }

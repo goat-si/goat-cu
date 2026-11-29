@@ -67,6 +67,7 @@ mod pixel_focus;
 pub(crate) mod pixel_restore;
 mod pixel_route;
 pub(crate) mod px_frame;
+pub use px_frame::verify_retina_roundtrip;
 mod set_config;
 mod stray_popup;
 mod type_text_chars;

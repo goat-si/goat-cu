@@ -1,6 +1,8 @@
 //! Attribute and child access for label construction.
 use super::bindings::{copy_bool_attr, copy_children, copy_string_attr, AXUIElementRef};
-use super::content_attrs::{AttrStatus, CLASSIFICATION_ATTRIBUTES};
+#[cfg(test)]
+use super::content_attrs::CLASSIFICATION_ATTRIBUTES;
+use super::content_attrs::{AttrStatus, CLASSIFICATION_BATCH_GUARD};
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 pub(crate) trait LabelReader {
@@ -33,7 +35,9 @@ impl LabelReader for NativeLabelReader {
         unsafe { super::content_attrs::read_string_status(element, name) }
     }
     fn security_batch(&mut self, element: Self::Element) -> Option<[AttrStatus; 8]> {
-        match unsafe { super::batch_attrs::copy_attrs_batch(element, &CLASSIFICATION_ATTRIBUTES) } {
+        match unsafe {
+            super::batch_attrs::copy_classification_batch(element, CLASSIFICATION_BATCH_GUARD)
+        } {
             super::batch_attrs::BatchRead::Slots(slots) => Some(std::array::from_fn(|i| {
                 super::content_attrs::string_slot(&slots, i)
             })),
