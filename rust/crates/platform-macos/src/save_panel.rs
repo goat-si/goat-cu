@@ -756,13 +756,13 @@ fn probe_ax_panel(
 /// 2. the XPC panel overlaps a targeted on-screen window of `target_pid` and is
 ///    stacked at or above it in WindowServer order (covers backgrounded host
 ///    windows with an attached XPC sheet).
-fn associated_xpc_panel_windows<'a, FIsXpc>(
-    windows: &'a [crate::windows::WindowInfo],
+fn associated_xpc_panel_windows<FIsXpc>(
+    windows: &[crate::windows::WindowInfo],
     target_pid: i32,
     target_window_id: Option<u32>,
     frontmost_pid: Option<i32>,
     is_xpc_panel: FIsXpc,
-) -> Vec<&'a crate::windows::WindowInfo>
+) -> Vec<&crate::windows::WindowInfo>
 where
     FIsXpc: Fn(&crate::windows::WindowInfo) -> bool,
 {
@@ -1469,13 +1469,11 @@ mod tests {
         window_id: u32,
         pid: i32,
         app_name: &str,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
+        bounds: (f64, f64, f64, f64),
         layer: i32,
         z_index: usize,
     ) -> crate::windows::WindowInfo {
+        let (x, y, width, height) = bounds;
         crate::windows::WindowInfo {
             window_id,
             pid,
@@ -1512,24 +1510,25 @@ mod tests {
                 xpc_wid,
                 xpc_pid,
                 "Open and Save Panel Service",
-                120.0,
-                100.0,
-                500.0,
-                350.0,
+                (120.0, 100.0, 500.0, 350.0),
                 0,
                 10,
             ),
             // Sandboxed host document window behind its sheet.
-            test_window(host_wid, host_pid, "TextEdit", 100.0, 80.0, 700.0, 500.0, 0, 9),
+            test_window(
+                host_wid,
+                host_pid,
+                "TextEdit",
+                (100.0, 80.0, 700.0, 500.0),
+                0,
+                9,
+            ),
             // Unrelated background app far away on screen.
             test_window(
                 other_wid,
                 other_pid,
                 "Calculator",
-                950.0,
-                600.0,
-                250.0,
-                300.0,
+                (950.0, 600.0, 250.0, 300.0),
                 0,
                 5,
             ),
@@ -1569,14 +1568,18 @@ mod tests {
                 xpc_wid,
                 xpc_pid,
                 "Open and Save Panel Service",
-                850.0,
-                100.0,
-                500.0,
-                350.0,
+                (850.0, 100.0, 500.0, 350.0),
                 0,
                 10,
             ),
-            test_window(host_wid, host_pid, "TextEdit", 50.0, 80.0, 400.0, 300.0, 0, 9),
+            test_window(
+                host_wid,
+                host_pid,
+                "TextEdit",
+                (50.0, 80.0, 400.0, 300.0),
+                0,
+                9,
+            ),
         ];
         let front_err = guard_target_action_with(
             host_pid,
