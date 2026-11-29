@@ -263,6 +263,8 @@ fn hand_back_label(hand_back: HandBack) -> &'static str {
     match hand_back {
         HandBack::NotMoved => "not_moved",
         HandBack::Restored => "restored",
+        HandBack::DeferredAfterDrain { .. } => "deferred_after_drain",
+        HandBack::KeptForBatch => "kept_for_batch",
         HandBack::Deferred => "deferred",
         HandBack::NoTarget => "no_target",
         HandBack::NotConfirmed => "not_confirmed",
