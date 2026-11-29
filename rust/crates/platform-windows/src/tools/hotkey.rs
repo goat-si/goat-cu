@@ -130,8 +130,12 @@ impl Tool for HotkeyTool {
                 Err(error) => return ToolResult::error(error.to_string()),
             };
             let key_display = full_keys.join("+");
-            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
-                crate::input::swallow_probe::Action::Chord,
+            let fallback_key = key.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                full_keys.len() != 1,
+                || Ok(()),
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
             )
             .await
             {
@@ -246,6 +250,15 @@ impl Tool for HotkeyTool {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
             if let (Some(cx), Some(cy)) = (px, py) {
+                if delivery.is_foreground() && full_keys.len() != 1 {
+                    if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                        crate::input::swallow_probe::Action::Chord,
+                    )
+                    .await
+                    {
+                        return result;
+                    }
+                }
                 if elem_idx.is_some() {
                     return ToolResult::error(
                         "Pass either element_token (ax) or x,y (px) to hotkey, not both.",
@@ -398,19 +411,29 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
-        if use_send_input && has_modifiers {
-            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
-                crate::input::swallow_probe::Action::Chord,
+        let focus_target = elem_idx.map(|idx| {
+            let point = admitted.as_ref().map(|element| element.center);
+            (idx, point)
+        });
+        if use_send_input {
+            let fallback_key = key.clone();
+            let fallback_admitted = admitted.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                full_keys.len() != 1,
+                move || {
+                    if let Some((idx, _)) = focus_target {
+                        focus_cached_element_for_foreground(&fallback_admitted, hwnd, idx, None)?;
+                    }
+                    Ok(())
+                },
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
             )
             .await
             {
                 return result;
             }
         }
-        let focus_target = elem_idx.map(|idx| {
-            let point = admitted.as_ref().map(|element| element.center);
-            (idx, point)
-        });
         let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();
             move || {

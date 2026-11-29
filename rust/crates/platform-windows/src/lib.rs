@@ -99,6 +99,9 @@ pub fn install_pointer_shape_backend() -> bool {
 mod process_instance;
 
 #[cfg(any(target_os = "windows", test))]
+mod window_state_core;
+
+#[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
 #[cfg(any(target_os = "windows", test))]

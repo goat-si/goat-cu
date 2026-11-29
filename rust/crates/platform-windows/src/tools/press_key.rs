@@ -103,6 +103,17 @@ impl Tool for PressKeyTool {
             ) {
                 return refusal;
             }
+            let fallback_key = key.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                || Ok(()),
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
+            .await
+            {
+                return result;
+            }
             return match tokio::task::spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
@@ -215,6 +226,15 @@ impl Tool for PressKeyTool {
         // below. Mirrors macOS press_key.
         let px_focus = match px_point {
             Some((cx, cy)) => {
+                if delivery.is_foreground() && !mods.is_empty() {
+                    if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                        crate::input::swallow_probe::Action::Chord,
+                    )
+                    .await
+                    {
+                        return result;
+                    }
+                }
                 let from_zoom = args
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
@@ -374,6 +394,23 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
+            let fallback_key = key.clone();
+            let fallback_admitted = admitted.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                move || {
+                    if let Some((idx, _)) = focus_target {
+                        focus_cached_element_for_foreground(&fallback_admitted, hwnd, idx, None)?;
+                    }
+                    Ok(())
+                },
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
+            .await
+            {
+                return result;
+            }
             let send_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -397,6 +434,19 @@ impl Tool for PressKeyTool {
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),
             };
+        }
+        if px_focus && delivery == DeliveryMode::Foreground {
+            let fallback_key = key.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                || Ok(()),
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
+            .await
+            {
+                return result;
+            }
         }
         let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();

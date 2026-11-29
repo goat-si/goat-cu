@@ -228,6 +228,20 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    cx,
+                    cy,
+                    2,
+                    "left",
+                    args.get("modifier").is_some_and(|value| {
+                        !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
+                    }),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
@@ -360,6 +374,20 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    sx_i,
+                    sy_i,
+                    2,
+                    "left",
+                    args.get("modifier").is_some_and(|value| {
+                        !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
+                    }),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };

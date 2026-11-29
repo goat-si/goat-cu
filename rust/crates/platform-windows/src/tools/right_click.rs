@@ -226,6 +226,18 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    cx,
+                    cy,
+                    1,
+                    "right",
+                    !modifiers.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
@@ -340,6 +352,18 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    sx_i,
+                    sy_i,
+                    1,
+                    "right",
+                    !modifiers.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };

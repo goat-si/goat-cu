@@ -392,6 +392,45 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
             y: sy as f64,
         },
     );
+    if matches!(mode, Transport::Foreground) {
+        match crate::input::swallow_probe::health().await {
+            Ok(crate::input::swallow_probe::Verdict::Swallowed) => {
+                if !modifiers.is_empty() || !matches!(button.as_str(), "left" | "right") {
+                    return Some(crate::input::swallow_probe::refusal());
+                }
+                let snapshot_id = snapshot_id.to_owned();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::input::swallow_probe::with_foreground(
+                        hwnd,
+                        || Ok(()),
+                        |_| {
+                            let live =
+                                crate::capture::read_live_frame(hwnd).map_err(|_| BasisRefusal {
+                                    code: "stale_basis",
+                                    reason: "live_frame_unavailable",
+                                });
+                            if let Err(refusal) = basis_click::dispatch_check(&basis, live) {
+                                return Ok(Err(basis.refusal(refusal.code, refusal.reason, None)));
+                            }
+                            crate::input::inject::foreground_pen(hwnd, sx32, sy32, count, &button)?;
+                            Ok(Ok(()))
+                        },
+                    )
+                })
+                .await;
+                return Some(match result {
+                    Ok(Ok(Ok(()))) => ToolResult::text("Basis click sent by foreground pen; effect unverified.").with_structured(json!({"delivery_path":"foreground-pen","path":"pixel_basis","snapshot_id":snapshot_id,"basis_checked_at_dispatch":true,"verified":false,"effect":"unverifiable"})),
+                    Ok(Ok(Err(refusal))) => refusal,
+                    Ok(Err(error)) if error.downcast_ref::<crate::input::inject::StrokeInterrupted>().is_some() => ToolResult::error(error.to_string()).with_structured(json!({"delivery_path":"foreground-pen","verified":false,"effect":"unverifiable"})),
+                    Ok(Err(error)) if error.to_string().contains("sendinput_swallowed") => crate::input::swallow_probe::refusal(),
+                    Ok(Err(error)) => crate::input_refusal::error_result(&error),
+                    Err(error) => ToolResult::error(format!("foreground pen task failed: {error}")).with_structured(json!({"effect":"uncertain"})),
+                });
+            }
+            Err(error) => return Some(error),
+            _ => {}
+        }
+    }
     let snapshot_id = snapshot_id.to_owned();
     let sent = tokio::task::spawn_blocking(move || {
         let guard = || {
@@ -630,6 +669,18 @@ impl Tool for ClickTool {
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The active SendInput path performs the foreground
             // swap and UIPI checks needed for Chromium and retained-mode apps.
+            if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                hwnd_u,
+                sx,
+                sy,
+                count,
+                &button,
+                !modifiers.is_empty(),
+            )
+            .await
+            {
+                return result;
+            }
             let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(
@@ -904,6 +955,20 @@ impl Tool for ClickTool {
                 };
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
+                if activate {
+                    if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                        hwnd,
+                        tx,
+                        ty,
+                        count,
+                        &btn_fg,
+                        !mods_owned.is_empty(),
+                    )
+                    .await
+                    {
+                        return result;
+                    }
+                }
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -1115,6 +1180,18 @@ impl Tool for ClickTool {
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    cx,
+                    cy,
+                    count,
+                    &btn_fg,
+                    !mods_owned.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -1478,6 +1555,18 @@ impl Tool for ClickTool {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
                 let mods_owned = modifiers.clone();
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    sx as i32,
+                    sy as i32,
+                    count,
+                    &btn,
+                    !mods_owned.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {

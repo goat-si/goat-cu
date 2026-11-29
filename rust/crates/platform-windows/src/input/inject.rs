@@ -759,6 +759,29 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
     Ok(())
 }
 
+/// A coordinate-routed pen tap for an already foreground target.
+pub(crate) fn foreground_pen(
+    target: u64,
+    sx: i32,
+    sy: i32,
+    count: usize,
+    button: &str,
+) -> Result<()> {
+    let target = HWND(target as *mut _);
+    let barrel = match button {
+        "left" => false,
+        "right" => true,
+        _ => bail!("sendinput_swallowed: unsupported pen button"),
+    };
+    crate::input::uipi::preflight_target(target.0 as usize as u64)?;
+    if unsafe { GetForegroundWindow() } != target
+        || !unsafe { target_visible_at_point(target, sx, sy) }
+    {
+        bail!("sendinput_swallowed: target is not visible at the requested point");
+    }
+    pen_taps(sx, sy, barrel, count)
+}
+
 /// Inject a click at **screen** coordinates `(sx, sy)`, routed by the system to
 /// whatever window is under that point — without a foreground swap and without
 /// moving the user's cursor. The target is temporarily made non-activatable,

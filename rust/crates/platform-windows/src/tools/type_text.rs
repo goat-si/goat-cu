@@ -125,6 +125,17 @@ impl Tool for TypeTextTool {
                     return result;
                 }
             }
+            let fallback_text = text.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                false,
+                || Ok(()),
+                move |target| crate::input::post_type_text(target, &fallback_text),
+            )
+            .await
+            {
+                return result;
+            }
             return match tokio::task::spawn_blocking(move || {
                 crate::input::send_text_synthesized(hwnd, &text)
             })
@@ -351,6 +362,25 @@ impl Tool for TypeTextTool {
             };
             let text_fg = text.clone();
             let fg_delay_ms = _delay_ms;
+            let fallback_text = text.clone();
+            let fallback_admitted = admitted.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                false,
+                move || {
+                    if let Some((idx, _)) = focus_target {
+                        focus_cached_element_for_foreground(&fallback_admitted, hwnd, idx, None)?;
+                    }
+                    Ok(())
+                },
+                move |target| {
+                    crate::input::post_type_text_with_delay(target, &fallback_text, fg_delay_ms)
+                },
+            )
+            .await
+            {
+                return result;
+            }
             let r = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {

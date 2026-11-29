@@ -3,40 +3,24 @@
 
 //! Crash recovery for no-activate bits added by this process.
 
-use serde::{Deserialize, Serialize};
+#[cfg(not(test))]
+use crate::window_state_core::sweep_entries;
+use crate::window_state_core::{matches_identity, Entry, Journal, State};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+#[cfg(not(test))]
+use std::sync::Once;
+use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, HWND, WAIT_OBJECT_0, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetWindowLongPtrW, GWL_EXSTYLE,
     WS_EX_NOACTIVATE,
 };
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Entry {
-    hwnd: u64,
-    pid: u32,
-    thread_id: u32,
-    process_start: u64,
-    state: State,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum State {
-    Pending,
-    Applied,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Journal {
-    owner_pid: u32,
-    owner_start: u64,
-    entries: Vec<Entry>,
-}
 
 #[derive(Serialize)]
 pub struct Snapshot {
@@ -50,6 +34,7 @@ struct Local {
     last_io_error: Option<String>,
 }
 static LOCAL: OnceLock<Mutex<Local>> = OnceLock::new();
+#[cfg(not(test))]
 static START: Once = Once::new();
 fn local() -> &'static Mutex<Local> {
     LOCAL.get_or_init(|| Mutex::new(Local::default()))
@@ -173,7 +158,7 @@ fn owner_dead(journal: &Journal) -> bool {
         Ok(handle) => {
             let state = unsafe { WaitForSingleObject(handle, 0) };
             let _ = unsafe { CloseHandle(handle) };
-            state == WAIT_OBJECT_0 && state != WAIT_TIMEOUT
+            state == WAIT_OBJECT_0
         }
         Err(error) => error.code().0 as u32 == 0x80070057,
     }
@@ -182,39 +167,53 @@ fn owner_dead(journal: &Journal) -> bool {
 fn restore(entry: &Entry) -> bool {
     let hwnd = HWND(entry.hwnd as usize as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return true;
+        return false;
     }
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid != entry.pid || thread != entry.thread_id {
-        return true;
-    }
-    match crate::process_instance::instance_start_time(pid) {
-        Some(start) if start != entry.process_start => return true,
-        None => return false,
-        _ => {}
+    if !matches_identity(
+        entry,
+        pid,
+        thread,
+        crate::process_instance::instance_start_time(pid),
+    ) {
+        return false;
     }
     if !crate::input::inject::window_thread_responds(hwnd, 250) {
         return false;
     }
     let mut current_pid = 0;
     let current_thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) };
-    if current_pid != entry.pid || current_thread != entry.thread_id {
-        return true;
-    }
-    match crate::process_instance::instance_start_time(current_pid) {
-        Some(start) if start != entry.process_start => return true,
-        None => return false,
-        _ => {}
+    if !matches_identity(
+        entry,
+        current_pid,
+        current_thread,
+        crate::process_instance::instance_start_time(current_pid),
+    ) {
+        return false;
     }
     let bit = WS_EX_NOACTIVATE.0 as isize;
-    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let Some(current) = read_style(hwnd) else {
+        return false;
+    };
     if current & bit != 0 {
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current & !bit);
         }
     }
-    (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & bit) == 0
+    read_style(hwnd).is_some_and(|style| style & bit == 0)
+}
+
+fn read_style(hwnd: HWND) -> Option<isize> {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if style == 0 && unsafe { GetLastError() }.0 != 0 {
+        None
+    } else {
+        Some(style)
+    }
 }
 
 fn journals() -> Result<Vec<PathBuf>, String> {
@@ -232,6 +231,7 @@ fn journals() -> Result<Vec<PathBuf>, String> {
     }
 }
 
+#[cfg(not(test))]
 fn sweep() -> Result<(), String> {
     let mut errors = Vec::new();
     for path in journals()? {
@@ -245,7 +245,7 @@ fn sweep() -> Result<(), String> {
         if !owner_dead(&journal) {
             continue;
         }
-        journal.entries.retain(|entry| !restore(entry));
+        sweep_entries(&mut journal, |_| true, restore);
         let result = if journal.entries.is_empty() {
             std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
         } else {
@@ -262,16 +262,23 @@ fn sweep() -> Result<(), String> {
     }
 }
 
+#[cfg(not(test))]
 pub(crate) fn start_sweep() {
     START.call_once(|| {
-        let _ = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("window-state-sweep".into())
             .spawn(|| {
                 let mut local = local().lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = sweep() {
                     local.last_io_error = Some(e);
                 }
-            });
+            })
+        {
+            local()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_io_error = Some(format!("could not start window-state sweep: {error}"));
+        }
     });
 }
 
