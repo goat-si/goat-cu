@@ -374,11 +374,10 @@ impl RenderStateCore {
     /// Whether a revealed cursor keeps changing pixels while it rests.
     ///
     /// Two extras animate at rest: the resting float of the built-in theme
-    /// (`cursor.float`, on by default), and a theme's multi-frame animation
-    /// for its idle state (a custom theme whose idle animation loops). With both off the cursor rests still, so the overlay
-    /// stops rendering once activity settles.
+    /// (`cursor.float`, on by default), and a custom theme's multi-frame idle
+    /// animation. Both park after the same bounded resting window.
     ///
-    /// The float is bounded too: it plays for
+    /// The float plays for
     /// [`crate::cursor_pose::FLOAT_REST_SECS`] after easing back in, then
     /// parks upright (`rest_parked`), so a resting cursor costs no frames
     /// however long the idle-hide delay is.
@@ -408,6 +407,9 @@ impl RenderStateCore {
             // then parks upright: a resting cursor stops costing frames while
             // its idle-hide countdown still runs.
             return !crate::cursor_pose::rest_parked(self.float_hold_secs);
+        }
+        if !default_theme && crate::cursor_pose::rest_parked(self.float_hold_secs) {
+            return false;
         }
         let action = self.painted_action();
         match self.theme.as_deref() {
@@ -1511,13 +1513,24 @@ pub fn paint_cursor_with_badge(
     let art_scale = backing_scale.max(1.0) * (1.0 - effects.squish as f32);
 
     // Every theme paints its idle frame: the cursor draws no action marks.
+    let parked_custom = core
+        .theme
+        .as_deref()
+        .is_some_and(|theme| theme.id != crate::DEFAULT_THEME_ID)
+        && core.trajectory.is_none()
+        && crate::cursor_pose::rest_parked(core.float_hold_secs);
     let idle_visual;
-    let visual = if core.painted_action() == core.visual.resolved_action {
+    let visual = if core.painted_action() == core.visual.resolved_action && !parked_custom {
         &core.visual
     } else {
         idle_visual = CursorVisualState {
             requested_action: CursorAction::Idle,
             resolved_action: CursorAction::Idle,
+            reduced_motion: if parked_custom {
+                crate::ReducedMotion::On
+            } else {
+                core.visual.reduced_motion
+            },
             ..core.visual.clone()
         };
         &idle_visual
@@ -3378,6 +3391,71 @@ mod plain_cursor_tests {
         let mut pixmap = tiny_skia::Pixmap::new(240, 240).unwrap();
         paint_cursor(&mut pixmap, core, 0.0, 0.0, focus, 1.0);
         pixmap.data().to_vec()
+    }
+
+    #[test]
+    fn custom_idle_parks_on_still_frame_and_resumes_on_activity() {
+        let mut cursor = core(CursorOptions::NONE);
+        let mut theme =
+            crate::theme_artifact::decode_theme(include_bytes!("../assets/goat.default.cua-theme"))
+                .unwrap();
+        theme.actions.get_mut("idle").unwrap().still_frame = 20;
+        cursor.theme = Some(Arc::new(theme));
+        cursor.motion.idle_hide_ms = 60_000.0;
+        cursor.float_hold_secs = 0.0;
+        cursor.tick_motion(1.0);
+        assert!(cursor.has_resting_motion());
+        cursor.tick_motion(10.0);
+        assert!(!cursor.has_resting_motion());
+        assert!(!cursor.needs_frame_tick());
+        let parked = paint(&cursor, None);
+        cursor.visual.reduced_motion = crate::ReducedMotion::On;
+        assert_eq!(
+            parked,
+            paint(&cursor, None),
+            "parked artwork uses still_frame"
+        );
+        cursor.visual.reduced_motion = crate::ReducedMotion::Off;
+        let (x, y) = cursor.pos;
+        cursor.apply_command_base(
+            OverlayCommand::SnapTo {
+                x: x + 10.0,
+                y,
+                heading_radians: None,
+            },
+            false,
+            false,
+        );
+        assert!(cursor.has_resting_motion());
+        cursor.tick_motion(11.0);
+        assert!(!cursor.has_resting_motion());
+        cursor.apply_command_base(
+            OverlayCommand::BeginAction {
+                action: CursorAction::Scroll,
+                delivery: None,
+                target: None,
+            },
+            false,
+            false,
+        );
+        assert!(cursor.has_resting_motion(), "action resumes idle");
+        cursor.tick_motion(11.0);
+        cursor.apply_command_base(OverlayCommand::SetEnabled(false), false, false);
+        cursor.apply_command_base(OverlayCommand::SetEnabled(true), false, false);
+        assert!(cursor.has_resting_motion(), "re-show resumes idle");
+        cursor.tick_motion(11.0);
+        cursor.apply_command_base(
+            OverlayCommand::SetTheme {
+                theme_id: crate::DEFAULT_THEME_ID.into(),
+                reduced_motion: crate::ReducedMotion::Off,
+            },
+            false,
+            false,
+        );
+        assert!(
+            !crate::cursor_pose::rest_parked(cursor.float_hold_secs),
+            "theme selection restarts the rest clock"
+        );
     }
 
     #[test]

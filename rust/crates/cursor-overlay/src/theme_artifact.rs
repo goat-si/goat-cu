@@ -656,15 +656,15 @@ fn resolved_color(mut color: [u8; 4], tint: Option<[u8; 4]>) -> [u8; 4] {
 }
 
 /// The theme's accent: the most colourful fill or stroke of its idle frame,
-/// with `tint` applied like the artwork. `None` for a theme drawn only in
-/// greys.
+/// with `tint` applied like the artwork. For grayscale artwork, use the most
+/// opaque fill or stroke, preferring the first fill on ties.
 pub(crate) fn theme_accent_rgba(theme: &CompiledTheme, tint: Option<[u8; 4]>) -> Option<[u8; 4]> {
     let animation = theme.animation_for_action(CursorAction::Idle)?;
     let frame = animation
         .frames
         .get(usize::from(animation.still_frame))
         .or_else(|| animation.frames.first())?;
-    frame
+    let accent = frame
         .commands
         .iter()
         .flat_map(|command| {
@@ -682,7 +682,23 @@ pub(crate) fn theme_accent_rgba(theme: &CompiledTheme, tint: Option<[u8; 4]>) ->
         })
         .filter(|(chroma, _)| *chroma >= 24)
         .max_by_key(|(chroma, _)| *chroma)
-        .map(|(_, color)| color)
+        .map(|(_, color)| color);
+    accent.or_else(|| {
+        let mut best: Option<(f32, [u8; 4])> = None;
+        for command in &frame.commands {
+            for color in command
+                .fill
+                .into_iter()
+                .chain(command.stroke.map(|s| s.color))
+            {
+                let strength = command.opacity * f32::from(color[3]);
+                if strength > 0.0 && best.as_ref().is_none_or(|(old, _)| strength > *old) {
+                    best = Some((strength, resolved_color(color, tint)));
+                }
+            }
+        }
+        best.map(|(_, color)| color)
+    })
 }
 
 fn vector_paint(color: [u8; 4], opacity: f32, tint: Option<[u8; 4]>) -> Paint<'static> {
