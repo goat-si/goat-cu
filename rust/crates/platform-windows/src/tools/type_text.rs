@@ -183,6 +183,36 @@ impl Tool for TypeTextTool {
             return refusal;
         }
         let delivery = DeliveryMode::from_args(&args);
+        let hwnd = match hwnd_opt {
+            Some(h) => h,
+            None => {
+                let windows = tokio::task::spawn_blocking({
+                    let admitted = admitted.clone();
+                    move || {
+                        let _admission = &admitted;
+                        crate::win32::list_windows(Some(pid))
+                    }
+                })
+                .await
+                .unwrap_or_default();
+                match windows.first() {
+                    Some(w) => w.hwnd,
+                    None => {
+                        return ToolResult::error(format!(
+                            "No windows found for pid {pid}. Provide window_id."
+                        ))
+                    }
+                }
+            }
+        };
+
+        if delivery.is_background() && args.get("x").is_some() && args.get("y").is_some() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::TextInput)
+            {
+                return result;
+            }
+        }
 
         // ── px form: focus by pixel-click, then type into the focused element ──
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
@@ -206,7 +236,7 @@ impl Tool for TypeTextTool {
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
-                    hwnd_opt,
+                    Some(hwnd),
                     cx,
                     cy,
                     delivery.is_foreground(),
@@ -241,28 +271,6 @@ impl Tool for TypeTextTool {
             _ => None,
         };
         let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = tokio::task::spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || {
-                        let _admission = &admitted;
-                        crate::win32::list_windows(Some(pid))
-                    }
-                })
-                .await
-                .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
-        };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -305,6 +313,13 @@ impl Tool for TypeTextTool {
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::TextInput)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))

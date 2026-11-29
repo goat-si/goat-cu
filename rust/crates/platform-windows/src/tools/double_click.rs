@@ -203,6 +203,13 @@ impl Tool for DoubleClickTool {
             if (cx, cy) != recorded_center {
                 crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
             }
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -349,6 +356,13 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"background" (default): inject via the coordinate actuator
             // (no foreground swap) for targets that drop posted clicks (#1984).
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {

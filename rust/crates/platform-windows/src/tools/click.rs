@@ -340,6 +340,14 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
                 .collect()
         })
         .unwrap_or_default();
+    if cua_driver_core::delivery::DeliveryMode::from_args(args).is_background() {
+        if let Some(result) = crate::input::observed_drops::observed_drop_refusal(
+            hwnd,
+            crate::input::delivery::EventKind::MouseClick,
+        ) {
+            return Some(result);
+        }
+    }
     let unavailable = crate::input::delivery::is_winui3_target_window(hwnd)
         || crate::input::has_chromium_descendant(hwnd)
         || crate::input::delivery::would_be_silently_dropped(
@@ -1240,6 +1248,11 @@ impl Tool for ClickTool {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
                 // This route posts at the cached center without
                 // `resolve_onscreen_point_with_scroll`, so check it here.
                 if admitted
@@ -1303,6 +1316,9 @@ impl Tool for ClickTool {
                 if delivery.is_background()
                     && crate::input::is_chromium_target_window(hwnd)
                 {
+                    if let Some(result) = crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick) {
+                        return Err(result);
+                    }
                     let (cx, cy) = resolve_onscreen_point_with_scroll(
                         &admitted, hwnd, idx, cx, cy, "clicking",
                     ).map_err(crate::uia_mutation::after_prologue)?;
@@ -1368,6 +1384,11 @@ impl Tool for ClickTool {
                                 transport: transports[rung], failed_calls: failed.into_iter().map(|i| transports[i]).collect(),
                             }),
                         }
+                    }
+                }
+                if delivery.is_background() {
+                    if let Some(result) = crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick) {
+                        return Err(result);
                     }
                 }
                 if delivery.is_background()
@@ -1615,6 +1636,11 @@ impl Tool for ClickTool {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
                 let posted = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -1642,6 +1668,11 @@ impl Tool for ClickTool {
             // test. The actuator itself distinguishes visible delivery from a
             // fully occluded structured refusal.
             if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
                 let btn2 = btn.clone();
                 let inj = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
@@ -1686,6 +1717,13 @@ impl Tool for ClickTool {
 
             // UIA completed with a miss or was not applicable. Known dropped surfaces other than direct
             // Chromium (handled above) get one targeted injection attempt.
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {

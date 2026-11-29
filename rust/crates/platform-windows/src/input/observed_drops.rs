@@ -91,10 +91,31 @@ struct StoredEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct InFlight {
+    window: WindowIdentity,
+    id: String,
+    at: u64,
+}
+
+pub struct ActionCompletion<'a> {
+    pub window: &'a WindowIdentity,
+    pub id: &'a str,
+    pub prior: Option<Attempt>,
+    pub tool: &'a str,
+    pub key: &'a DropKey,
+    pub action: Option<&'a ActionIdentity>,
+    pub foreground: bool,
+    pub at: u64,
+    pub attempt: Option<Attempt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObservedDropCache {
     schema_version: u32,
     entries: Vec<StoredEntry>,
     pending: Vec<Attempt>,
+    #[serde(default)]
+    in_flight: Vec<InFlight>,
     #[serde(skip)]
     pub last_invalidation: Option<CacheInvalidationReason>,
     #[serde(skip)]
@@ -106,6 +127,7 @@ impl Default for ObservedDropCache {
             schema_version: SCHEMA_VERSION,
             entries: Vec::new(),
             pending: Vec::new(),
+            in_flight: Vec::new(),
             last_invalidation: None,
             last_io_error: None,
         }
@@ -270,11 +292,64 @@ impl ObservedDropCache {
         self.pending.retain(|p| p.window != attempt.window);
         self.pending.push(attempt);
     }
+    /// Mark the start of an action before it can dispatch. A later action on
+    /// the same window invalidates this reservation even if calls overlap.
+    pub fn begin_action(
+        &mut self,
+        window: &WindowIdentity,
+        now: u64,
+        id: String,
+    ) -> Option<Attempt> {
+        self.expire(now);
+        let prior = self
+            .pending
+            .iter()
+            .position(|p| &p.window == window)
+            .map(|i| self.pending.remove(i));
+        self.in_flight.retain(|item| &item.window != window);
+        self.in_flight.push(InFlight {
+            window: window.clone(),
+            id,
+            at: now,
+        });
+        prior
+    }
+
+    pub fn finish_action(&mut self, completion: ActionCompletion<'_>) {
+        let ActionCompletion {
+            window,
+            id,
+            prior,
+            tool,
+            key,
+            action,
+            foreground,
+            at,
+            attempt,
+        } = completion;
+        let Some(index) = self
+            .in_flight
+            .iter()
+            .position(|item| &item.window == window && item.id == id)
+        else {
+            return;
+        };
+        self.in_flight.remove(index);
+        if let Some(prior) = prior {
+            self.pending.push(prior);
+            self.follow_up(window, tool, Some(key), action, foreground, at);
+        }
+        if let Some(attempt) = attempt {
+            self.background_success(attempt);
+        }
+    }
     pub fn expire(&mut self, now: u64) {
         let before = self.entries.len();
         self.entries
             .retain(|e| now.saturating_sub(e.entry.last_seen) <= EXPIRY_SECS);
         self.pending
+            .retain(|p| now.saturating_sub(p.at) <= FOLLOW_UP_SECS);
+        self.in_flight
             .retain(|p| now.saturating_sub(p.at) <= FOLLOW_UP_SECS);
         if self.entries.len() != before {
             self.last_invalidation = Some(CacheInvalidationReason::Expired);
@@ -293,6 +368,7 @@ impl ObservedDropCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.pending.clear();
+        self.in_flight.clear();
         self.last_invalidation = Some(CacheInvalidationReason::Cleared);
     }
     pub fn snapshot(&self, now: u64) -> CacheSnapshot {
@@ -334,13 +410,334 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     .map_err(std::io::Error::other)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CacheSnapshot {
     pub entries: usize,
     pub active: usize,
     pub last_invalidation: Option<CacheInvalidationReason>,
     pub last_io_error: Option<String>,
 }
+
+/// The structured paths for which the producing tool identifies a background
+/// message or coordinate-injection route. Other paths are not evidence.
+pub fn is_observable_route(tool: &str, path: Option<&str>) -> bool {
+    matches!(
+        (tool, path),
+        ("click", Some("post_message" | "pixel" | "pixel_basis"))
+            | ("press_key" | "type_text", Some("key_events"))
+    )
+}
+
+pub fn action_identity(args: &serde_json::Value) -> Option<ActionIdentity> {
+    let index = args
+        .get("element_token")
+        .and_then(serde_json::Value::as_str)
+        .and_then(cua_driver_core::element_token::parse_token)
+        .and_then(|(_, index)| u64::try_from(index).ok())
+        .or_else(|| {
+            args.get("element_index")
+                .and_then(serde_json::Value::as_u64)
+        });
+    if let Some(index) = index {
+        return Some(ActionIdentity::Element(index));
+    }
+    let (x, y) = if args.get("from_x").is_some() {
+        (args.get("from_x")?.as_f64()?, args.get("from_y")?.as_f64()?)
+    } else {
+        (args.get("x")?.as_f64()?, args.get("y")?.as_f64()?)
+    };
+    (x.is_finite() && y.is_finite()).then_some(ActionIdentity::Point(x, y))
+}
+
+#[cfg(windows)]
+mod runtime {
+    use super::*;
+    use crate::input::delivery::EventKind;
+    use cua_driver_core::protocol::ToolResult;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetClassNameW, GetWindowThreadProcessId, IsWindow, GA_ROOT,
+    };
+
+    static DIAGNOSTICS: Mutex<CacheSnapshot> = Mutex::new(CacheSnapshot {
+        entries: 0,
+        active: 0,
+        last_invalidation: None,
+        last_io_error: None,
+    });
+    static TAINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn enabled() -> bool {
+        !std::env::var("CUA_DRIVER_OBSERVED_DROPS").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+    }
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+    fn path() -> std::io::Result<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                PathBuf::from(v)
+                    .join("cua-driver")
+                    .join("observed-drops.json")
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "LOCALAPPDATA is unavailable",
+                )
+            })
+    }
+    fn update<R>(f: impl FnOnce(&mut ObservedDropCache) -> R) -> Option<R> {
+        if !enabled() {
+            return None;
+        }
+        let mut diagnostic = DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+        let result = path().and_then(|path| {
+            ObservedDropCache::transact(&path, |cache| {
+                if TAINTED.load(Ordering::Relaxed) {
+                    cache.pending.clear();
+                    cache.in_flight.clear();
+                }
+                f(cache)
+            })
+        });
+        match result {
+            Ok((value, snapshot)) => {
+                TAINTED.store(false, Ordering::Relaxed);
+                diagnostic.entries = snapshot.entries;
+                diagnostic.active = snapshot.active;
+                if snapshot.last_invalidation.is_some() {
+                    diagnostic.last_invalidation = snapshot.last_invalidation;
+                }
+                Some(value)
+            }
+            Err(error) => {
+                TAINTED.store(true, Ordering::Relaxed);
+                diagnostic.last_io_error = Some(error.to_string());
+                None
+            }
+        }
+    }
+    fn identity(hwnd: u64, kind: EventKind) -> Option<(WindowIdentity, DropKey)> {
+        unsafe {
+            let root = GetAncestor(HWND(hwnd as usize as *mut _), GA_ROOT);
+            if root.0.is_null() || !IsWindow(Some(root)).as_bool() {
+                return None;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(root, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let start_time = crate::process_instance::instance_start_time(pid)?;
+            let fingerprint = crate::process_instance::process_fingerprint(pid).ok()?;
+            if fingerprint.start_time != Some(start_time) {
+                return None;
+            }
+            let mut class = [0u16; 256];
+            let len = GetClassNameW(root, &mut class);
+            if len <= 0 {
+                return None;
+            }
+            let class = String::from_utf16(&class[..len as usize]).ok()?;
+            let key = DropKey::new(&class, fingerprint.executable.as_deref()?, kind.name())?;
+            let mut owner_after = 0;
+            GetWindowThreadProcessId(root, Some(&mut owner_after));
+            if owner_after != pid
+                || crate::process_instance::instance_start_time(pid) != Some(start_time)
+            {
+                return None;
+            }
+            Some((
+                WindowIdentity {
+                    hwnd: root.0 as u64,
+                    pid,
+                    start_time,
+                },
+                key,
+            ))
+        }
+    }
+
+    pub struct Reservation {
+        window: WindowIdentity,
+        key: DropKey,
+        tool: String,
+        action: Option<ActionIdentity>,
+        at: u64,
+        id: String,
+        foreground: bool,
+        prior: Option<Attempt>,
+        window_scope: bool,
+        kind: EventKind,
+    }
+    pub fn begin(
+        hwnd: u64,
+        kind: EventKind,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Option<Reservation> {
+        if !enabled() {
+            return None;
+        }
+        let (window, key) = identity(hwnd, kind)?;
+        let action = action_identity(args);
+        let at = now();
+        let foreground = args
+            .get("delivery_mode")
+            .and_then(serde_json::Value::as_str)
+            == Some("foreground");
+        let id = format!(
+            "{}:{}:{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let prior = update(|cache| cache.begin_action(&window, at, id.clone()))?;
+        let window_scope = args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop");
+        Some(Reservation {
+            window,
+            key,
+            tool: tool.to_owned(),
+            action,
+            at,
+            id,
+            foreground,
+            prior,
+            window_scope,
+            kind,
+        })
+    }
+    pub fn finish(reservation: Reservation, result: &ToolResult) {
+        let Reservation {
+            window,
+            key,
+            tool,
+            action,
+            at,
+            id,
+            foreground,
+            prior,
+            window_scope,
+            kind,
+        } = reservation;
+        let route = result
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("path"))
+            .and_then(serde_json::Value::as_str);
+        let success = result.is_error != Some(true)
+            && identity(window.hwnd, kind)
+                .is_some_and(|(current, current_key)| current == window && current_key == key);
+        let basis_background = route != Some("pixel_basis")
+            || result
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("delivery_mode"))
+                .and_then(serde_json::Value::as_str)
+                == Some("background");
+        let attempt = if window_scope
+            && !foreground
+            && success
+            && basis_background
+            && is_observable_route(&tool, route)
+        {
+            action.clone().map(|action| Attempt {
+                window: window.clone(),
+                key: key.clone(),
+                tool: tool.clone(),
+                action,
+                at,
+            })
+        } else {
+            None
+        };
+        update(|cache| {
+            cache.finish_action(ActionCompletion {
+                window: &window,
+                id: &id,
+                prior,
+                tool: &tool,
+                key: &key,
+                action: action.as_ref(),
+                foreground: window_scope && foreground && success,
+                at,
+                attempt,
+            })
+        });
+    }
+    pub fn invalidate_unresolved() {
+        update(|cache| {
+            cache.pending.clear();
+            cache.in_flight.clear();
+        });
+    }
+    pub fn observed_drop_refusal(hwnd: u64, kind: EventKind) -> Option<ToolResult> {
+        if !enabled() {
+            return None;
+        }
+        let (_, key) = identity(hwnd, kind)?;
+        let observations = update(|cache| {
+            cache.expire(now());
+            cache.active(&key, now())
+        })??;
+        Some(cua_driver_core::delivery::background_unavailable_result(
+            "Background delivery has repeatedly failed for this window and event kind.",
+            "background_unavailable",
+            "observed_drop",
+            json!({"cause":"observed_drop", "observations":observations, "key":key}),
+        ))
+    }
+    pub fn snapshot() -> CacheSnapshot {
+        if !enabled() {
+            return CacheSnapshot::default();
+        }
+        let mut diagnostic = DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+        diagnostic.entries = 0;
+        diagnostic.active = 0;
+        match path().and_then(std::fs::read) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value)
+                    if value
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(u64::from(SCHEMA_VERSION)) =>
+                {
+                    diagnostic.last_invalidation = Some(CacheInvalidationReason::SchemaMismatch);
+                }
+                Ok(value) => match serde_json::from_value::<ObservedDropCache>(value) {
+                    Ok(mut cache) => {
+                        cache.expire(now());
+                        let current = cache.snapshot(now());
+                        diagnostic.entries = current.entries;
+                        diagnostic.active = current.active;
+                        if current.last_invalidation.is_some() {
+                            diagnostic.last_invalidation = current.last_invalidation;
+                        }
+                    }
+                    Err(_) => diagnostic.last_invalidation = Some(CacheInvalidationReason::Corrupt),
+                },
+                Err(_) => diagnostic.last_invalidation = Some(CacheInvalidationReason::Corrupt),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => diagnostic.last_io_error = Some(error.to_string()),
+        }
+        diagnostic.clone()
+    }
+}
+
+#[cfg(windows)]
+pub use runtime::{begin, finish, invalidate_unresolved, observed_drop_refusal, snapshot};
 
 #[cfg(test)]
 mod tests {
@@ -457,6 +854,93 @@ mod tests {
             cache.follow_up(&a.window, &a.tool, Some(&a.key), Some(&a.action), true, 102);
             assert_eq!(cache.snapshot(102).entries, 0);
         }
+    }
+
+    #[test]
+    fn overlapping_actions_cannot_reinstate_an_old_background_attempt() {
+        let mut cache = ObservedDropCache::default();
+        let a = sample();
+        let prior = cache.begin_action(&a.window, 100, "first".into());
+        let intervening = cache.begin_action(&a.window, 101, "second".into());
+        cache.finish_action(ActionCompletion {
+            window: &a.window,
+            id: "first",
+            prior,
+            tool: &a.tool,
+            key: &a.key,
+            action: Some(&a.action),
+            foreground: false,
+            at: 100,
+            attempt: Some(a.clone()),
+        });
+        cache.finish_action(ActionCompletion {
+            window: &a.window,
+            id: "second",
+            prior: intervening,
+            tool: "scroll",
+            key: &a.key,
+            action: None,
+            foreground: false,
+            at: 101,
+            attempt: None,
+        });
+        cache.follow_up(&a.window, &a.tool, Some(&a.key), Some(&a.action), true, 102);
+        assert_eq!(cache.snapshot(102).entries, 0);
+    }
+
+    #[test]
+    fn completed_reservations_correlate_two_distinct_attempts() {
+        let mut cache = ObservedDropCache::default();
+        let mut a = sample();
+        for i in 0..2 {
+            a.at = 100 + i * 5;
+            let bg_id = format!("bg{i}");
+            let fg_id = format!("fg{i}");
+            let prior = cache.begin_action(&a.window, a.at, bg_id.clone());
+            cache.finish_action(ActionCompletion {
+                window: &a.window,
+                id: &bg_id,
+                prior,
+                tool: &a.tool,
+                key: &a.key,
+                action: Some(&a.action),
+                foreground: false,
+                at: a.at,
+                attempt: Some(a.clone()),
+            });
+            let prior = cache.begin_action(&a.window, a.at + 1, fg_id.clone());
+            cache.finish_action(ActionCompletion {
+                window: &a.window,
+                id: &fg_id,
+                prior,
+                tool: &a.tool,
+                key: &a.key,
+                action: Some(&a.action),
+                foreground: true,
+                at: a.at + 1,
+                attempt: None,
+            });
+        }
+        assert_eq!(cache.active(&a.key, 106), Some(2));
+    }
+
+    #[test]
+    fn route_and_action_evidence_require_known_shapes() {
+        assert!(is_observable_route("click", Some("post_message")));
+        assert!(is_observable_route("click", Some("pixel")));
+        assert!(is_observable_route("press_key", Some("key_events")));
+        assert!(!is_observable_route("click", Some("ax")));
+        assert!(!is_observable_route("hotkey", None));
+        assert!(!is_observable_route("scroll", Some("key_events")));
+        assert_eq!(
+            action_identity(&serde_json::json!({"element_token":"s0000002a:7"})),
+            Some(ActionIdentity::Element(7))
+        );
+        assert_eq!(
+            action_identity(&serde_json::json!({"x":4,"y":5})),
+            Some(ActionIdentity::Point(4.0, 5.0))
+        );
+        assert_eq!(action_identity(&serde_json::json!({"x":4})), None);
     }
 
     #[test]

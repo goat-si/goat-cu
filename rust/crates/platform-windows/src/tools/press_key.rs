@@ -219,6 +219,17 @@ impl Tool for PressKeyTool {
             return refusal;
         }
 
+        if delivery.is_background() && px_point.is_some() {
+            let kind = if mods.is_empty() {
+                EventKind::Keystroke
+            } else {
+                EventKind::KeyCombo
+            };
+            if let Some(result) = crate::input::observed_drops::observed_drop_refusal(hwnd, kind) {
+                return result;
+            }
+        }
+
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
         // plain background post path (the focus-click already handled fronting if
@@ -267,6 +278,13 @@ impl Tool for PressKeyTool {
         } else {
             EventKind::KeyCombo
         };
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, event_kind)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
         {

@@ -242,6 +242,17 @@ impl Tool for HotkeyTool {
         // array as the caller supplied it (modifiers + non-modifier in order).
         let key_display = full_keys.join("+");
 
+        if delivery.is_background() && args.get("x").is_some() && args.get("y").is_some() {
+            let kind = if mods.is_empty() {
+                EventKind::Keystroke
+            } else {
+                EventKind::KeyCombo
+            };
+            if let Some(result) = crate::input::observed_drops::observed_drop_refusal(hwnd, kind) {
+                return result;
+            }
+        }
+
         // px form: pixel-click to focus, then the combo acts on the focused field
         // (e.g. Ctrl+V into a Chromium input). A background pixel focus does not
         // make Chromium's modifier PostMessage path reliable, so it still goes
@@ -391,6 +402,13 @@ impl Tool for HotkeyTool {
         } else {
             EventKind::Keystroke
         };
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, event_kind)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
         {

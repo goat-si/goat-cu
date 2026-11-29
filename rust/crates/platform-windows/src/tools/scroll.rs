@@ -305,6 +305,13 @@ impl Tool for ScrollTool {
         // delivery_mode:"foreground") is now a real recovery because scroll's
         // foreground path is implemented below (SendInput wheel reaches the
         // Chromium/GTK targets PostMessage can't).
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseScroll)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseScroll)
         {

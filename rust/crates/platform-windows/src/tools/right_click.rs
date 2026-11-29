@@ -202,6 +202,13 @@ impl Tool for RightClickTool {
             if (cx, cy) != recorded_center {
                 crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
             }
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -328,6 +335,13 @@ impl Tool for RightClickTool {
             }
             // delivery_mode:"background" (default): try coordinate injection (no
             // foreground swap) for drop-prone targets (#1984).
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
