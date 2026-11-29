@@ -305,7 +305,7 @@ fn merge_atspi_records(
         .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
         .flatten()
         // The one window with the title must also name the same app.
-        .filter(|&index| apps_compatible(&record.app_id, &atspi[index].app_name));
+        .filter(|&index| apps_identical(&record.app_id, &atspi[index].app_name));
         let matching_atspi = exact_title.or_else(|| {
             // The same holds for an app id: only one toplevel and one
             // accessible window may carry it.
@@ -375,6 +375,22 @@ pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
     }
     let last = squash(app_id.rsplit('.').next().unwrap_or(app_id));
     id.contains(&name) || name.contains(&id) || (!last.is_empty() && name.contains(&last))
+}
+
+/// Whether an accessible application name is a Wayland app id itself or its
+/// last dotted part (`Firefox` for `org.mozilla.firefox`), ignoring case and
+/// punctuation. Strict enough to give a toplevel that window's owner, unlike
+/// [`apps_compatible`], which only widens a search.
+fn apps_identical(app_id: &str, app_name: &str) -> bool {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let name = squash(app_name);
+    !name.is_empty()
+        && (name == squash(app_id) || name == squash(app_id.rsplit('.').next().unwrap_or("")))
 }
 
 /// The one window `predicate` picks out of all `windows`, claimed or not,
@@ -572,6 +588,18 @@ mod tests {
         assert!(apps_compatible("org.gnome.TextEditor", "gnome-text-editor"));
         assert!(!apps_compatible("kitty", ""));
         assert!(!apps_compatible("org.gnome.Terminal", "Firefox"));
+        assert!(apps_identical("org.mozilla.firefox", "Firefox"));
+        assert!(apps_identical("kitty", "Kitty"));
+        assert!(!apps_identical("org.example.editor", "Editor Preview"));
+        assert!(!apps_identical("kitty", ""));
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Notes", "org.example.editor"),
+            )],
+            vec![atspi(11, 101, "Notes", "Editor Preview", 10)],
+        );
+        assert_eq!(merged[0].pid, None);
         let merged = merge_atspi_records(
             vec![(
                 u64::from(EXT_ID_NAMESPACE_START),
@@ -603,7 +631,7 @@ mod tests {
             vec![
                 (
                     u64::from(EXT_ID_NAMESPACE_START),
-                    record("a", "Doc", "org.ed.doc"),
+                    record("a", "Doc", "org-ed"),
                 ),
                 (
                     u64::from(EXT_ID_NAMESPACE_START + 1),
