@@ -113,6 +113,21 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
   off foreground typing to protect a recovery feature; return and unwind cleanup still apply. The
   failure is logged at warn. Open for the coordinator to overrule.
 
+## Review round 2 dispositions
+
+- A person holding a journaled button or modifier still for over a second at driver start could
+  have it released: accepted residual. The system's held state has no physical-only view, so no
+  check can tell their hold from a crashed driver's; the window needs a crash, the same input held
+  motionless by the person, and a driver start within that hold.
+- Popup record lost on a later action in the same app: fixed, still-open recorded menus are kept.
+  AXCancel reaching unrecorded menus: fixed, an app with any popup the agent did not record is left
+  alone. Front app re-read right before cancelling.
+- Deferred sweep never retried: fixed, retried at most every 2 s before pointer and key actions.
+- Host bridge not consulted by local motion: fixed, local glides are skipped for host-driven
+  cursors (no arrival wait is armed).
+- Sharing mode reported before the window changed: fixed, the guard applies the mode to the live
+  windows on the main thread before returning, and a rebuild reapplies it after publishing.
+
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.
 - Unit tests: journal crash recovery (dead owner swept, live owner kept, refcount, only-held

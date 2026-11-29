@@ -103,8 +103,8 @@ impl OverlaySharingMode {
 
 /// 0 = None (the default), 1 = ReadOnly.
 static SHARING_MODE: AtomicU8 = AtomicU8::new(0);
-/// Set when the mode changed, so the render loop applies it to its windows.
-static SHARING_CHANGED: AtomicBool = AtomicBool::new(false);
+/// The live overlay windows, published on the main thread with each rebuild.
+static OVERLAY_WIN_PTRS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Recordings that need the overlay in their frames.
 static RECORDING_SHARES: Mutex<usize> = Mutex::new(0);
 
@@ -116,12 +116,29 @@ pub fn sharing_mode() -> OverlaySharingMode {
     }
 }
 
+/// Switch the mode and, when overlay windows exist, apply it to them on the
+/// main thread before returning, so a recording that starts next already
+/// sees the cursor. A rebuild publishes its windows and then applies the mode
+/// itself, so a window created meanwhile cannot keep the old one.
 fn set_sharing_mode(mode: OverlaySharingMode) {
-    SHARING_MODE.store(mode.ns_value() as u8, Ordering::Release);
-    SHARING_CHANGED.store(true, Ordering::Release);
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Wake);
+    SHARING_MODE.store(mode.ns_value() as u8, Ordering::SeqCst);
+    let has_windows = !overlay_win_ptrs().is_empty();
+    if !(has_windows || RENDER_LOOP_RUNNING.load(Ordering::Acquire)) {
+        return;
     }
+    let apply = || unsafe { apply_sharing_mode(&overlay_win_ptrs()) };
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        apply();
+    } else {
+        on_appkit(apply);
+    }
+}
+
+fn overlay_win_ptrs() -> Vec<usize> {
+    OVERLAY_WIN_PTRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The mode to switch to when one recording starts (`acquire`) or stops,
@@ -605,6 +622,12 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if !draws_cursor(&key) {
         return;
     }
+    // The host draws this cursor's motion; a local glide would wander from it.
+    if matches!(cmd, OverlayCommand::MoveTo { .. })
+        && super::host_bridge::global().is_host_driven(&key)
+    {
+        return;
+    }
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
     }
@@ -765,6 +788,10 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
     if key.is_empty() {
+        return;
+    }
+    // A host-driven cursor moves only with host frames: no glide to wait for.
+    if super::host_bridge::global().is_host_driven(&key) {
         return;
     }
     // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
@@ -1167,6 +1194,12 @@ unsafe fn rebuild_surfaces(
         dispose_surface(surface);
     }
     *OVERLAY_WINDOW_IDS.lock().unwrap() = surfaces.iter().map(|s| s.window_id).collect();
+    *OVERLAY_WIN_PTRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        surfaces.iter().map(|s| s.win_ptr).collect();
+    // A recording may have switched the mode while these were created.
+    apply_sharing_mode(&overlay_win_ptrs());
     *DISPLAY_LAYOUT.lock().unwrap() = Some(layout.clone());
     surfaces
 }
@@ -1204,6 +1237,10 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // ---- NSApplication run loop (blocks until process exits) ----
     let _: () = msg_send![app, run];
     OVERLAY_WINDOW_IDS.lock().unwrap().clear();
+    OVERLAY_WIN_PTRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 fn render_loop(
@@ -1268,10 +1305,6 @@ fn render_loop(
                     refit = true;
                 }
             }
-        }
-        if SHARING_CHANGED.swap(false, Ordering::AcqRel) {
-            let win_ptrs: Vec<usize> = surfaces.iter().map(|surface| surface.win_ptr).collect();
-            on_appkit(move || unsafe { apply_sharing_mode(&win_ptrs) });
         }
 
         // ── Phase 1: drain + tick all cursors (one lock acquisition) ──────

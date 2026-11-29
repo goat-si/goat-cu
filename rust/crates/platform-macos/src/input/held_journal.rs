@@ -22,6 +22,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -229,18 +230,53 @@ fn sweep_allowed(physical_idle_ms: Option<u64>) -> bool {
     physical_idle_ms.is_some_and(|idle| idle >= SWEEP_IDLE_MS)
 }
 
-/// Release what dead driver processes left held. Runs once at startup; a
-/// no-op in unit tests, which have no journal directory. While the person is
-/// using the hardware the journals are kept for the next start: an input
-/// they press and release in the meantime is up again and needs nothing.
-pub(crate) fn startup_sweep() {
+/// How often a deferred sweep is tried again.
+const SWEEP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct SweepState {
+    done: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl SweepState {
+    /// Whether to try a sweep at `now`: not after one ran, and at most once
+    /// per [`SWEEP_RETRY_INTERVAL`] while it keeps being deferred.
+    fn due(&self, now: Instant) -> bool {
+        !self.done
+            && self
+                .last_attempt
+                .is_none_or(|last| now.duration_since(last) >= SWEEP_RETRY_INTERVAL)
+    }
+}
+
+static SWEEP: Mutex<SweepState> = Mutex::new(SweepState {
+    done: false,
+    last_attempt: None,
+});
+
+/// Release what dead driver processes left held, once per process. Called at
+/// tool registration and again before pointer and key actions until it has
+/// run: while the person is using the hardware it is deferred, because the
+/// held state does not say who holds an input. An input they press and
+/// release meanwhile reads up again and is not released. A no-op in unit
+/// tests, which have no journal directory.
+pub(crate) fn sweep_if_pending() {
+    let mut state = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !state.due(now) {
+        return;
+    }
+    state.last_attempt = Some(now);
     let Some(dir) = directory() else {
+        state.done = true;
         return;
     };
     if !sweep_allowed(crate::tools::physical_input_idle_ms()) {
-        tracing::info!("held input sweep deferred: physical input is recent");
+        tracing::debug!("held input sweep deferred: physical input is recent");
         return;
     }
+    state.done = true;
     {
         sweep_orphans(
             &dir,
@@ -305,6 +341,20 @@ mod tests {
         assert!(!sweep_allowed(Some(999)));
         assert!(!sweep_allowed(None));
         assert!(sweep_allowed(Some(1_000)));
+    }
+
+    /// A deferred sweep is tried again later in the same process, never more
+    /// often than the retry interval and never after it ran.
+    #[test]
+    fn a_deferred_sweep_is_retried_until_it_runs() {
+        let start = Instant::now();
+        let mut state = SweepState::default();
+        assert!(state.due(start));
+        state.last_attempt = Some(start);
+        assert!(!state.due(start + Duration::from_millis(1_999)));
+        assert!(state.due(start + SWEEP_RETRY_INTERVAL));
+        state.done = true;
+        assert!(!state.due(start + Duration::from_secs(60)));
     }
 
     #[test]

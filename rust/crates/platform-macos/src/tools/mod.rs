@@ -2288,10 +2288,10 @@ pub fn register_all(
     host_bundle_id: Option<String>,
 ) {
     let registry = &mut latency::Registry::new(registry);
-    // Keys or buttons a killed driver left down are released before any tool
-    // runs. Once per process; the journal directory is normally empty.
-    static HELD_INPUT_SWEEP: std::sync::Once = std::sync::Once::new();
-    HELD_INPUT_SWEEP.call_once(crate::input::held_journal::startup_sweep);
+    // Keys or buttons a killed driver left down are released before tools
+    // run, or before a later pointer or key action when the person is busy
+    // now. The journal directory is normally empty.
+    crate::input::held_journal::sweep_if_pending();
     // Desktop-scope pointer tools check where every point lands
     // (desktop_pointer_guard) and desktop-scope keys check the frontmost app.
     cua_driver_core::browser::protection::declare_desktop_point_guard();
