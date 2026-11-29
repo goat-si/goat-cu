@@ -93,6 +93,20 @@ impl Tool for PressKeyTool {
             let key = input.key;
             let display = key.clone();
             let modifiers = input.modifiers.unwrap_or_default();
+            if let Err(refusal) = crate::security_prompt::guard_focused_keys(&args).await {
+                return refusal;
+            }
+            if let Some(refusal) = crate::save_panel::refuse_if_save_panel_focused(
+                "press_key",
+                crate::save_panel::Intent::Key {
+                    key: key.clone(),
+                    modifiers: modifiers.clone(),
+                },
+            )
+            .await
+            {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -202,6 +216,34 @@ impl Tool for PressKeyTool {
                 }
             }
         };
+
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, Some(xid), true).await
+        {
+            return refusal;
+        }
+        // The pixel form clicks the field before its keys.
+        if args.get("x").is_some() {
+            if let Err(refusal) =
+                crate::security_prompt::guard_target(&args, pid, Some(xid), false).await
+            {
+                return refusal;
+            }
+        }
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "press_key",
+            pid,
+            Some(xid),
+            crate::save_panel::Intent::Key {
+                key: key.clone(),
+                modifiers: mods.clone(),
+            },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
 
         // ── px form: pixel-click to focus, then the key goes to the focused element ──
         // Reuses click's translation + delivery_mode; after it, deliver via the plain

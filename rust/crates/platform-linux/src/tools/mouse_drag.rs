@@ -69,6 +69,11 @@ impl Tool for MouseDragTool {
         if let Some(err) = held_target_mismatch(&args, &cursor_id, &hold) {
             return err;
         }
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, hold.pid, Some(hold.xid), false).await
+        {
+            return refusal;
+        }
 
         if let Some(refusal) = require_point_args("mouse_drag", &args) {
             return refusal;

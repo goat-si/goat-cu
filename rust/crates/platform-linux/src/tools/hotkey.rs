@@ -82,6 +82,20 @@ impl Tool for HotkeyTool {
                 return ToolResult::error("keys must include at least one non-modifier key.");
             };
             let display = keys.join("+");
+            if let Err(refusal) = crate::security_prompt::guard_focused_keys(&args).await {
+                return refusal;
+            }
+            if let Some(refusal) = crate::save_panel::refuse_if_save_panel_focused(
+                "hotkey",
+                crate::save_panel::Intent::Key {
+                    key: key.clone(),
+                    modifiers: modifiers.clone(),
+                },
+            )
+            .await
+            {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -178,6 +192,20 @@ impl Tool for HotkeyTool {
             }
         };
 
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, Some(xid), true).await
+        {
+            return refusal;
+        }
+        // The pixel form clicks the field before its keys.
+        if args.get("x").is_some() {
+            if let Err(refusal) =
+                crate::security_prompt::guard_target(&args, pid, Some(xid), false).await
+            {
+                return refusal;
+            }
+        }
+
         // Parse keys array (preferred) or fall back to legacy key+modifiers.
         let (key, mods) = if let Some(arr) = args.get("keys").and_then(|v| v.as_array()) {
             let keys: Vec<String> = arr
@@ -200,6 +228,20 @@ impl Tool for HotkeyTool {
         };
 
         let key_display = format!("{}+{}", mods.join("+"), key);
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "hotkey",
+            pid,
+            Some(xid),
+            crate::save_panel::Intent::Key {
+                key: key.clone(),
+                modifiers: mods.clone(),
+            },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
         let key_for_wayland = key.clone();
         let mods_for_wayland = mods.clone();
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);

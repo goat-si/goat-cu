@@ -144,6 +144,16 @@ impl Tool for SetValueTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), false).await
+        {
+            return refusal;
+        }
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), true).await
+        {
+            return refusal;
+        }
         let value = match args.get("value") {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Number(number)) => number.to_string(),

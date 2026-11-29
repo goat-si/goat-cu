@@ -249,6 +249,11 @@ impl Tool for DragTool {
             };
             let (overlay_from, overlay_to) =
                 (overlay_point(from_x, from_y), overlay_point(to_x, to_y));
+            if let Err(refusal) =
+                crate::security_prompt::guard_points(&args, vec![overlay_from, overlay_to]).await
+            {
+                return refusal;
+            }
             let result = spawn_blocking_bounded(
                 "desktop drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
@@ -308,6 +313,11 @@ impl Tool for DragTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), false).await
+        {
+            return refusal;
+        }
         let xid = match args.opt_u64("window_id") {
             Some(v) => v,
             None => return ToolResult::error("window_id is required on Linux."),

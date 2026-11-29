@@ -28,8 +28,10 @@
 //! - Windows: UAC (`consent.exe`) runs on the secure desktop, which no input
 //!   from the user's desktop reaches. Windows Security credential prompts
 //!   (`CredentialUIBroker.exe`) are not checked yet.
-//! - Linux: polkit authentication agents are desktop-specific processes and
-//!   are not checked yet.
+//! - Linux: the executables in [`LINUX_PROMPT_OWNERS`]: polkit
+//!   authentication agents of each desktop, the GCR system prompter, GnuPG
+//!   pinentry dialogs and the KDE wallet daemon. Every window they draw is a
+//!   prompt ([`linux_prompt_owner`]).
 
 use serde_json::{json, Value};
 
@@ -149,6 +151,77 @@ pub fn macos_prompt_owner(bundle_id: Option<&str>, process_name: Option<&str>) -
     }
 }
 
+/// The Linux executables that draw security prompts, by file name. Each one
+/// exists only to ask for a password or an authorization, so every window it
+/// draws is a prompt.
+pub const LINUX_PROMPT_OWNERS: &[&str] = &[
+    // polkit authentication agents ("Authentication is required to …").
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "polkit-mate-authentication-agent-1",
+    "hyprpolkitagent",
+    "xfce-polkit",
+    "lxqt-policykit-agent",
+    "lxpolkit",
+    "mate-polkit",
+    "polkit-efl-authentication-agent-1",
+    // GCR's system prompter: keyring unlock and other credential prompts.
+    "gcr-prompter",
+    // KDE wallet: "… is requesting to open the wallet".
+    "kwalletd5",
+    "kwalletd6",
+    "ksecretd",
+];
+
+/// File names starting with this draw GnuPG passphrase prompts
+/// (pinentry-gtk-2, pinentry-gnome3, pinentry-qt, …).
+const LINUX_PINENTRY_PREFIX: &str = "pinentry-";
+
+/// The kernel keeps at most this many bytes of a process name in
+/// `/proc/<pid>/comm`.
+const LINUX_COMM_LEN: usize = 15;
+
+/// How a window of a Linux process is treated, from its executable's file
+/// name (`/proc/<pid>/exe`), the file name of its `argv[0]` and its kernel
+/// process name (`/proc/<pid>/comm`). Any one of them matches. File names
+/// match exactly; `comm` matches the 15-byte truncation the kernel stores,
+/// so a long agent name is still recognized when its executable cannot be
+/// read. Matching is case sensitive, as file names are.
+pub fn linux_prompt_owner(
+    exe_name: Option<&str>,
+    argv0_name: Option<&str>,
+    comm: Option<&str>,
+) -> PromptOwner {
+    let pinentry = |name: &str| {
+        name.len() > LINUX_PINENTRY_PREFIX.len() && name.starts_with(LINUX_PINENTRY_PREFIX)
+    };
+    let owns_file_name = |name: &str| LINUX_PROMPT_OWNERS.contains(&name) || pinentry(name);
+    let owns_comm = |comm: &str| {
+        !comm.is_empty()
+            && (LINUX_PROMPT_OWNERS
+                .iter()
+                .any(|owner| truncate_comm(owner) == comm)
+                || pinentry(comm))
+    };
+    if exe_name.is_some_and(owns_file_name)
+        || argv0_name.is_some_and(owns_file_name)
+        || comm.is_some_and(owns_comm)
+    {
+        PromptOwner::Always
+    } else {
+        PromptOwner::None
+    }
+}
+
+/// `name` as the kernel stores it in `/proc/<pid>/comm`.
+fn truncate_comm(name: &str) -> &str {
+    let mut end = name.len().min(LINUX_COMM_LEN);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// What a UserNotificationCenter alert shows, as far as the decision needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertContent {
@@ -200,6 +273,7 @@ pub fn refusal(owner: &str) -> ToolResult {
     );
     ToolResult::error(&message).with_structured(json!({
         "status": "refused",
+        "effect_started": false,
         "refusal": {
             "code": SECURITY_PROMPT_PROTECTED,
             "message": message,
@@ -355,7 +429,59 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["status"], "refused");
+        assert_eq!(structured["effect_started"], false);
         assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
         assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
+    }
+
+    #[test]
+    fn linux_prompt_owners_match_by_file_name_argv0_or_truncated_comm() {
+        assert_eq!(
+            linux_prompt_owner(Some("polkit-gnome-authentication-agent-1"), None, None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("hyprpolkitagent"), None),
+            PromptOwner::Always
+        );
+        // The kernel keeps 15 bytes of the name: "polkit-kde-auth".
+        assert_eq!(
+            linux_prompt_owner(None, None, Some("polkit-kde-auth")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, None, Some("gcr-prompter")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("pinentry-gnome3"), None, None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, None, Some("pinentry-qt")),
+            PromptOwner::Always
+        );
+    }
+
+    #[test]
+    fn other_linux_processes_are_not_prompt_owners() {
+        for (exe, argv0, comm) in [
+            // The polkit daemon draws nothing; its agents do.
+            (Some("polkitd"), Some("polkitd"), Some("polkitd")),
+            (Some("bash"), Some("bash"), Some("bash")),
+            (Some("pinentry"), None, Some("pinentry")),
+            (Some("pinentry-"), None, None),
+            (Some("Hyprpolkitagent"), None, None),
+            (Some("polkit-kde-auth"), None, None),
+            (None, None, Some("polkit-kde-aut")),
+            (None, None, Some("")),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                linux_prompt_owner(exe, argv0, comm),
+                PromptOwner::None,
+                "{exe:?} {argv0:?} {comm:?}"
+            );
+        }
     }
 }

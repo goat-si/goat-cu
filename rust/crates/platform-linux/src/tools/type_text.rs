@@ -588,6 +588,17 @@ impl Tool for TypeTextTool {
             let text =
                 cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
                     .into_owned();
+            if let Err(refusal) = crate::security_prompt::guard_focused_keys(&args).await {
+                return refusal;
+            }
+            if let Some(refusal) = crate::save_panel::refuse_if_save_panel_focused(
+                "type_text",
+                crate::save_panel::Intent::Type { text: text.clone() },
+            )
+            .await
+            {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -702,6 +713,30 @@ impl Tool for TypeTextTool {
                 }
             }
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, Some(xid), true).await
+        {
+            return refusal;
+        }
+        // The pixel form clicks the field before its keys.
+        if args.get("x").is_some() {
+            if let Err(refusal) =
+                crate::security_prompt::guard_target(&args, pid, Some(xid), false).await
+            {
+                return refusal;
+            }
+        }
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "type_text",
+            pid,
+            Some(xid),
+            crate::save_panel::Intent::Type { text: text.clone() },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if isolated_hyprland_background(delivery)
             && resolved_elem_idx.is_none()

@@ -569,6 +569,7 @@ pub(crate) fn fake_button(
         send()
     }
     .map_err(failed)?;
+    crate::input::held_journal::note_xtest(press, false, button);
     Ok(())
 }
 
@@ -590,6 +591,7 @@ pub(crate) fn fake_key(
         send()
     }
     .map_err(failed)?;
+    crate::input::held_journal::note_xtest(press, true, keycode);
     Ok(())
 }
 

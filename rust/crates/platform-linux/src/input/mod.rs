@@ -20,6 +20,7 @@ pub mod action;
 pub mod delivery;
 pub mod focus_guard;
 pub mod foreground;
+pub mod held_journal;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
 mod mpx_keyboard;
@@ -3661,6 +3662,7 @@ impl Delivered {
     ) -> Result<C> {
         let sent = admitted(send)?;
         self.0.push((kind + 1, detail, true));
+        held_journal::note_xtest(true, kind == KEY_PRESS_EVENT, detail);
         Ok(sent)
     }
 
@@ -3673,6 +3675,7 @@ impl Delivered {
             .find(|press| **press == (release, detail, true))
         {
             press.2 = false;
+            held_journal::note_xtest(false, release == KEY_RELEASE_EVENT, detail);
         }
     }
 
@@ -3684,6 +3687,8 @@ impl Delivered {
             *held = false;
             if let Err(error) = conn.xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0) {
                 result = result.and(Err(error.into()));
+            } else {
+                held_journal::note_xtest(false, *release == KEY_RELEASE_EVENT, *detail);
             }
         }
         result
@@ -3724,6 +3729,9 @@ fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Res
                 conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
             }
             conn.get_input_focus()?.reply()?;
+            for &(kind, detail) in &presses {
+                held_journal::note_xtest(false, kind == KEY_RELEASE_EVENT, detail);
+            }
             Ok(())
         })();
         let _ = done.send(released);
