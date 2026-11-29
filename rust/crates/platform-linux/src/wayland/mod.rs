@@ -370,14 +370,17 @@ fn identity_for(id: u64) -> Option<ToplevelIdentity> {
 }
 
 fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1> {
+    // An ext id names one toplevel; a wlroots handle is found for it only by
+    // the title and app id that toplevel has now, and only when no other
+    // toplevel shares them. Otherwise no window is acted on rather than a
+    // different one.
+    if ext_toplevel::is_ext_window_id(id) {
+        let (title, app_id) = ext_toplevel::distinct_identity(id)?;
+        let protocol_id =
+            unique_toplevel(state.toplevels.iter(), &ToplevelIdentity { title, app_id })?;
+        return state.handles.get(&protocol_id).cloned();
+    }
     if let Some(identity) = identity_for(id) {
-        // An ext id names one toplevel; a wlroots handle is only found for
-        // it by title and app id, so anything but exactly one match acts on
-        // no window rather than on a different one.
-        if ext_toplevel::is_ext_window_id(id) {
-            let protocol_id = unique_toplevel(state.toplevels.iter(), &identity)?;
-            return state.handles.get(&protocol_id).cloned();
-        }
         let by_title = state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
             (!identity.title.is_empty() && toplevel.title == identity.title)
                 .then(|| state.handles.get(protocol_id).cloned())

@@ -213,6 +213,19 @@ pub fn supports_ext_toplevel_capture() -> bool {
 
 /// Enumerate ext toplevels and enrich them with AT-SPI pid and geometry data.
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
+    let mut native = Vec::new();
+    for record in records()? {
+        native.push((stable_id(&record.identifier)?, record));
+    }
+    native.sort_unstable_by_key(|(id, _)| *id);
+    Ok(merge_atspi_records(
+        native,
+        crate::atspi::list_windows(None),
+    ))
+}
+
+/// The toplevels the compositor lists now, each with its identifier.
+fn records() -> anyhow::Result<Vec<ToplevelRecord>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -227,19 +240,39 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
         queue.roundtrip(&mut state)?;
     }
 
-    let mut native = Vec::with_capacity(state.toplevels.len());
-    for record in state.toplevels.into_values() {
-        if record.identifier.is_empty() {
-            tracing::warn!("ignoring ext toplevel whose done batch had no identifier");
-            continue;
-        }
-        native.push((stable_id(&record.identifier)?, record));
+    Ok(state
+        .toplevels
+        .into_values()
+        .filter(|record| {
+            if record.identifier.is_empty() {
+                tracing::warn!("ignoring ext toplevel whose done batch had no identifier");
+            }
+            !record.identifier.is_empty()
+        })
+        .collect())
+}
+
+/// The current title and app id of the toplevel behind ext id `window_id`,
+/// when no other toplevel shares both: a toplevel found by that pair through
+/// another protocol can then only be this one. `None` when the toplevel is
+/// gone, the list cannot be read, or the pair is not distinct.
+pub(crate) fn distinct_identity(window_id: u64) -> Option<(String, String)> {
+    let identifier = identifier_for_window_id(window_id)?;
+    distinct_identity_in(&records().ok()?, &identifier)
+}
+
+fn distinct_identity_in(records: &[ToplevelRecord], identifier: &str) -> Option<(String, String)> {
+    let record = records
+        .iter()
+        .find(|record| record.identifier == identifier)?;
+    if record.title.is_empty() && record.app_id.is_empty() {
+        return None;
     }
-    native.sort_unstable_by_key(|(id, _)| *id);
-    Ok(merge_atspi_records(
-        native,
-        crate::atspi::list_windows(None),
-    ))
+    let sharing = records
+        .iter()
+        .filter(|other| other.title == record.title && other.app_id == record.app_id)
+        .count();
+    (sharing == 1).then(|| (record.title.clone(), record.app_id.clone()))
 }
 
 fn merge_atspi_records(
@@ -324,6 +357,24 @@ mod tests {
             title: title.to_owned(),
             app_id: app_id.to_owned(),
         }
+    }
+
+    #[test]
+    fn only_a_live_toplevel_with_a_distinct_title_and_app_id_has_an_identity() {
+        let now = vec![
+            record("a", "Notes", "editor"),
+            record("b", "Notes", "editor"),
+            record("c", "Report", "editor"),
+        ];
+        // Its title is current, not the one listed earlier.
+        assert_eq!(
+            distinct_identity_in(&now, "c"),
+            Some(("Report".to_owned(), "editor".to_owned()))
+        );
+        // Another toplevel shares the pair: no handle can be told apart.
+        assert_eq!(distinct_identity_in(&now, "a"), None);
+        // The listed toplevel closed.
+        assert_eq!(distinct_identity_in(&now, "gone"), None);
     }
 
     fn atspi(xid: u64, pid: u32, title: &str, app_name: &str, x: i32) -> WindowInfo {
