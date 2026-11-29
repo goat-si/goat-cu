@@ -144,6 +144,17 @@ fn restore_front_if_raised(target: i32, front: i32) -> bool {
     true
 }
 
+/// Whether `target` is already settled as `pid`'s key window and can skip
+/// in-app key-record priming. Non-VCL apps do not require an `AXFocusedUIElement`
+/// window match when `AXFocusedWindow` already names `target`.
+pub fn key_focus_settled_without_priming(
+    focus: skylight::KeyFocus,
+    target: u32,
+    requires_element_prime: bool,
+) -> bool {
+    focus.settled_for(target, requires_element_prime)
+}
+
 /// Whether WindowServer's front process is the background target: it
 /// activated itself (`activateIgnoringOtherApps:`) in answer to the action,
 /// such as Chrome focusing its omnibox on cmd+L or GnuCash opening a register
@@ -964,5 +975,16 @@ mod tests {
         for call in ["steal_key_focus", "calibrate", "release_target_theft"] {
             assert!(!protect.contains(call), "protect() must not call {call}");
         }
+    }
+
+    #[test]
+    fn non_vcl_already_key_skips_focus_priming_without_element_window() {
+        let focus = skylight::KeyFocus {
+            window: Some(42),
+            element_window: None,
+        };
+        assert!(key_focus_settled_without_priming(focus, 42, false));
+        assert!(!key_focus_settled_without_priming(focus, 42, true));
+        assert!(!key_focus_settled_without_priming(focus, 99, false));
     }
 }

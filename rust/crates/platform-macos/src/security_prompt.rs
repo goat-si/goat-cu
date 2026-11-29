@@ -143,6 +143,10 @@ pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), PromptProtected> 
 const KEYCHAIN_PROMPT_OWNERS: &[(&str, &str)] = &[
     ("com.apple.SecurityAgent", "SecurityAgent"),
     ("com.apple.LocalAuthentication.UIAgent", "coreautha"),
+    (
+        "com.apple.LocalAuthenticationRemoteService",
+        "LocalAuthenticationRemoteService",
+    ),
 ];
 
 fn is_keychain_prompt_owner(bundle_id: Option<&str>, process_name: Option<&str>) -> bool {
@@ -618,6 +622,14 @@ mod tests {
         ));
         assert!(is_keychain_prompt_owner(None, Some("SecurityAgent")));
         assert!(is_keychain_prompt_owner(None, Some("coreautha")));
+        assert!(is_keychain_prompt_owner(
+            Some("com.apple.LocalAuthenticationRemoteService"),
+            None
+        ));
+        assert!(is_keychain_prompt_owner(
+            None,
+            Some("LocalAuthenticationRemoteService")
+        ));
         for (bundle, name) in [
             (
                 "com.apple.accessibility.universalAccessAuthWarn",

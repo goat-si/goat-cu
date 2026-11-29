@@ -121,6 +121,9 @@ impl Tool for SetValueTool {
             Ok(value) => value,
             Err(reason) => return super::invalid_arguments(reason),
         };
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let pid = match super::target_pid(&self.state, &args) {
             Ok(v) => v,
             Err(e) => return e,
@@ -153,6 +156,13 @@ impl Tool for SetValueTool {
         };
 
         let element_ptr = element_guard.as_ptr();
+        if let Err(refusal) = crate::save_panel::guard_target_action(
+            pid,
+            Some(window_id),
+            crate::save_panel::SavePanelAction::TypeText { text: &value },
+        ) {
+            return refusal;
+        }
 
         // set_value is an always-background semantic AX mutation. Re-prove
         // that the retained element still belongs to the requested exact

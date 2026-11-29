@@ -1776,6 +1776,9 @@ impl ClickTool {
             Ok(count) => count,
             Err(refusal) => return refusal,
         };
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         // What the click reads around its input: nothing unless asked.
         let read_back = args.bool_or("read_back", false);
         let reads = ClickReads::for_click(read_back);
@@ -1854,6 +1857,9 @@ impl ClickTool {
             if let Some(refusal) =
                 super::desktop_pointer_guard::check("click", &args, vec![(sx, sy)]).await
             {
+                return refusal;
+            }
+            if let Err(refusal) = crate::save_panel::guard_desktop_point_click(sx, sy, count >= 2) {
                 return refusal;
             }
             // Glide the session's agent cursor to the screen point for visibility.
@@ -1998,6 +2004,22 @@ impl ClickTool {
         let from_zoom = args.bool_or("from_zoom", false);
         let debug_image_out = args.opt_str("debug_image_out");
         let modifiers: Vec<String> = args.str_array("modifier");
+
+        {
+            let ax_identifier = element_guard
+                .as_ref()
+                .and_then(|g| crate::save_panel::element_ax_identifier(g.as_ptr()));
+            if let Err(refusal) = crate::save_panel::guard_target_action(
+                pid,
+                window_id,
+                crate::save_panel::SavePanelAction::Click {
+                    ax_identifier: ax_identifier.as_deref(),
+                    is_double_click: count >= 2,
+                },
+            ) {
+                return refusal;
+            }
+        }
 
         // The retained token must still name the observed control before any
         // element route, including simulated and multi-click dispatch.
@@ -10761,5 +10783,41 @@ mod checked_pointer_press_tests {
             press_fallback_step(CheckedPointer, None),
             PressFallbackStep::Pointer
         ));
+    }
+
+    #[tokio::test]
+    async fn click_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = ClickTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({"pid": 12345, "window_id": 1, "x": 10, "y": 10}))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[tokio::test]
+    async fn click_refuses_restricted_save_panel_with_effect_started_false() {
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel = crate::save_panel::fixture::PanelShown::unreadable_folder().install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = ClickTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "x": 10,
+                "y": 10,
+                "count": 2
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "panel_double_click");
+        assert_eq!(structured["effect_started"], false);
     }
 }

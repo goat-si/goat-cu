@@ -677,6 +677,9 @@ impl Tool for PressKeyTool {
             Ok(duration) => duration,
             Err(refusal) => return refusal,
         };
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -698,6 +701,17 @@ impl Tool for PressKeyTool {
                 Ok(resolved) => resolved,
                 Err(error) => return invalid_key(error),
             };
+            {
+                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                if let Err(refusal) = crate::save_panel::guard_frontmost_action(
+                    crate::save_panel::SavePanelAction::PressKey {
+                        key: &key,
+                        modifiers: &modifier_refs,
+                    },
+                ) {
+                    return refusal;
+                }
+            }
             let key_for_input = key.clone();
             let display_key = pressed_key_display(&input.key, &key, &modifiers);
             let early_front_pid = crate::apps::frontmost_pid();
@@ -808,6 +822,19 @@ impl Tool for PressKeyTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        {
+            let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            if let Err(refusal) = crate::save_panel::guard_target_action(
+                pid,
+                window_id,
+                crate::save_panel::SavePanelAction::PressKey {
+                    key: &key,
+                    modifiers: &modifier_refs,
+                },
+            ) {
+                return refusal;
+            }
+        }
 
         if let Err(error) = validate_post_target(pid) {
             return delivery_failed(error);
@@ -4406,5 +4433,64 @@ mod wp3c_review_tests {
             assert_eq!(fields["effect"], "unverifiable", "{err}");
             assert_eq!(fields["code"], "ax_action_unverified");
         }
+    }
+
+    #[tokio::test]
+    async fn press_key_refuses_when_screen_is_locked() {
+        use super::{PressKeyTool, ToolState};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = PressKeyTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({"pid": 12345, "window_id": 1, "key": "return"}))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[tokio::test]
+    async fn press_key_blocks_cmd_shift_g_in_save_panel_and_allows_escape() {
+        use super::{PressKeyTool, ToolState};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel = crate::save_panel::fixture::PanelShown::unreadable_folder().install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = PressKeyTool::new(state);
+
+        let blocked = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "key": "g",
+                "modifiers": ["cmd", "shift"]
+            }))
+            .await;
+        assert_eq!(blocked.is_error, Some(true));
+        let structured = blocked.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "go_to_folder_shortcut");
+        assert_eq!(structured["effect_started"], false);
+
+        // Bare Escape passes the save-panel guard (and only fails later on synthetic pid liveness).
+        let escape = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "key": "escape"
+            }))
+            .await;
+        let escape_code = escape
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(serde_json::Value::as_str);
+        assert_ne!(escape_code, Some(crate::save_panel::SAVE_PANEL_RESTRICTED));
     }
 }

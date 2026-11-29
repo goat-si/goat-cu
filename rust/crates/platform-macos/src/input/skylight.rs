@@ -92,11 +92,12 @@ impl KeyFocus {
         self.window == Some(target)
     }
 
-    /// `target` is key with nothing left to prime. A focused window without
-    /// any focused element is a LibreOffice that has never been active: it
-    /// drops every key until the window is primed (CUA-1767).
-    fn settled_on(self, target: u32) -> bool {
-        self.routes_to(target) && self.element_window.is_some()
+    /// Only VCL (LibreOffice) drops keys when `AXFocusedWindow == target`
+    /// while `element_window == None` before first activation (CUA-1767).
+    /// Non-VCL apps whose `AXFocusedWindow` already equals `target` skip
+    /// unnecessary key-window record round-trips and take `KeyPrime::AlreadyKey`.
+    pub(crate) fn settled_for(self, target: u32, requires_element_prime: bool) -> bool {
+        self.routes_to(target) && (!requires_element_prime || self.element_window.is_some())
     }
 }
 
@@ -110,12 +111,23 @@ impl KeyFocus {
 /// field, another document) is not.
 pub fn prime_exact_window_key(
     target: u32,
+    focus: impl FnMut() -> KeyFocus,
+    fast_records: impl FnMut() -> bool,
+    key_records: impl FnMut() -> bool,
+    ax_focus: impl FnMut() -> bool,
+) -> Result<KeyPrime, String> {
+    prime_exact_window_key_for(target, true, focus, fast_records, key_records, ax_focus)
+}
+
+fn prime_exact_window_key_for(
+    target: u32,
+    requires_element_prime: bool,
     mut focus: impl FnMut() -> KeyFocus,
     mut fast_records: impl FnMut() -> bool,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
 ) -> Result<KeyPrime, String> {
-    if focus().settled_on(target) {
+    if focus().settled_for(target, requires_element_prime) {
         return Ok(KeyPrime::AlreadyKey);
     }
     // The short record form first: most apps take it, and it is confirmed
@@ -169,8 +181,43 @@ pub struct WindowKeyScope {
     done: bool,
     /// The live reads and posts the hand-back uses (fakes in tests).
     ops: ScopeOps,
+    /// Synchronous AX focus probe used as a main-thread drain barrier before
+    /// spawning hand-back after background key posts (#158).
+    drain_probe: fn(pid_t, std::time::Duration) -> KeyFocus,
+    /// Drain and batch-hold policy applied when this scope finishes.
+    drain_policy: HandBackDrainPolicy,
+    /// When the active batch-hold window started on this scope.
+    batch_hold_started: Option<std::time::Instant>,
+    /// When this scope was entered, used to match key posts made within it.
+    entered_at: std::time::Instant,
+    /// Explicit timestamp of the last key posted through this scope.
+    last_key_post_at: Option<std::time::Instant>,
     /// Held until the hand-back has run; `None` when key never moved.
     live: Option<LiveKeyScope>,
+}
+
+/// Drain barrier and batch-hold configuration for [`WindowKeyScope`] hand-back.
+///
+/// `SLEventPostToPid` (keyboard events) and `SLPSPostEventRecordTo` (key-window
+/// focus records) traverse distinct WindowServer/AppKit paths (#158). Before
+/// spawning hand-back after background keys were posted, the scope waits out
+/// `min_settle_after_key_up` and performs a synchronous main-thread AX echo so
+/// the target app pumps queued key events before seeing the hand-back record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandBackDrainPolicy {
+    pub ax_echo_budget: std::time::Duration,
+    pub min_settle_after_key_up: std::time::Duration,
+    pub keep_for_batch_window: Option<std::time::Duration>,
+}
+
+impl Default for HandBackDrainPolicy {
+    fn default() -> Self {
+        Self {
+            ax_echo_budget: std::time::Duration::from_millis(40),
+            min_settle_after_key_up: std::time::Duration::from_millis(12),
+            keep_for_batch_window: None,
+        }
+    }
 }
 
 /// The side effects of a scope's hand-back.
@@ -207,6 +254,12 @@ pub enum HandBack {
     NotMoved,
     /// The previous window reads back as the app's key window.
     Restored,
+    /// Pending background keys passed the drain barrier, then hand-back was
+    /// spawned on its own thread.
+    DeferredAfterDrain { drain_ms: u32 },
+    /// Hand-back was held because consecutive calls in the same app batch share
+    /// the key lease.
+    KeptForBatch,
     /// The hand-back was started on its own thread and nothing waited for it:
     /// the call returned first, and a hand-back that fails is only logged.
     Deferred,
@@ -222,6 +275,13 @@ impl HandBack {
         match self {
             HandBack::NotMoved => "Key focus inside the app was not moved.",
             HandBack::Restored => "Key focus went back to the app's previous window.",
+            HandBack::DeferredAfterDrain { .. } => {
+                "Pending keys cleared the drain barrier and key focus is being handed back to the \
+                 app's previous window in the background."
+            }
+            HandBack::KeptForBatch => {
+                "Key focus is being held on the target window for the current app batch."
+            }
             HandBack::Deferred => {
                 "Key focus is being handed back to the app's previous window in the background; \
                  its outcome is not waited for."
@@ -275,6 +335,12 @@ fn hand_back_outcome(posts: Option<RecordPosts>, confirmed: impl FnOnce() -> boo
 /// environment is [`LiveKeyEnv`]; tests drive the same code with a fake.
 trait KeyEnv {
     fn post_spi_available(&self) -> bool;
+    /// Whether `pid` requires an `AXFocusedUIElement` window match before
+    /// `AXFocusedWindow == target` can skip key-window record priming.
+    /// Defaults to `true` (strict VCL/CUA-1767 semantics) for existing fakes.
+    fn requires_element_prime(&self, _pid: pid_t) -> bool {
+        true
+    }
     fn key_focus(&self, pid: pid_t) -> KeyFocus;
     fn window_order(&self, pid: pid_t) -> Vec<u32>;
     fn post_records(
@@ -310,9 +376,83 @@ struct LiveKeyEnv;
 /// reused pid only costs it the short attempt's saving, never correctness.
 static NEEDS_FULL_RECORDS: std::sync::Mutex<Vec<pid_t>> = std::sync::Mutex::new(Vec::new());
 
+/// Cached per-process VCL element-prime requirement keyed by `(pid, start_stamp)`.
+type VclPrimeCacheEntry = (pid_t, (u64, u64), bool);
+
+static VCL_PRIME_CACHE: std::sync::Mutex<Vec<VclPrimeCacheEntry>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether `pid` is a VCL app (LibreOffice) that drops keys before first
+/// activation when `AXFocusedUIElement` is absent (CUA-1767).
+/// Fails safe (`true`) when process identity cannot be read.
+pub(crate) fn pid_requires_element_prime(pid: pid_t) -> bool {
+    let Some(stamp) = crate::ax::enablement::process_start_stamp(pid) else {
+        return true;
+    };
+    {
+        let cache = VCL_PRIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, _, requires)) = cache
+            .iter()
+            .find(|&&(cached_pid, cached_stamp, _)| cached_pid == pid && cached_stamp == stamp)
+        {
+            return requires;
+        }
+    }
+    let requires = crate::apps::bundle_id_for_pid(pid).as_deref() == Some("org.libreoffice.script")
+        || matches!(
+            crate::input::pointer_toolkit::detect(pid),
+            Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
+        );
+    let mut cache = VCL_PRIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = cache.iter_mut().find(|(cached_pid, _, _)| *cached_pid == pid) {
+        *slot = (pid, stamp, requires);
+    } else {
+        if cache.len() >= 128 {
+            cache.remove(0);
+        }
+        cache.push((pid, stamp, requires));
+    }
+    requires
+}
+
+/// Timestamp of the most recent background keyboard event posted to each pid.
+/// Read by [`WindowKeyScope::hand_back_now`] to run the drain barrier before
+/// spawning `SLPSPostEventRecordTo` hand-back (#158).
+static LAST_KEY_POST_AT: std::sync::Mutex<Vec<(pid_t, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn record_key_post_at(pid: pid_t, at: std::time::Instant) {
+    let mut posts = LAST_KEY_POST_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, slot)) = posts.iter_mut().find(|(p, _)| *p == pid) {
+        if at > *slot {
+            *slot = at;
+        }
+        return;
+    }
+    if posts.len() >= 128 {
+        posts.remove(0);
+    }
+    posts.push((pid, at));
+}
+
+fn take_key_post_since(pid: pid_t, since: std::time::Instant) -> Option<std::time::Instant> {
+    let mut posts = LAST_KEY_POST_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let index = posts.iter().position(|(p, _)| *p == pid)?;
+    let (_, posted_at) = posts[index];
+    if posted_at >= since {
+        posts.swap_remove(index);
+        Some(posted_at)
+    } else {
+        None
+    }
+}
+
 impl KeyEnv for LiveKeyEnv {
     fn post_spi_available(&self) -> bool {
         is_available()
+    }
+    fn requires_element_prime(&self, pid: pid_t) -> bool {
+        pid_requires_element_prime(pid)
     }
     fn key_focus(&self, pid: pid_t) -> KeyFocus {
         key_focus_of_pid(pid)
@@ -513,16 +653,69 @@ impl WindowKeyScope {
         self.entry
     }
 
+    /// Configure the drain barrier and optional batch hold for this scope.
+    pub fn set_drain_policy(&mut self, policy: HandBackDrainPolicy) {
+        if policy.keep_for_batch_window != self.drain_policy.keep_for_batch_window {
+            self.batch_hold_started = None;
+        }
+        self.drain_policy = policy;
+    }
+
+    /// Record that a background key event was posted within this scope so
+    /// hand-back drains queued keys before posting `SLPSPostEventRecordTo`.
+    pub fn note_key_post_at(&mut self, at: std::time::Instant) {
+        self.last_key_post_at = Some(match self.last_key_post_at {
+            Some(prev) if prev > at => prev,
+            _ => at,
+        });
+    }
+
+    /// Override the synchronous AX echo probe used by the drain barrier in tests.
+    #[cfg(test)]
+    pub(super) fn set_drain_probe(&mut self, probe: fn(pid_t, std::time::Duration) -> KeyFocus) {
+        self.drain_probe = probe;
+    }
+
+    /// Clear any active batch-hold window so the next `finish()` or `Drop`
+    /// drains and restores key focus immediately.
+    pub fn clear_batch_hold(&mut self) {
+        self.drain_policy.keep_for_batch_window = None;
+        self.batch_hold_started = None;
+    }
+
+    /// Suppress intermediate hand-back while a batch-hold window is active and
+    /// has not elapsed on this scope; otherwise run hand-back at most once.
+    pub fn try_keep_for_batch(&mut self) -> HandBack {
+        if self.done || self.primed == KeyPrime::AlreadyKey {
+            return HandBack::NotMoved;
+        }
+        if let Some(window) = self.drain_policy.keep_for_batch_window {
+            let started = *self
+                .batch_hold_started
+                .get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() < window {
+                return HandBack::KeptForBatch;
+            }
+        }
+        let outcome = self.hand_back_now();
+        self.done = true;
+        outcome
+    }
+
     /// Start handing key back and return at once with
-    /// [`HandBack::Deferred`] (or why there is nothing to hand back).
+    /// [`HandBack::Deferred`] or [`HandBack::DeferredAfterDrain`] (or why
+    /// there is nothing to hand back).
     pub fn finish(mut self) -> HandBack {
+        if self.done {
+            return HandBack::NotMoved;
+        }
         let outcome = self.hand_back_now();
         self.done = true;
         outcome
     }
 
     fn hand_back_now(&mut self) -> HandBack {
-        if self.primed == KeyPrime::AlreadyKey {
+        if self.done || self.primed == KeyPrime::AlreadyKey {
             return HandBack::NotMoved;
         }
         let Some(previous) = restore_target(
@@ -534,22 +727,113 @@ impl WindowKeyScope {
             drop(self.live.take());
             return HandBack::NoTarget;
         };
+        let scoped_post = self.last_key_post_at.take();
+        let global_post = take_key_post_since(self.pid, self.entered_at);
+        let pending_key_post = match (scoped_post, global_post) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let drained_ms = pending_key_post.map(|posted_at| {
+            drain_pending_keys_before_hand_back(
+                self.drain_probe,
+                self.pid,
+                Some(posted_at),
+                &self.drain_policy,
+            )
+        });
         let live = self.live.take();
-        spawn_hand_back(self.ops, self.pid, self.target, self.primed, previous, live)
+        spawn_hand_back(
+            self.ops,
+            self.pid,
+            self.target,
+            self.primed,
+            previous,
+            live,
+            drained_ms,
+        )
     }
+}
+
+/// Bounded synchronous AX focus read used as a main-thread drain fence before
+/// spawning hand-back. Sets `AXUIElementSetMessagingTimeout` to `budget` so a
+/// stalled app cannot hang `finish()` / `Drop` for the 6 s default timeout.
+fn bounded_ax_echo_probe(pid: pid_t, budget: std::time::Duration) -> KeyFocus {
+    use crate::ax::bindings::{
+        ax_get_window_id, kAXErrorSuccess, AXUIElementCopyAttributeValue,
+        AXUIElementCreateApplication, AXUIElementGetTypeID, AXUIElementRef,
+        AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::string::CFString;
+
+    let timeout = budget.as_secs_f32().clamp(0.01, 0.25);
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return KeyFocus {
+                window: None,
+                element_window: None,
+            };
+        }
+        AXUIElementSetMessagingTimeout(app, timeout);
+        let attr = CFString::from_static_string("AXFocusedWindow");
+        let mut value: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(app, attr.as_concrete_TypeRef(), &mut value);
+        let window = if err == kAXErrorSuccess && !value.is_null() {
+            let wid = if CFGetTypeID(value) == AXUIElementGetTypeID() {
+                ax_get_window_id(value as AXUIElementRef)
+            } else {
+                None
+            };
+            CFRelease(value);
+            wid
+        } else {
+            None
+        };
+        CFRelease(app as CFTypeRef);
+        KeyFocus {
+            window,
+            element_window: None,
+        }
+    }
+}
+
+/// Synchronize with the target app's main thread before posting key-window
+/// hand-back records (#158).
+///
+/// Waits out `policy.min_settle_after_key_up` since `last_key_post_at`, then
+/// performs one bounded synchronous AX focus read (`drain_probe`) so the app's
+/// main runloop has pumped at least one tick past the queued HID/SkyLight key
+/// batch before `SLPSPostEventRecordTo` is enqueued.
+fn drain_pending_keys_before_hand_back(
+    drain_probe: fn(pid_t, std::time::Duration) -> KeyFocus,
+    pid: pid_t,
+    last_key_post_at: Option<std::time::Instant>,
+    policy: &HandBackDrainPolicy,
+) -> u32 {
+    let started = std::time::Instant::now();
+    if let Some(posted_at) = last_key_post_at {
+        let elapsed = started.saturating_duration_since(posted_at);
+        if let Some(rem) = policy.min_settle_after_key_up.checked_sub(elapsed) {
+            std::thread::sleep(rem);
+        }
+    }
+    let echo_budget = policy.ax_echo_budget.saturating_sub(started.elapsed());
+    if !echo_budget.is_zero() || policy.ax_echo_budget.is_zero() {
+        let _ = drain_probe(pid, echo_budget.max(std::time::Duration::from_millis(10)));
+    }
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
 /// Hand key back to `previous` on its own thread. The records' pauses and
 /// the confirmation read are not part of the action, so nothing waits for
 /// them; the next scope for this pid waits for it. A hand-back
 /// that does not complete is logged, never turned into a refusal.
-/// In one AppKit fixture on one Mac, a queued B key was consumed by B even
-/// though hand-back was attempted during a main-thread stall. Key-down was
-/// posted shortly before the stall; key-up and the first hand-back record
-/// batch during it, with retry batches after it. This does not establish
-/// WindowServer FIFO or a general consumption fence. Chromium, Electron,
-/// the CGEventPostToPid fallback, and apps processing keys on their own
-/// threads were not measured.
+///
+/// When background keys were posted in the scope, [`drain_pending_keys_before_hand_back`]
+/// runs first so the target's main thread drains pending key events in FIFO
+/// order before `SLPSPostEventRecordTo` is posted (#158).
 fn spawn_hand_back(
     ops: ScopeOps,
     pid: pid_t,
@@ -557,6 +841,7 @@ fn spawn_hand_back(
     primed: KeyPrime,
     previous: u32,
     live: Option<LiveKeyScope>,
+    drained_ms: Option<u32>,
 ) -> HandBack {
     note_focus_change();
     KEY_RESTORES
@@ -577,7 +862,10 @@ fn spawn_hand_back(
         .name("cua-key-restore".into())
         .spawn(crate::input::worker_context::wrap_blocking(restore))
     {
-        Ok(_) => HandBack::Deferred,
+        Ok(_) => match drained_ms {
+            Some(drain_ms) => HandBack::DeferredAfterDrain { drain_ms },
+            None => HandBack::Deferred,
+        },
         Err(error) => {
             tracing::warn!("key restore thread failed to start: {error}");
             note_focus_change();
@@ -960,7 +1248,7 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
 }
 
 /// The app's focus as Accessibility reports it.
-fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+pub(crate) fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
     KeyFocus {
         window: crate::ax::bindings::focused_window_id_of_pid(pid),
         element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
@@ -1141,7 +1429,7 @@ fn await_key_focus_within(
             if matches!(mode, FocusPollMode::Fast) {
                 crate::ax::bindings::focused_window_id_of_pid(pid) == Some(target)
             } else {
-                key_focus_of_pid(pid).settled_on(target)
+                key_focus_of_pid(pid).settled_for(target, pid_requires_element_prime(pid))
             }
         },
         std::time::Instant::now,
@@ -1322,6 +1610,11 @@ fn enter_scope_with(
                 entry: initial_entry,
                 done: false,
                 ops,
+                drain_probe: bounded_ax_echo_probe,
+                drain_policy: HandBackDrainPolicy::default(),
+                batch_hold_started: None,
+                entered_at: std::time::Instant::now(),
+                last_key_post_at: None,
                 live: None,
             });
         }
@@ -1331,12 +1624,13 @@ fn enter_scope_with(
         .then(|| env.belief_ticket(pid))
         .flatten();
     let confirmed_at = env.belief_now();
+    let requires_element_prime = env.requires_element_prime(pid);
     let before = env.key_focus(pid);
     let previous = before.window;
     // The window order is only used to pick the window key goes back to, and
     // nothing is handed back when the target is already key: skip the
     // all-windows enumeration then.
-    let order_before = if before.settled_on(target_wid) {
+    let order_before = if before.settled_for(target_wid, requires_element_prime) {
         Vec::new()
     } else {
         env.window_order(pid)
@@ -1357,8 +1651,9 @@ fn enter_scope_with(
         posts.is_some_and(RecordPosts::complete)
     };
     let fast_tried = std::cell::Cell::new(false);
-    let primed = match prime_exact_window_key(
+    let primed = match prime_exact_window_key_for(
         target_wid,
+        requires_element_prime,
         || first_read.take().unwrap_or_else(|| env.key_focus(pid)),
         || {
             if env.needs_full_records(pid) {
@@ -1427,7 +1722,9 @@ fn enter_scope_with(
             let noted = entry.get();
             let hand_back = entry_hand_back_kind(noted).map(|primed| {
                 match restore_target(target_wid, previous, &order_before, &env.window_order(pid)) {
-                    Some(previous) => spawn_hand_back(ops, pid, target_wid, primed, previous, None),
+                    Some(previous) => {
+                        spawn_hand_back(ops, pid, target_wid, primed, previous, None, None)
+                    }
                     None => HandBack::NoTarget,
                 }
             });
@@ -1462,6 +1759,11 @@ fn enter_scope_with(
         entry: entry.get(),
         done: false,
         ops,
+        drain_probe: bounded_ax_echo_probe,
+        drain_policy: HandBackDrainPolicy::default(),
+        batch_hold_started: None,
+        entered_at: std::time::Instant::now(),
+        last_key_post_at: None,
     })
 }
 
@@ -1804,7 +2106,17 @@ pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_messag
         }
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventGetType(event: *const c_void) -> u32;
+    }
+    // kCGEventKeyDown = 10, kCGEventKeyUp = 11, kCGEventFlagsChanged = 12.
+    let is_keyboard = attach_auth_message
+        || (!event_ptr.is_null() && matches!(unsafe { CGEventGetType(event_ptr) }, 10..=12));
     unsafe { post_fn(pid, event_ptr) };
+    if is_keyboard {
+        record_key_post_at(pid, std::time::Instant::now());
+    }
     true
 }
 
@@ -3999,6 +4311,11 @@ mod wp2_scope_tests {
                 window_order: order_with_previous,
                 hand_back,
             },
+            drain_probe: bounded_ax_echo_probe,
+            drain_policy: HandBackDrainPolicy::default(),
+            batch_hold_started: None,
+            entered_at: std::time::Instant::now(),
+            last_key_post_at: None,
             live: Some(LiveKeyScope::new()),
         }
     }

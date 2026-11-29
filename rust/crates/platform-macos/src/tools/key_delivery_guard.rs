@@ -237,16 +237,45 @@ pub(super) fn add_focus_confirmation(value: &mut serde_json::Value, sample: Opti
     }
 }
 
+pub(super) fn focus_settled_for_target(
+    focus: crate::input::skylight::KeyFocus,
+    target: u32,
+    requires_element_prime: bool,
+) -> bool {
+    focus.settled_for(target, requires_element_prime)
+}
+
+fn settled_window_sample(
+    focus: crate::input::skylight::KeyFocus,
+    wid: u32,
+    requires_element_prime: bool,
+) -> Option<u32> {
+    if focus_settled_for_target(focus, wid, requires_element_prime) {
+        Some(wid)
+    } else if focus.window == Some(wid) {
+        // VCL window reports AXFocusedWindow == wid without any focused element
+        // (CUA-1767): treat as unsettled so a cached belief invalidates and re-primes.
+        None
+    } else {
+        focus.window
+    }
+}
+
 pub(super) fn final_window_sample(
     pid: i32,
     wid: u32,
     scope: &mut Option<crate::input::skylight::WindowKeyScope>,
 ) -> anyhow::Result<Option<u32>> {
     let cached = scope.as_ref().is_some_and(|scope| scope.used_belief());
+    let requires_element_prime =
+        crate::input::skylight::pid_requires_element_prime(pid as libc::pid_t);
     final_window_sample_with(
         wid,
         cached,
-        || crate::ax::bindings::focused_window_id_of_pid(pid),
+        || {
+            let focus = crate::input::skylight::key_focus_of_pid(pid as libc::pid_t);
+            settled_window_sample(focus, wid, requires_element_prime)
+        },
         || crate::input::skylight::invalidate_key_belief(pid),
         || {
             drop(scope.take());
@@ -839,5 +868,46 @@ mod tests {
             signalled_by_drop,
             "dropping the invoking future did not wake the hold"
         );
+    }
+
+    #[test]
+    fn non_vcl_focus_settles_on_focused_window_without_element_window() {
+        let focus = crate::input::skylight::KeyFocus {
+            window: Some(700),
+            element_window: None,
+        };
+        assert!(focus_settled_for_target(focus, 700, false));
+        assert!(!focus_settled_for_target(focus, 700, true));
+        assert!(!focus_settled_for_target(focus, 701, false));
+        assert_eq!(settled_window_sample(focus, 700, false), Some(700));
+        assert_eq!(settled_window_sample(focus, 700, true), None);
+
+        // VCL app with missing element_window invalidates & re-primes cached belief.
+        let mut invalidated = false;
+        let mut primed = false;
+        let mut reads = [
+            crate::input::skylight::KeyFocus {
+                window: Some(700),
+                element_window: None,
+            },
+            crate::input::skylight::KeyFocus {
+                window: Some(700),
+                element_window: Some(700),
+            },
+        ]
+        .into_iter();
+        let res = final_window_sample_with(
+            700,
+            true,
+            || settled_window_sample(reads.next().unwrap(), 700, true),
+            || invalidated = true,
+            || {
+                primed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(res, Some(700));
+        assert!(invalidated && primed);
     }
 }

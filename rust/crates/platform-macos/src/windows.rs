@@ -1163,6 +1163,28 @@ pub enum WindowOwner {
     Unknown,
 }
 
+/// Whether `app_name` identifies macOS's out-of-process Open/Save panel service.
+pub fn is_open_or_save_panel_app_name(app_name: &str) -> bool {
+    app_name.eq_ignore_ascii_case("Open and Save Panel Service")
+        || app_name == crate::save_panel::SAVE_PANEL_SERVICE_BUNDLE
+}
+
+/// Whether a [`WindowOwner`] points to the out-of-process Open/Save panel host.
+pub fn is_open_or_save_panel_owner(owner: &WindowOwner) -> bool {
+    matches!(
+        owner,
+        WindowOwner::ForeignPid { owner_app_name, .. }
+            if is_open_or_save_panel_app_name(owner_app_name)
+    )
+}
+
+/// Whether `window` is owned by macOS's out-of-process Open/Save panel service.
+pub fn is_open_or_save_panel_window(window: &WindowInfo) -> bool {
+    is_open_or_save_panel_app_name(&window.app_name)
+        || crate::apps::bundle_id_for_pid(window.pid).as_deref()
+            == Some(crate::save_panel::SAVE_PANEL_SERVICE_BUNDLE)
+}
+
 /// Pure form of [`resolve_window_owner`] over an already-enumerated window
 /// list, so the ownership decision is testable without a WindowServer.
 pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32) -> WindowOwner {
@@ -1959,13 +1981,21 @@ mod tests {
             window(41, 800, "TextEdit"),
             window(42, 900, "Open and Save Panel Service"),
         ];
+        let owner = resolve_window_owner_in(&windows, 800, 42);
         assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
+            owner,
             WindowOwner::ForeignPid {
                 owner_pid: 900,
                 owner_app_name: "Open and Save Panel Service".into(),
             }
         );
+        assert!(is_open_or_save_panel_owner(&owner));
+        assert!(!is_open_or_save_panel_owner(&WindowOwner::SamePid));
+        assert!(is_open_or_save_panel_app_name("Open and Save Panel Service"));
+        assert!(is_open_or_save_panel_app_name(
+            crate::save_panel::SAVE_PANEL_SERVICE_BUNDLE
+        ));
+        assert!(!is_open_or_save_panel_app_name("TextEdit"));
     }
 
     #[test]
