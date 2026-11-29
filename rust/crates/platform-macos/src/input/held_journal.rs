@@ -140,24 +140,39 @@ pub(crate) fn sweep_orphans(
     let Ok(entries) = fs::read_dir(dir) else {
         return outcome;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("held-") || !name.ends_with(".json") {
-            continue;
-        }
-        let path = entry.path();
-        let record = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+    let journals: Vec<(PathBuf, Option<Record>)> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("held-") && name.ends_with(".json")
+        })
+        .map(|entry| {
+            let path = entry.path();
+            let record = fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+            (path, record)
+        })
+        .collect();
+    // A live driver may hold the same input a dead one left journaled; it
+    // stays down for the live one and is retried once that hold ends.
+    let (live, dead): (Vec<_>, Vec<_>) = journals
+        .into_iter()
+        .partition(|(_, record)| record.as_ref().is_some_and(|record| is_live(&record.owner)));
+    let held_by_live: Vec<HeldInput> = live
+        .into_iter()
+        .filter_map(|(_, record)| record)
+        .flat_map(|record| record.held)
+        .collect();
+    for (path, record) in dead {
         let mut unreleased = Vec::new();
         let owner = record.as_ref().map(|record| record.owner);
         if let Some(record) = record {
-            if is_live(&record.owner) {
-                continue;
-            }
             for input in record.held {
-                if still_down(input) {
+                if held_by_live.contains(&input) {
+                    unreleased.push(input);
+                } else if still_down(input) {
                     if release(input) {
                         outcome.released += 1;
                     } else {
@@ -443,6 +458,35 @@ mod tests {
         let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
         assert_eq!(record.owner, owner);
         assert_eq!(record.held, vec![key(2), key(3)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An input a live driver holds is not released for a dead driver that
+    /// journaled the same input; it is kept and retried later.
+    #[test]
+    fn an_input_a_live_driver_holds_is_kept_for_later() {
+        let (dir, owner) = setup();
+        let dead = dir.join("held-123.json");
+        let live = dir.join("held-456.json");
+        let mut j = Journal::new(dead.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(2)).unwrap();
+        let mut l = Journal::new(live.clone(), Owner { pid: 456, ..owner });
+        l.note_down(key(1)).unwrap();
+        let mut released = Vec::new();
+        assert_eq!(
+            sweep_orphans(&dir, &|o| o.pid == 456, &|_| true, &mut |i| {
+                released.push(i);
+                true
+            }),
+            SweepOutcome {
+                released: 1,
+                unreleased: 1
+            }
+        );
+        assert_eq!(released, vec![key(2)]);
+        let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
+        assert_eq!(record.held, vec![key(1)]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

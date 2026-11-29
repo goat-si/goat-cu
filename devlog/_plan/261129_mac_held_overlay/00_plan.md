@@ -146,6 +146,10 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
   fixed, the sweep stays pending while any remain and the kept record is written once.
 - A dropped position advanced the frame gate: fixed, a frame counts as applied only once its
   position is delivered (`FrameOutcome::NotDelivered` lets the host resend it).
+- A dropped visibility or button command still committed the frame: fixed, a frame counts as
+  applied only when position, visibility and button state were all delivered.
+- A dead driver's journaled input could be released while a live driver holds it: fixed, inputs
+  held by live journals are kept and retried later.
 
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.

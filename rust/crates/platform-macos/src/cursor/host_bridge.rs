@@ -106,8 +106,9 @@ pub enum FrameOutcome {
     Applied,
     /// Not newer than the last applied frame; nothing was sent.
     Stale,
-    /// The overlay queue dropped the position. The frame is not counted as
-    /// applied, so the host may send it again.
+    /// The overlay queue dropped part of the frame (position, visibility or
+    /// button). The frame is not counted as applied, so the host may send it
+    /// again; what was delivered is not sent twice.
     NotDelivered,
 }
 
@@ -171,7 +172,8 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
             pressed = Some(frame.pressed);
         }
         state.applied.insert(frame.key.clone(), (visible, pressed));
-        if !placed {
+        let complete = placed && visible == Some(frame.visible) && pressed == Some(frame.pressed);
+        if !complete {
             return FrameOutcome::NotDelivered;
         }
         state.gate.commit(&frame);
@@ -318,15 +320,15 @@ mod tests {
         assert!(!bridge.is_host_driven("a"));
     }
 
-    /// A dropped show command is sent again with the next frame instead of
-    /// leaving the cursor hidden.
+    /// A dropped show command leaves the frame open and is sent again with
+    /// the next frame instead of leaving the cursor hidden.
     #[test]
     fn a_dropped_command_is_sent_again_with_the_next_frame() {
         let bridge = HostCursorBridge::new(Recorded::default());
         *bridge.sink.drop_next.lock().unwrap() = 1;
         assert_eq!(
             bridge.apply(frame(1, 1, true, false)),
-            FrameOutcome::Applied
+            FrameOutcome::NotDelivered
         );
         assert!(matches!(
             take(&bridge).as_slice(),
@@ -373,6 +375,30 @@ mod tests {
             [OverlayCommand::SnapTo { .. }]
         ));
         assert_eq!(bridge.apply(frame(1, 2, true, false)), FrameOutcome::Stale);
+    }
+
+    /// A dropped hide keeps the frame open, so resending it hides the cursor.
+    #[test]
+    fn a_frame_whose_hide_was_dropped_can_be_sent_again() {
+        let bridge = HostCursorBridge::new(Recorded::default());
+        assert_eq!(
+            bridge.apply(frame(1, 1, true, false)),
+            FrameOutcome::Applied
+        );
+        take(&bridge);
+        *bridge.sink.drop_next.lock().unwrap() = 1;
+        assert_eq!(
+            bridge.apply(frame(1, 2, false, false)),
+            FrameOutcome::NotDelivered
+        );
+        assert_eq!(
+            bridge.apply(frame(1, 2, false, false)),
+            FrameOutcome::Applied
+        );
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [OverlayCommand::SetEnabled(false)]
+        ));
     }
 
     #[test]
