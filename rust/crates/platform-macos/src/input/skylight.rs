@@ -820,9 +820,11 @@ fn drain_pending_keys_before_hand_back(
         }
     }
     let echo_budget = policy.ax_echo_budget.saturating_sub(started.elapsed());
-    if !echo_budget.is_zero() || policy.ax_echo_budget.is_zero() {
-        let _ = drain_probe(pid, echo_budget.max(std::time::Duration::from_millis(10)));
-    }
+    // Always run the bounded AX echo fence even if the settle sleep overslept
+    // past `ax_echo_budget` under scheduler contention; the 10 ms floor keeps
+    // the synchronous probe bounded while still serializing hand-back behind
+    // the target app's main loop (#158).
+    let _ = drain_probe(pid, echo_budget.max(std::time::Duration::from_millis(10)));
     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
