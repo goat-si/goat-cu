@@ -53,6 +53,8 @@ pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
 #[cfg(target_os = "macos")]
+pub mod lockscreen;
+#[cfg(target_os = "macos")]
 mod permission_observation;
 #[cfg(target_os = "macos")]
 pub mod permissions;
@@ -66,6 +68,8 @@ pub(crate) mod process_identity;
 pub mod recording_hooks;
 #[cfg(target_os = "macos")]
 pub mod running_image;
+#[cfg(target_os = "macos")]
+pub mod save_panel;
 #[cfg(target_os = "macos")]
 pub mod security_prompt;
 #[cfg(target_os = "macos")]

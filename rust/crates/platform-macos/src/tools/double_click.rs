@@ -118,6 +118,9 @@ impl Tool for DoubleClickTool {
         if let Err(refusal) = super::window_points::point_space(&args) {
             return refusal;
         }
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         use cua_driver_core::tool_args::ArgsExt;
         let pid = match super::target_pid(&self.state, &args) {
             Ok(v) => v,
@@ -149,6 +152,17 @@ impl Tool for DoubleClickTool {
             (element_index, window_id, element_guard)
         {
             let element_ptr = element_guard.as_ptr();
+            let ax_identifier = crate::save_panel::element_ax_identifier(element_ptr);
+            if let Err(refusal) = crate::save_panel::guard_target_action(
+                pid,
+                Some(wid),
+                crate::save_panel::SavePanelAction::Click {
+                    ax_identifier: ax_identifier.as_deref(),
+                    is_double_click: true,
+                },
+            ) {
+                return refusal;
+            }
 
             // Choose one background actuator before dispatch. An element that
             // advertises AXOpen uses the exact semantic route; all other

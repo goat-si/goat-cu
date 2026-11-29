@@ -166,6 +166,9 @@ impl Tool for TypeTextTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let replace = args.bool_or("replace", false);
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
@@ -183,6 +186,11 @@ impl Tool for TypeTextTool {
             let text =
                 cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
                     .into_owned();
+            if let Err(refusal) = crate::save_panel::guard_frontmost_action(
+                crate::save_panel::SavePanelAction::TypeText { text: &text },
+            ) {
+                return refusal;
+            }
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
             if let Some(refusal) = synthesis_preflight(
                 TextDeliveryRoute::UnicodeSynthesis,
@@ -372,6 +380,13 @@ impl Tool for TypeTextTool {
             return super::invalid_arguments(
                 "type_text replace:true requires window_id and an exact editable element.",
             );
+        }
+        if let Err(refusal) = crate::save_panel::guard_target_action(
+            pid,
+            window_id,
+            crate::save_panel::SavePanelAction::TypeText { text: &text },
+        ) {
+            return refusal;
         }
         // A terminal reads keys from its pty: all 13 characters of a test
         // string arrived and read back with no extra delay (Terminal.app),
@@ -6018,5 +6033,47 @@ mod minimized_restore_tests {
             RestoreDecision::Refuse,
             "unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn type_text_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = TypeTextTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({"pid": 12345, "window_id": 1, "text": "hello"}))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[tokio::test]
+    async fn type_text_refuses_dotfile_and_executable_in_save_panel() {
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel =
+            crate::save_panel::fixture::PanelShown::in_dir("/Users/testuser/Documents", None)
+                .install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = TypeTextTool::new(state);
+
+        for (text, expected_category) in [
+            (".zshrc", "dotfile_or_traversal"),
+            ("payload.command", "executable_extension"),
+        ] {
+            let result = tool
+                .invoke(serde_json::json!({
+                    "pid": crate::save_panel::fixture::PANEL_PID,
+                    "window_id": 1,
+                    "text": text
+                }))
+                .await;
+            assert_eq!(result.is_error, Some(true), "{text}");
+            let structured = result.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+            assert_eq!(structured["refusal"]["category"], expected_category);
+            assert_eq!(structured["effect_started"], false);
+        }
     }
 }

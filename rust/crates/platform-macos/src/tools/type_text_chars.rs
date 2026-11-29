@@ -205,6 +205,9 @@ impl Tool for TypeTextCharsTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let pid = match args.require_i32("pid") {
             Ok(v) => v,
             Err(e) => return e,
@@ -235,6 +238,13 @@ impl Tool for TypeTextCharsTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        if let Err(refusal) = crate::save_panel::guard_target_action(
+            pid,
+            window_id,
+            crate::save_panel::SavePanelAction::TypeText { text: &text },
+        ) {
+            return refusal;
+        }
         let type_chars_only = args.bool_or("type_chars_only", false);
 
         let element_ptr: Option<usize> = element_guard.as_ref().map(|g| g.as_ptr());
@@ -412,5 +422,41 @@ mod tests {
             .structured_content
             .as_ref()
             .is_none_or(|structured| structured.get("characters").is_none()));
+    }
+
+    #[tokio::test]
+    async fn type_text_chars_refuses_locked_screen_and_dotfile_in_save_panel() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = TypeTextCharsTool::new(state);
+        let locked = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "text": "hello"
+            }))
+            .await;
+        assert_eq!(locked.is_error, Some(true));
+        let locked_json = locked.structured_content.expect("structured refusal");
+        assert_eq!(locked_json["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(locked_json["effect_started"], false);
+        drop(_locked);
+
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel =
+            crate::save_panel::fixture::PanelShown::in_dir("/Users/testuser/Documents", None)
+                .install();
+        let blocked = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "text": ".zshrc"
+            }))
+            .await;
+        assert_eq!(blocked.is_error, Some(true));
+        let structured = blocked.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "dotfile_or_traversal");
+        assert_eq!(structured["effect_started"], false);
     }
 }

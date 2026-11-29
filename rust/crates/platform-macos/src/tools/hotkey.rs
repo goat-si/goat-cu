@@ -346,6 +346,9 @@ impl Tool for HotkeyTool {
             Ok(duration) => duration,
             Err(refusal) => return refusal,
         };
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -369,11 +372,27 @@ impl Tool for HotkeyTool {
                 .filter(|key| is_modifier(key))
                 .cloned()
                 .collect();
-            let Some(key) = raw_keys.iter().rev().find(|key| !is_modifier(key)).cloned() else {
+            let Some(raw_key) = raw_keys.iter().rev().find(|key| !is_modifier(key)).cloned()
+            else {
                 return super::invalid_arguments(
                     "keys must include at least one non-modifier key for desktop hotkey",
                 );
             };
+            let (key, modifiers) = match crate::input::keyboard::resolve_key_press(&raw_key, &modifiers) {
+                Ok(resolved) => resolved,
+                Err(_) => (raw_key, modifiers),
+            };
+            {
+                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                if let Err(refusal) = crate::save_panel::guard_frontmost_action(
+                    crate::save_panel::SavePanelAction::PressKey {
+                        key: &key,
+                        modifiers: &modifier_refs,
+                    },
+                ) {
+                    return refusal;
+                }
+            }
             let display = raw_keys.join("+");
             let mut checked_pid = None;
             let mut checked_start = None;
@@ -466,6 +485,19 @@ impl Tool for HotkeyTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        {
+            let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            if let Err(refusal) = crate::save_panel::guard_target_action(
+                pid,
+                window_id,
+                crate::save_panel::SavePanelAction::PressKey {
+                    key: &key,
+                    modifiers: &modifier_refs,
+                },
+            ) {
+                return refusal;
+            }
+        }
         // delivery_mode gates whether we raise: background (default) never fronts
         // the window — passing window_id only targets the combo. foreground is the
         // explicit NSMenu-activation rung for menu shortcuts that ignore a
@@ -1496,5 +1528,43 @@ mod menu_lookup_tests {
             menu_equivalent::lookup_native_menu(false, || panic!("must skip")),
             InitialLookup::Skipped
         ));
+    }
+
+    #[tokio::test]
+    async fn hotkey_blocks_cmd_shift_g_in_save_panel_and_locked_screen() {
+        use super::{HotkeyTool, ToolState};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = HotkeyTool::new(state.clone());
+        let locked_res = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "keys": ["cmd", "shift", "g"]
+            }))
+            .await;
+        assert_eq!(locked_res.is_error, Some(true));
+        let locked_json = locked_res.structured_content.expect("structured refusal");
+        assert_eq!(locked_json["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(locked_json["effect_started"], false);
+        drop(_locked);
+
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel = crate::save_panel::fixture::PanelShown::unreadable_folder().install();
+        let res = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "keys": ["cmd", "shift", "g"]
+            }))
+            .await;
+        assert_eq!(res.is_error, Some(true));
+        let structured = res.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "go_to_folder_shortcut");
+        assert_eq!(structured["effect_started"], false);
     }
 }

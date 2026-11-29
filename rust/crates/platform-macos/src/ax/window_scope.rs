@@ -60,6 +60,16 @@ impl WindowScope {
             WindowScope::Matched | WindowScope::SheetOfWindow { .. }
         )
     }
+
+    /// True when the requested window belongs to macOS's out-of-process
+    /// Open/Save panel service.
+    pub fn is_open_or_save_panel_mismatch(&self) -> bool {
+        matches!(
+            self,
+            WindowScope::OwnerPidMismatch { owner_app_name, .. }
+                if crate::windows::is_open_or_save_panel_app_name(owner_app_name)
+        )
+    }
 }
 
 /// A top-level child of the application AX element, reduced to the two facts
@@ -99,6 +109,12 @@ impl TopLevelCandidate {
         self
     }
 
+    pub fn is_file_panel(&self) -> bool {
+        self.identifier
+            .as_deref()
+            .is_some_and(|id| matches!(id, "open-panel" | "save-panel"))
+    }
+
     fn is_dialog_like(&self) -> bool {
         matches!(
             self.role.as_str(),
@@ -107,10 +123,7 @@ impl TopLevelCandidate {
             .subrole
             .as_deref()
             .is_some_and(|s| matches!(s, "AXDialog" | "AXSystemDialog" | "AXSheet"))
-            || self
-                .identifier
-                .as_deref()
-                .is_some_and(|id| matches!(id, "open-panel" | "save-panel"))
+            || self.is_file_panel()
     }
 }
 
@@ -502,9 +515,19 @@ mod tests {
             scope_from_owner(&WindowOwner::Unknown),
             Some(WindowScope::NotFound)
         );
+        let mismatch = scope_from_owner(&panel_service_owner());
         assert!(matches!(
-            scope_from_owner(&panel_service_owner()),
+            mismatch,
             Some(WindowScope::OwnerPidMismatch { owner_pid: 900, .. })
         ));
+        assert!(mismatch.unwrap().is_open_or_save_panel_mismatch());
+        assert!(!WindowScope::Matched.is_open_or_save_panel_mismatch());
+        assert!(TopLevelCandidate::new("AXWindow", Some(22))
+            .with_identifier("save-panel")
+            .is_file_panel());
+        assert!(TopLevelCandidate::new("AXWindow", Some(22))
+            .with_identifier("open-panel")
+            .is_file_panel());
+        assert!(!TopLevelCandidate::new("AXWindow", Some(22)).is_file_panel());
     }
 }

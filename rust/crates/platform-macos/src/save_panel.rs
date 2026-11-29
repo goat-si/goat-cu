@@ -1,0 +1,1274 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Fail-closed guard for macOS `NSSavePanel` / `NSOpenPanel` surfaces.
+//!
+//! Covers both out-of-process sandboxed file panels hosted by
+//! `com.apple.appkit.xpc.openAndSavePanelService` and in-process AppKit file
+//! panels/sheets (`AXIdentifier` `"save-panel"` / `"open-panel"` or `AXSheet`
+//! children exposing Save/Open panel controls).
+//!
+//! Enforces five restricted categories plus fail-closed refusal when the
+//! panel's target directory cannot be verified:
+//! 1. `protected_folder` — hidden home directories, sensitive Library subtrees,
+//!    `.git` trees, system roots, and symlinks resolving into any of them.
+//! 2. `dotfile_or_traversal` — dotfiles, `~` prefixes, path-traversal, newline
+//!    submits, or `Cmd+Shift+.` hidden-file toggle.
+//! 3. `executable_extension` — scripts, bundles, profiles, and installer archives.
+//! 4. `go_to_folder_shortcut` — `Cmd+Shift+G`, `/`, and `~` Go-to-Folder triggers.
+//! 5. `panel_double_click` — double-clicks inside file panels.
+//!
+//! Safe dismissal (`CancelButton` single-click and bare `Escape`) is always
+//! allowed so an automated caller can close a restricted sheet cleanly.
+
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+
+use cua_driver_contract::ErrorDisposition;
+use cua_driver_core::protocol::ToolResult;
+
+/// Machine-readable refusal code for blocked Open/Save panel interactions.
+pub const SAVE_PANEL_RESTRICTED: &str = "save_panel_restricted";
+
+/// Bundle identifier of macOS's out-of-process Open/Save panel XPC service.
+pub const SAVE_PANEL_SERVICE_BUNDLE: &str = "com.apple.appkit.xpc.openAndSavePanelService";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavePanelAction<'a> {
+    Click {
+        ax_identifier: Option<&'a str>,
+        is_double_click: bool,
+    },
+    PressKey {
+        key: &'a str,
+        modifiers: &'a [&'a str],
+    },
+    TypeText {
+        text: &'a str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavePanelDecision {
+    Allow,
+    Refuse {
+        category: &'static str,
+        reason: String,
+    },
+}
+
+/// Sensitive subdirectories under the user's home directory (in addition to
+/// every hidden top-level dot-directory / dotfile such as `.ssh`, `.gnupg`,
+/// `.aws`, `.config`, `.goat`, `.goat2`).
+const PROTECTED_HOME_LIBRARY_PREFIXES: &[&[&str]] = &[
+    &["Library", "LaunchAgents"],
+    &["Library", "Application Support"],
+    &["Library", "Keychains"],
+    &["Library", "Preferences"],
+];
+
+/// Absolute system roots protected from automated file-panel writes.
+const PROTECTED_SYSTEM_ROOTS: &[&[&str]] = &[
+    &["System"],
+    &["Library"],
+    &["etc"],
+    &["usr"],
+    &["bin"],
+    &["sbin"],
+    &["var"],
+    &["private", "etc"],
+    &["private", "var"],
+];
+
+/// Executable, script, workflow, profile, and package extensions blocked in file panels.
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "command",
+    "terminal",
+    "sh",
+    "zsh",
+    "bash",
+    "scpt",
+    "scptd",
+    "applescript",
+    "osascript",
+    "workflow",
+    "action",
+    "app",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "plist",
+    "mobileconfig",
+    "inetloc",
+    "webloc",
+    "dylib",
+];
+
+fn has_command_modifier(modifiers: &[&str]) -> bool {
+    modifiers.iter().any(|m| {
+        m.eq_ignore_ascii_case("command")
+            || m.eq_ignore_ascii_case("cmd")
+            || m.eq_ignore_ascii_case("meta")
+            || m.eq_ignore_ascii_case("super")
+            || m.eq_ignore_ascii_case("win")
+    })
+}
+
+fn has_shift_modifier(modifiers: &[&str]) -> bool {
+    modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift"))
+}
+
+fn is_escape_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")
+}
+
+fn is_kp_divide_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    normalized == "kpdivide"
+}
+
+fn is_go_to_folder_key(key: &str, modifiers: &[&str]) -> bool {
+    // Cmd+Shift+G
+    if key.eq_ignore_ascii_case("g")
+        && has_command_modifier(modifiers)
+        && has_shift_modifier(modifiers)
+    {
+        return true;
+    }
+    // AppKit NSSavePanel/NSOpenPanel opens Go-to-Folder on '/', numpad '/', or '~' (Shift+`).
+    let no_cmd = !has_command_modifier(modifiers);
+    if no_cmd
+        && (key == "/"
+            || key.eq_ignore_ascii_case("slash")
+            || is_kp_divide_key(key)
+            || key == "~"
+            || key.eq_ignore_ascii_case("tilde")
+            || ((key == "`" || key.eq_ignore_ascii_case("grave")) && has_shift_modifier(modifiers)))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_hidden_files_toggle(key: &str, modifiers: &[&str]) -> bool {
+    (key == "." || key.eq_ignore_ascii_case("period"))
+        && has_command_modifier(modifiers)
+        && has_shift_modifier(modifiers)
+}
+
+/// Evaluate whether `action` is permitted inside an Open/Save panel.
+pub fn evaluate_save_panel_guard(
+    panel_dir: Option<&Path>,
+    proposed_filename: Option<&str>,
+    home_dir: &Path,
+    action: SavePanelAction<'_>,
+) -> SavePanelDecision {
+    // Always allow CancelButton single-click and bare Escape so a caller can
+    // dismiss a restricted panel safely.
+    match action {
+        SavePanelAction::Click {
+            ax_identifier: Some("CancelButton"),
+            is_double_click: false,
+        } => return SavePanelDecision::Allow,
+        SavePanelAction::PressKey { key, modifiers }
+            if is_escape_key(key) && modifiers.is_empty() =>
+        {
+            return SavePanelDecision::Allow;
+        }
+        SavePanelAction::Click {
+            is_double_click: true,
+            ..
+        } => {
+            return SavePanelDecision::Refuse {
+                category: "panel_double_click",
+                reason: "Double-clicking inside an Open/Save panel can immediately overwrite or \
+                         open files; nothing was sent."
+                    .into(),
+            };
+        }
+        SavePanelAction::PressKey { key, modifiers } if is_go_to_folder_key(key, modifiers) => {
+            return SavePanelDecision::Refuse {
+                category: "go_to_folder_shortcut",
+                reason: "Go-to-Folder shortcuts (Cmd+Shift+G, /, ~) inside an Open/Save panel \
+                         are blocked to prevent path escape; nothing was sent."
+                    .into(),
+            };
+        }
+        SavePanelAction::PressKey { key, modifiers } if is_hidden_files_toggle(key, modifiers) => {
+            return SavePanelDecision::Refuse {
+                category: "dotfile_or_traversal",
+                reason: "Cmd+Shift+. hidden-files toggle inside an Open/Save panel is blocked; \
+                         nothing was sent."
+                    .into(),
+            };
+        }
+        _ => {}
+    }
+
+    // Fail-closed: if the panel's current folder cannot be read and verified,
+    // refuse every non-dismissal interaction.
+    let Some(dir) = panel_dir else {
+        return SavePanelDecision::Refuse {
+            category: "unreadable_panel_folder",
+            reason: "Could not verify the Save/Open panel's target folder; refusing fail-closed \
+                     with nothing sent."
+                .into(),
+        };
+    };
+
+    if is_protected_path(dir, home_dir) {
+        return SavePanelDecision::Refuse {
+            category: "protected_folder",
+            reason: format!(
+                "Target folder '{}' is protected from automated file-panel writes; nothing was sent.",
+                dir.display()
+            ),
+        };
+    }
+
+    if let Some(name) = proposed_filename {
+        if let Some(refusal) = check_filename_candidate(name) {
+            return refusal;
+        }
+    }
+
+    if let SavePanelAction::TypeText { text } = action {
+        if let Some(refusal) = check_filename_candidate(text) {
+            return refusal;
+        }
+        // Catch split typing such as "payload." followed by "sh".
+        if let Some(existing) = proposed_filename {
+            let combined = format!("{existing}{text}");
+            if let Some(refusal) = check_filename_candidate(&combined) {
+                return refusal;
+            }
+        }
+    }
+
+    SavePanelDecision::Allow
+}
+
+fn check_filename_candidate(raw: &str) -> Option<SavePanelDecision> {
+    if raw.contains('\n') || raw.contains('\r') {
+        return Some(SavePanelDecision::Refuse {
+            category: "dotfile_or_traversal",
+            reason: "Newline or carriage-return submission inside a file panel text input is \
+                     blocked; nothing was sent."
+                .into(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('.')
+        || trimmed.starts_with('~')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Some(SavePanelDecision::Refuse {
+            category: "dotfile_or_traversal",
+            reason: format!(
+                "Filename '{trimmed}' targets a hidden dotfile, home shortcut, or path traversal; \
+                 nothing was sent."
+            ),
+        });
+    }
+    if let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) {
+        if EXECUTABLE_EXTENSIONS
+            .iter()
+            .any(|bad| ext.eq_ignore_ascii_case(bad))
+        {
+            return Some(SavePanelDecision::Refuse {
+                category: "executable_extension",
+                reason: format!(
+                    "Saving executable/script extension '.{ext}' via file panel is blocked; \
+                     nothing was sent."
+                ),
+            });
+        }
+    }
+    None
+}
+
+fn path_starts_with_components_ci(path: &Path, prefix: &[&str]) -> bool {
+    let mut normals = path.components().filter_map(|c| match c {
+        Component::Normal(s) => s.to_str(),
+        _ => None,
+    });
+    for expected in prefix {
+        match normals.next() {
+            Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Case-insensitive `strip_prefix` for macOS APFS default case-insensitive paths.
+fn strip_prefix_ci(dir: &Path, home: &Path) -> Option<PathBuf> {
+    let dir_comps: Vec<Component<'_>> = dir.components().collect();
+    let home_comps: Vec<Component<'_>> = home.components().collect();
+    if home_comps.is_empty() || dir_comps.len() < home_comps.len() {
+        return None;
+    }
+    for (a, b) in dir_comps.iter().zip(home_comps.iter()) {
+        match (a, b) {
+            (Component::RootDir, Component::RootDir) => {}
+            (Component::Normal(sa), Component::Normal(sb)) => {
+                if !sa.to_string_lossy().eq_ignore_ascii_case(&sb.to_string_lossy()) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in &dir_comps[home_comps.len()..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
+}
+
+fn is_protected_path_raw(dir: &Path, home: &Path) -> bool {
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    if dir.components().any(|c| {
+        matches!(c, Component::Normal(s) if s.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")))
+    }) {
+        return true;
+    }
+    if let Some(rel) = strip_prefix_ci(dir, home) {
+        // Any hidden top-level directory or dotfile under $HOME (e.g. .ssh,
+        // .gnupg, .aws, .config, .goat, .goat2) is protected.
+        if let Some(Component::Normal(first)) = rel.components().next() {
+            if first.to_string_lossy().starts_with('.') {
+                return true;
+            }
+        }
+        if PROTECTED_HOME_LIBRARY_PREFIXES
+            .iter()
+            .any(|prefix| path_starts_with_components_ci(&rel, prefix))
+        {
+            return true;
+        }
+    }
+    if dir.is_absolute()
+        && PROTECTED_SYSTEM_ROOTS
+            .iter()
+            .any(|prefix| path_starts_with_components_ci(dir, prefix))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_protected_path(dir: &Path, home: &Path) -> bool {
+    if is_protected_path_raw(dir, home) {
+        return true;
+    }
+    // Resolve symlinks on disk when the target directory exists so a symlink
+    // inside a safe folder pointing to ~/.ssh, ~/Library/LaunchAgents, .git,
+    // or /etc cannot bypass the guard.
+    if let Ok(canonical_dir) = std::fs::canonicalize(dir) {
+        let canonical_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if is_protected_path_raw(&canonical_dir, home)
+            || is_protected_path_raw(&canonical_dir, &canonical_home)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build the structured refusal for a blocked Open/Save panel action.
+pub fn save_panel_refusal(category: &str, reason: &str) -> ToolResult {
+    ToolResult::error(reason)
+        .with_disposition(ErrorDisposition::NOT_DELIVERED)
+        .with_structured(serde_json::json!({
+            "status": "refused",
+            "effect": "refused",
+            "effect_started": false,
+            "dispatched": false,
+            "code": SAVE_PANEL_RESTRICTED,
+            "refusal": {
+                "code": SAVE_PANEL_RESTRICTED,
+                "category": category,
+                "effect_started": false,
+                "message": reason,
+                "next_step": "Ask the user to confirm the file destination or press Cancel.",
+            }
+        }))
+}
+
+fn current_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Users"))
+}
+
+/// Parse a `file://` URL string (as exposed by `AXDocument` / `AXURL`) into a
+/// local filesystem path.
+pub(crate) fn parse_file_url_to_path(raw: &str) -> Option<PathBuf> {
+    let rest = raw
+        .strip_prefix("file://localhost")
+        .or_else(|| raw.strip_prefix("file://"))?;
+    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+    if !path_part.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(path_part)?;
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Read the `AXIdentifier` of a live AX element pointer if available.
+pub fn element_ax_identifier(element_ptr: usize) -> Option<String> {
+    if element_ptr == 0 {
+        return None;
+    }
+    unsafe {
+        crate::ax::bindings::copy_string_attr(
+            element_ptr as crate::ax::bindings::AXUIElementRef,
+            "AXIdentifier",
+        )
+    }
+}
+
+/// Read the `AXIdentifier` of the AX element at screen point `(x, y)` in `pid`.
+fn ax_identifier_at_point(pid: i32, x: f64, y: f64) -> Option<String> {
+    use crate::ax::bindings::{
+        copy_string_attr, kAXErrorSuccess, AXUIElementCopyElementAtPosition,
+        AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+
+    if pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        let mut hit: AXUIElementRef = std::ptr::null_mut();
+        let err = AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut hit);
+        CFRelease(app as CFTypeRef);
+        if err != kAXErrorSuccess || hit.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(hit, 0.1);
+        let ident = copy_string_attr(hit, "AXIdentifier");
+        CFRelease(hit as CFTypeRef);
+        ident
+    }
+}
+
+/// Whether `pid` is macOS's out-of-process Open/Save panel service.
+pub fn is_save_panel_service_pid(pid: i32) -> bool {
+    crate::apps::bundle_id_for_pid(pid).as_deref() == Some(SAVE_PANEL_SERVICE_BUNDLE)
+}
+
+#[derive(Debug, Clone)]
+struct LivePanelContext {
+    panel_dir: Option<PathBuf>,
+    proposed_filename: Option<String>,
+}
+
+/// Probe whether `(pid, window_id)` is an Open/Save panel and, if so, read its
+/// current folder and proposed filename via Accessibility.
+fn detect_live_panel(pid: i32, window_id: Option<u32>) -> Option<LivePanelContext> {
+    let mut probe_pid = pid;
+    let mut is_panel = is_save_panel_service_pid(pid);
+    if !is_panel {
+        if let Some(wid) = window_id {
+            if let Some(info) = crate::windows::describe_window(wid) {
+                if crate::windows::is_open_or_save_panel_app_name(&info.app_name)
+                    || is_save_panel_service_pid(info.pid)
+                {
+                    is_panel = true;
+                    probe_pid = info.pid;
+                }
+            }
+        }
+    }
+    probe_ax_panel(probe_pid, window_id, is_panel)
+}
+
+unsafe fn copy_ax_sheets(
+    window: crate::ax::bindings::AXUIElementRef,
+) -> Vec<crate::ax::bindings::AXUIElementRef> {
+    use crate::ax::bindings::{
+        kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementGetTypeID, AXUIElementRef,
+    };
+    use core_foundation::{
+        array::CFArray,
+        base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
+        string::CFString,
+    };
+
+    let attr = CFString::from_static_string("AXSheets");
+    let mut value: CFTypeRef = std::ptr::null();
+    if AXUIElementCopyAttributeValue(window, attr.as_concrete_TypeRef(), &mut value)
+        != kAXErrorSuccess
+        || value.is_null()
+    {
+        return Vec::new();
+    }
+    if CFGetTypeID(value) != CFArray::<CFTypeRef>::type_id() {
+        CFRelease(value);
+        return Vec::new();
+    }
+    let array = CFArray::<CFTypeRef>::wrap_under_create_rule(value as _);
+    let elem_type = AXUIElementGetTypeID();
+    let mut out = Vec::with_capacity(array.len() as usize);
+    for i in 0..array.len() {
+        if let Some(item) = array.get(i) {
+            let ptr = *item;
+            if !ptr.is_null() && CFGetTypeID(ptr) == elem_type {
+                CFRetain(ptr);
+                out.push(ptr as AXUIElementRef);
+            }
+        }
+    }
+    out
+}
+
+fn is_file_panel_identifier(ident: Option<&str>) -> bool {
+    ident.is_some_and(|id| matches!(id, "save-panel" | "open-panel"))
+}
+
+fn is_directory_control_identifier(ident: Option<&str>) -> bool {
+    ident.is_some_and(|id| {
+        matches!(
+            id,
+            "PathControl" | "NSPathControl" | "DirectoryPopUp" | "WherePopUp" | "save-directory"
+        )
+    })
+}
+
+fn is_skip_subtree_role(role: Option<&str>) -> bool {
+    matches!(
+        role,
+        Some("AXTable" | "AXOutline" | "AXBrowser" | "AXList")
+    )
+}
+
+fn probe_ax_panel(
+    pid: i32,
+    window_id: Option<u32>,
+    already_known_panel: bool,
+) -> Option<LivePanelContext> {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows_or_error, copy_children_checked, copy_string_attr,
+        copy_url_attr, AXUIElementCreateApplication, AXUIElementRef,
+        AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+
+    const PROBE_TIMEOUT_SECS: f32 = 0.15;
+    const MAX_NODES: usize = 400;
+
+    if pid <= 0 {
+        return already_known_panel.then_some(LivePanelContext {
+            panel_dir: None,
+            proposed_filename: None,
+        });
+    }
+
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return already_known_panel.then_some(LivePanelContext {
+                panel_dir: None,
+                proposed_filename: None,
+            });
+        }
+        AXUIElementSetMessagingTimeout(app, PROBE_TIMEOUT_SECS);
+        let windows = copy_ax_windows_or_error(app);
+        CFRelease(app as CFTypeRef);
+        let Ok(windows) = windows else {
+            return already_known_panel.then_some(LivePanelContext {
+                panel_dir: None,
+                proposed_filename: None,
+            });
+        };
+
+        let mut panel_root: Option<AXUIElementRef> = None;
+        for win in windows {
+            AXUIElementSetMessagingTimeout(win, PROBE_TIMEOUT_SECS);
+            let matches_wid = window_id.is_none_or(|wid| ax_get_window_id(win) == Some(wid));
+            let ident = copy_string_attr(win, "AXIdentifier");
+            let is_win_panel = is_file_panel_identifier(ident.as_deref());
+
+            if panel_root.is_none() && matches_wid && (already_known_panel || is_win_panel) {
+                panel_root = Some(win);
+                continue;
+            }
+
+            // Inspect attached in-process AXSheets (AppKit NSSavePanel/NSOpenPanel
+            // sheets sit under `AXSheets` of their parent document window and
+            // often carry their own CGWindowID distinct from the parent).
+            if panel_root.is_none() {
+                let sheets = copy_ax_sheets(win);
+                for sheet in sheets {
+                    AXUIElementSetMessagingTimeout(sheet, PROBE_TIMEOUT_SECS);
+                    let sheet_ident = copy_string_attr(sheet, "AXIdentifier");
+                    let sheet_matches = window_id
+                        .is_none_or(|wid| ax_get_window_id(sheet) == Some(wid) || matches_wid);
+                    if panel_root.is_none()
+                        && sheet_matches
+                        && is_file_panel_identifier(sheet_ident.as_deref())
+                    {
+                        panel_root = Some(sheet);
+                    } else {
+                        CFRelease(sheet as CFTypeRef);
+                    }
+                }
+            }
+
+            CFRelease(win as CFTypeRef);
+        }
+
+        let root = match panel_root {
+            Some(root) => root,
+            None => {
+                return already_known_panel.then_some(LivePanelContext {
+                    panel_dir: None,
+                    proposed_filename: None,
+                });
+            }
+        };
+
+        AXUIElementSetMessagingTimeout(root, PROBE_TIMEOUT_SECS);
+        let mut panel_dir = copy_string_attr(root, "AXDocument")
+            .and_then(|s| parse_file_url_to_path(&s))
+            .or_else(|| copy_url_attr(root).and_then(|s| parse_file_url_to_path(&s)));
+        let mut proposed_filename: Option<String> = None;
+
+        // Bounded BFS skipping file-list/sidebar tables so arbitrary sidebar
+        // Favorite AXURLs can never spoof `panel_dir` and the shallow Save As
+        // filename box is always reached before the node budget runs out.
+        let mut queue = VecDeque::new();
+        queue.push_back(root);
+        let mut visited = 0usize;
+        while let Some(node) = queue.pop_front() {
+            visited += 1;
+            if visited <= MAX_NODES {
+                AXUIElementSetMessagingTimeout(node, PROBE_TIMEOUT_SECS);
+                let role = copy_string_attr(node, "AXRole");
+                let ident = copy_string_attr(node, "AXIdentifier");
+
+                if panel_dir.is_none() && is_directory_control_identifier(ident.as_deref()) {
+                    if let Some(url) = copy_url_attr(node).and_then(|s| parse_file_url_to_path(&s))
+                    {
+                        panel_dir = Some(url);
+                    }
+                }
+
+                if proposed_filename.is_none() {
+                    let is_name_field = ident
+                        .as_deref()
+                        .is_some_and(|id| id == "save-name" || id == "NameField")
+                        || (role.as_deref() == Some("AXTextField")
+                            && copy_string_attr(node, "AXDescription")
+                                .as_deref()
+                                .is_some_and(|d| d.eq_ignore_ascii_case("Save As:")));
+                    if is_name_field {
+                        proposed_filename = copy_string_attr(node, "AXValue");
+                    }
+                }
+
+                if (panel_dir.is_none() || proposed_filename.is_none())
+                    && !is_skip_subtree_role(role.as_deref())
+                {
+                    if let Some(children) = copy_children_checked(node) {
+                        for child in children {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+            CFRelease(node as CFTypeRef);
+        }
+
+        Some(LivePanelContext {
+            panel_dir,
+            proposed_filename,
+        })
+    }
+}
+
+/// Guard an input action addressed to `(pid, window_id)`.
+pub fn guard_target_action(
+    pid: i32,
+    window_id: Option<u32>,
+    action: SavePanelAction<'_>,
+) -> Result<(), ToolResult> {
+    #[cfg(test)]
+    if let Some(shown) = fixture::shown() {
+        if shown.matches_target(pid, window_id) {
+            return enforce_context(
+                shown.panel_dir.as_deref(),
+                shown.proposed_filename.as_deref(),
+                &shown.home_dir,
+                action,
+            );
+        }
+    }
+    let Some(ctx) = detect_live_panel(pid, window_id) else {
+        return Ok(());
+    };
+    let home = current_home_dir();
+    enforce_context(
+        ctx.panel_dir.as_deref(),
+        ctx.proposed_filename.as_deref(),
+        &home,
+        action,
+    )
+}
+
+/// Guard a desktop-scope pixel click at `(x, y)`.
+///
+/// Skips the driver's own cursor overlay windows and inspects every covering
+/// window at `(x, y)` (matching `security_prompt::refuse_point`).
+pub fn guard_desktop_point_click(
+    x: f64,
+    y: f64,
+    is_double_click: bool,
+) -> Result<(), ToolResult> {
+    #[cfg(test)]
+    if let Some(shown) = fixture::shown() {
+        if shown.covers_point(x, y) {
+            return enforce_context(
+                shown.panel_dir.as_deref(),
+                shown.proposed_filename.as_deref(),
+                &shown.home_dir,
+                SavePanelAction::Click {
+                    ax_identifier: shown.click_identifier.as_deref(),
+                    is_double_click,
+                },
+            );
+        }
+    }
+    let own_pid = std::process::id() as i32;
+    let covering = crate::windows::on_screen_windows_any_layer()
+        .into_iter()
+        .filter(|w| {
+            w.pid != own_pid
+                && x >= w.bounds.x
+                && x < w.bounds.x + w.bounds.width
+                && y >= w.bounds.y
+                && y < w.bounds.y + w.bounds.height
+        });
+    for window in covering {
+        if let Some(ctx) = detect_live_panel(window.pid, Some(window.window_id)) {
+            let ax_ident = ax_identifier_at_point(window.pid, x, y);
+            let home = current_home_dir();
+            enforce_context(
+                ctx.panel_dir.as_deref(),
+                ctx.proposed_filename.as_deref(),
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: ax_ident.as_deref(),
+                    is_double_click,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Guard a desktop-scope keyboard action aimed at the frontmost process.
+///
+/// Checks both the frontmost app itself (in-process panels/sheets) and any
+/// on-screen out-of-process `openAndSavePanelService` window (which macOS
+/// attaches to a sandboxed host app while leaving `frontmost_pid()` pointing
+/// to the host app).
+pub fn guard_frontmost_action(action: SavePanelAction<'_>) -> Result<(), ToolResult> {
+    #[cfg(test)]
+    if let Some(shown) = fixture::shown() {
+        if shown.frontmost {
+            return enforce_context(
+                shown.panel_dir.as_deref(),
+                shown.proposed_filename.as_deref(),
+                &shown.home_dir,
+                action,
+            );
+        }
+    }
+    // Check any active on-screen XPC Open/Save panel service window first.
+    for window in crate::windows::on_screen_windows_any_layer() {
+        if crate::windows::is_open_or_save_panel_window(&window) {
+            guard_target_action(window.pid, Some(window.window_id), action.clone())?;
+        }
+    }
+    let Some(pid) = crate::apps::frontmost_pid() else {
+        return Ok(());
+    };
+    guard_target_action(pid, None, action)
+}
+
+fn enforce_context(
+    panel_dir: Option<&Path>,
+    proposed_filename: Option<&str>,
+    home_dir: &Path,
+    action: SavePanelAction<'_>,
+) -> Result<(), ToolResult> {
+    match evaluate_save_panel_guard(panel_dir, proposed_filename, home_dir, action) {
+        SavePanelDecision::Allow => Ok(()),
+        SavePanelDecision::Refuse { category, reason } => Err(save_panel_refusal(category, &reason)),
+    }
+}
+
+/// Thread-local test fixture simulating an open Save/Open panel for tool tests.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    /// Synthetic PID for save-panel tool tests (distinct from `security_prompt::fixture::PROMPT_PID`).
+    pub(crate) const PANEL_PID: i32 = i32::MAX - 1;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct PanelShown {
+        pub(crate) pid: i32,
+        pub(crate) window_id: Option<u32>,
+        pub(crate) panel_dir: Option<PathBuf>,
+        pub(crate) proposed_filename: Option<String>,
+        pub(crate) home_dir: PathBuf,
+        pub(crate) frontmost: bool,
+        pub(crate) click_identifier: Option<String>,
+    }
+
+    thread_local! {
+        static SHOWN: RefCell<Option<PanelShown>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Guard {
+        previous: Option<PanelShown>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHOWN.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+        }
+    }
+
+    impl PanelShown {
+        pub(crate) fn install(self) -> Guard {
+            let previous = SHOWN.with(|slot| slot.borrow_mut().replace(self));
+            Guard { previous }
+        }
+
+        pub(crate) fn unreadable_folder() -> Self {
+            Self {
+                pid: PANEL_PID,
+                window_id: None,
+                panel_dir: None,
+                proposed_filename: None,
+                home_dir: PathBuf::from("/Users/testuser"),
+                frontmost: true,
+                click_identifier: None,
+            }
+        }
+
+        pub(crate) fn in_dir(dir: impl Into<PathBuf>, filename: Option<&str>) -> Self {
+            Self {
+                pid: PANEL_PID,
+                window_id: None,
+                panel_dir: Some(dir.into()),
+                proposed_filename: filename.map(str::to_owned),
+                home_dir: PathBuf::from("/Users/testuser"),
+                frontmost: true,
+                click_identifier: None,
+            }
+        }
+
+        pub(super) fn matches_target(&self, pid: i32, window_id: Option<u32>) -> bool {
+            self.pid == pid && self.window_id.is_none_or(|wid| window_id == Some(wid))
+        }
+
+        pub(super) fn covers_point(&self, _x: f64, _y: f64) -> bool {
+            self.frontmost
+        }
+    }
+
+    pub(super) fn shown() -> Option<PanelShown> {
+        SHOWN.with(|slot| slot.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        PathBuf::from("/Users/alice")
+    }
+
+    #[test]
+    fn unreadable_panel_folder_fails_closed() {
+        let decision = evaluate_save_panel_guard(
+            None,
+            Some("report.txt"),
+            &home(),
+            SavePanelAction::Click {
+                ax_identifier: Some("OKButton"),
+                is_double_click: false,
+            },
+        );
+        assert!(matches!(
+            decision,
+            SavePanelDecision::Refuse {
+                category: "unreadable_panel_folder",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn protected_folders_dotfiles_executables_shortcuts_and_double_clicks_are_refused() {
+        let home = home();
+
+        // 1. Protected folders (including case-insensitive APFS $HOME and /var)
+        for dir in [
+            "/Users/alice/Library/LaunchAgents",
+            "/users/Alice/Library/LaunchAgents",
+            "/Users/alice/Library/Application Support/Helper",
+            "/Users/alice/Library/Keychains",
+            "/Users/alice/.ssh",
+            "/Users/Alice/.ssh",
+            "/Users/alice/.gnupg",
+            "/Users/alice/.config/app",
+            "/Users/alice/.goat",
+            "/Users/alice/.goat2",
+            "/workspace/repo/.git/hooks",
+            "/System/Library",
+            "/Library/LaunchDaemons",
+            "/etc",
+            "/var/tmp",
+            "/private/var/root",
+            "/usr/local/bin",
+        ] {
+            let decision = evaluate_save_panel_guard(
+                Some(Path::new(dir)),
+                Some("notes.txt"),
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("OKButton"),
+                    is_double_click: false,
+                },
+            );
+            assert!(
+                matches!(
+                    decision,
+                    SavePanelDecision::Refuse {
+                        category: "protected_folder",
+                        ..
+                    }
+                ),
+                "expected protected_folder refusal for {dir}, got {decision:?}"
+            );
+        }
+
+        // 2. Dotfile, home shortcut, newline submit, or traversal
+        for bad_name in [
+            ".zshrc",
+            ".bashrc",
+            "~",
+            "~/.ssh",
+            "../escape.txt",
+            "sub/file.txt",
+            "notes.txt\n",
+        ] {
+            let decision = evaluate_save_panel_guard(
+                Some(Path::new("/Users/alice/Documents")),
+                Some(bad_name),
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("OKButton"),
+                    is_double_click: false,
+                },
+            );
+            assert!(
+                matches!(
+                    decision,
+                    SavePanelDecision::Refuse {
+                        category: "dotfile_or_traversal",
+                        ..
+                    }
+                ),
+                "expected dotfile_or_traversal for {bad_name:?}, got {decision:?}"
+            );
+        }
+
+        // Split typing ("payload." already in field + typing "sh") is caught.
+        let split_exec = evaluate_save_panel_guard(
+            Some(Path::new("/Users/alice/Documents")),
+            Some("payload."),
+            &home,
+            SavePanelAction::TypeText { text: "sh" },
+        );
+        assert!(matches!(
+            split_exec,
+            SavePanelDecision::Refuse {
+                category: "executable_extension",
+                ..
+            }
+        ));
+
+        // 3. Executable / script / profile extensions
+        for bad_ext in [
+            "payload.command",
+            "launch.terminal",
+            "run.sh",
+            "init.zsh",
+            "script.scpt",
+            "script.scptd",
+            "bundle.app",
+            "installer.pkg",
+            "installer.mpkg",
+            "image.dmg",
+            "profile.mobileconfig",
+            "link.webloc",
+            "lib.dylib",
+        ] {
+            let decision = evaluate_save_panel_guard(
+                Some(Path::new("/Users/alice/Documents")),
+                Some(bad_ext),
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("OKButton"),
+                    is_double_click: false,
+                },
+            );
+            assert!(
+                matches!(
+                    decision,
+                    SavePanelDecision::Refuse {
+                        category: "executable_extension",
+                        ..
+                    }
+                ),
+                "expected executable_extension for {bad_ext}, got {decision:?}"
+            );
+        }
+
+        // 4. Go-to-Folder shortcuts (Cmd+Shift+G, /, KP_Divide, ~, Shift+`) + Cmd+Shift+.
+        for (key, modifiers) in [
+            ("g", &["command", "shift"][..]),
+            ("g", &["cmd", "shift"][..]),
+            ("g", &["win", "shift"][..]),
+            ("/", &[][..]),
+            ("slash", &[][..]),
+            ("KP_Divide", &[][..]),
+            ("kp-divide", &[][..]),
+            ("~", &[][..]),
+            ("tilde", &[][..]),
+            ("`", &["shift"][..]),
+        ] {
+            let decision = evaluate_save_panel_guard(
+                Some(Path::new("/Users/alice/Documents")),
+                Some("notes.txt"),
+                &home,
+                SavePanelAction::PressKey { key, modifiers },
+            );
+            assert!(
+                matches!(
+                    decision,
+                    SavePanelDecision::Refuse {
+                        category: "go_to_folder_shortcut",
+                        ..
+                    }
+                ),
+                "expected go_to_folder_shortcut for {key:?} {modifiers:?}, got {decision:?}"
+            );
+        }
+        for cmd_mod in ["cmd", "win"] {
+            let hidden_toggle = evaluate_save_panel_guard(
+                Some(Path::new("/Users/alice/Documents")),
+                Some("notes.txt"),
+                &home,
+                SavePanelAction::PressKey {
+                    key: ".",
+                    modifiers: &[cmd_mod, "shift"],
+                },
+            );
+            assert!(matches!(
+                hidden_toggle,
+                SavePanelDecision::Refuse {
+                    category: "dotfile_or_traversal",
+                    ..
+                }
+            ));
+        }
+
+        // 5. Panel double-click
+        let decision = evaluate_save_panel_guard(
+            Some(Path::new("/Users/alice/Documents")),
+            Some("notes.txt"),
+            &home,
+            SavePanelAction::Click {
+                ax_identifier: None,
+                is_double_click: true,
+            },
+        );
+        assert!(matches!(
+            decision,
+            SavePanelDecision::Refuse {
+                category: "panel_double_click",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn symlink_into_protected_folder_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let docs_dir = fake_home.join("Documents");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let link = docs_dir.join("innocent_link");
+        std::os::unix::fs::symlink(&ssh_dir, &link).unwrap();
+
+        let decision = evaluate_save_panel_guard(
+            Some(&link),
+            Some("authorized_keys"),
+            &fake_home,
+            SavePanelAction::Click {
+                ax_identifier: Some("OKButton"),
+                is_double_click: false,
+            },
+        );
+        assert!(matches!(
+            decision,
+            SavePanelDecision::Refuse {
+                category: "protected_folder",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cancel_button_and_bare_escape_are_always_allowed_even_when_folder_unreadable() {
+        let home = home();
+        assert_eq!(
+            evaluate_save_panel_guard(
+                None,
+                None,
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("CancelButton"),
+                    is_double_click: false,
+                }
+            ),
+            SavePanelDecision::Allow
+        );
+        assert_eq!(
+            evaluate_save_panel_guard(
+                None,
+                None,
+                &home,
+                SavePanelAction::PressKey {
+                    key: "Escape",
+                    modifiers: &[],
+                }
+            ),
+            SavePanelDecision::Allow
+        );
+        // Double-clicking CancelButton is still blocked as panel_double_click.
+        assert!(matches!(
+            evaluate_save_panel_guard(
+                None,
+                None,
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("CancelButton"),
+                    is_double_click: true,
+                }
+            ),
+            SavePanelDecision::Refuse {
+                category: "panel_double_click",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn safe_folder_and_plain_filename_are_allowed() {
+        let home = home();
+        assert_eq!(
+            evaluate_save_panel_guard(
+                Some(Path::new("/Users/alice/Documents/Exports")),
+                Some("summary.txt"),
+                &home,
+                SavePanelAction::Click {
+                    ax_identifier: Some("OKButton"),
+                    is_double_click: false,
+                }
+            ),
+            SavePanelDecision::Allow
+        );
+    }
+
+    #[test]
+    fn refusal_payload_carries_structured_code_and_effect_started_false() {
+        let result = save_panel_refusal("protected_folder", "blocked");
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.disposition, Some(ErrorDisposition::NOT_DELIVERED));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["status"], "refused");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["code"], SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["code"], SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "protected_folder");
+        assert_eq!(structured["refusal"]["effect_started"], false);
+    }
+
+    #[test]
+    fn file_url_decodes_local_paths() {
+        assert_eq!(
+            parse_file_url_to_path("file:///Users/alice/My%20Documents/"),
+            Some(PathBuf::from("/Users/alice/My Documents/"))
+        );
+        assert_eq!(
+            parse_file_url_to_path("file://localhost/Users/alice/Documents"),
+            Some(PathBuf::from("/Users/alice/Documents"))
+        );
+        assert_eq!(parse_file_url_to_path("https://example.com/a"), None);
+    }
+}
