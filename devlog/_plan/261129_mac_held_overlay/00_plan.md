@@ -1,8 +1,8 @@
 # 261129 macOS held-input journal, stray popup cleanup, overlay capture exclusion
 
 Lane: cu-mac-p1-held-overlay. Base: origin/main 262e10bc (#319, #320, #321 included).
-Work class: C3 (input safety, capture semantics). Sibling lane cu-mac-p0-focus-save owns
-skylight.rs, key_focus_guard.rs, security_prompt.rs, save_panel.rs and lockscreen.rs; this lane
+Work class: C3 (input safety, capture semantics). Sibling lane cu-mac-p0-focus-save owns the
+window-server routing, key focus, security prompt, save panel and lock screen files; this lane
 does not touch them.
 
 ## M5-1 Crash-safe held-input journal (input/held_journal.rs, new)
