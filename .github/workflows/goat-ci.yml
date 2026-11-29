@@ -598,6 +598,93 @@ jobs:
           cargo build --locked -p cua-driver
           cargo test --locked -p cua-driver --test protocol_schema_test
 
+  # The Linux sandbox (rust/crates/cua-driver-core/src/linux_sandbox.rs) needs Landlock, seccomp and
+  # working user namespaces for bubblewrap, and the Wayland routes need a live compositor. Hosted
+  # runners provide both once the AppArmor user-namespace restriction is lifted, so this job runs the
+  # sandbox's live launches with every layer required (no skips) while a headless weston is up, which
+  # also proves a sandboxed worker cannot reach the compositor socket.
+  pr-linux-sandbox-wayland:
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.slow_tests)
+    needs: version
+    name: PR Linux sandbox and headless Wayland smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tail -1
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - name: Restore the Linux slow-lane cache from main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: goat-test-linux-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev \
+            weston bubblewrap xvfb xauth
+      - name: Enable unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --die-with-parent --unshare-all --ro-bind / / --dev /dev --proc /proc true
+      - name: Start headless compositor
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/wayland-ci.XXXXXX")"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          log="$RUNNER_TEMP/weston.log"
+          setsid weston --backend=headless --socket=wayland-ci --idle-time=0 >"$log" 2>&1 &
+          pid=$!
+          sleep 1
+          if ! kill -0 "$pid" 2>/dev/null; then
+            setsid weston --backend=headless-backend.so --socket=wayland-ci --idle-time=0 >>"$log" 2>&1 &
+            pid=$!
+          fi
+          echo "$pid" > "$RUNNER_TEMP/weston.pid"
+          for i in $(seq 1 20); do
+            if [ -S "$XDG_RUNTIME_DIR/wayland-ci" ]; then
+              echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+              echo "WAYLAND_DISPLAY=wayland-ci" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$log"
+          exit 1
+      - name: Linux sandbox unit tests (Landlock, seccomp, bubblewrap required)
+        working-directory: rust
+        env:
+          CUA_TEST_REQUIRE_LANDLOCK: "1"
+          CUA_TEST_REQUIRE_SECCOMP: "1"
+          CUA_TEST_REQUIRE_BWRAP: "1"
+        run: CARGO_INCREMENTAL=0 cargo test --locked -p cua-driver-core --lib -- linux_sandbox write_sandbox --nocapture
+      - name: Headless Wayland compositor smoke
+        working-directory: rust
+        env:
+          CUA_DRIVER_RS_ENABLE_WAYLAND: "1"
+          CUA_TEST_REQUIRE_HEADLESS_WAYLAND: "1"
+        run: CARGO_INCREMENTAL=0 cargo test --locked -p platform-linux --test headless_wayland_session -- --ignored --nocapture --test-threads=1
+      - name: X11 classification under Xvfb
+        working-directory: rust
+        env:
+          CUA_TEST_REQUIRE_HEADLESS_X11: "1"
+        run: env -u WAYLAND_DISPLAY xvfb-run -a env CARGO_INCREMENTAL=0 cargo test --locked -p platform-linux --test headless_wayland_session -- --ignored --nocapture --exact an_x11_display_without_wayland_is_classified_as_x11
+      - name: Stop compositor and print log
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/weston.pid" ]; then kill "$(cat "$RUNNER_TEMP/weston.pid")" || true; fi
+          if [ -f "$RUNNER_TEMP/weston.log" ]; then cat "$RUNNER_TEMP/weston.log"; fi
+
   pr-unit-macos:
     if: github.event_name == 'pull_request'
     needs: version

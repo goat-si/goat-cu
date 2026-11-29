@@ -739,6 +739,97 @@ fn linux_browser_sandbox(var: impl Fn(&str) -> Option<String>) -> LinuxBrowserSa
     }
 }
 
+/// Opt-in variable for a driver-side kernel sandbox around a driver-owned
+/// browser on Linux. `landlock` confines the browser's writes to its profile,
+/// `/dev/shm` and the GPU render nodes, and denies kernel interfaces a
+/// browser never needs (see [`crate::linux_sandbox::SandboxProfile::Browser`]).
+/// Unset, empty, `0` or `off` leaves the launch as it is.
+#[cfg(target_os = "linux")]
+const LINUX_BROWSER_WRITE_SANDBOX_ENV: &str = "CUA_DRIVER_BROWSER_LINUX_SANDBOX";
+
+/// Whether [`LINUX_BROWSER_WRITE_SANDBOX_ENV`] asks for the sandbox. An
+/// unrecognized value is refused rather than read as "off", so a typo can
+/// never silently drop a sandbox the operator asked for.
+#[cfg(target_os = "linux")]
+fn linux_browser_write_sandbox_requested(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<bool, BrowserRefusal> {
+    match var(LINUX_BROWSER_WRITE_SANDBOX_ENV)
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("" | "0" | "off") => Ok(false),
+        Some("landlock") => Ok(true),
+        Some(_) => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRouteUnavailable,
+            format!(
+                "{LINUX_BROWSER_WRITE_SANDBOX_ENV} must be \"landlock\" or \"off\"; \
+                 refusing to launch the browser with an unknown sandbox setting"
+            ),
+        )),
+    }
+}
+
+/// Install the opt-in browser write sandbox into `command`, or refuse the
+/// launch when it was asked for and cannot be installed.
+#[cfg(target_os = "linux")]
+fn install_linux_browser_write_sandbox(
+    command: &mut Command,
+    profile: &Path,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(), BrowserRefusal> {
+    use crate::linux_sandbox::{self, SandboxPolicy, SandboxProfile};
+
+    if !linux_browser_write_sandbox_requested(var)? {
+        return Ok(());
+    }
+    let refuse = |detail: String| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRouteUnavailable,
+            format!("{LINUX_BROWSER_WRITE_SANDBOX_ENV}=landlock was requested but {detail}"),
+        )
+    };
+    let profile = profile.canonicalize().map_err(|error| {
+        refuse(format!(
+            "the browser profile could not be resolved: {error}"
+        ))
+    })?;
+    let mut writable = vec![profile.clone()];
+    // POSIX shared memory backs Chromium's IPC buffers.
+    if Path::new("/dev/shm").is_dir() {
+        writable.push(PathBuf::from("/dev/shm"));
+    }
+    let policy = SandboxPolicy {
+        writable,
+        devices: render_nodes(),
+        // A driver-owned browser's lifetime is managed by its owner, as it is
+        // without this sandbox.
+        kill_on_parent_death: false,
+        ..SandboxPolicy::new(SandboxProfile::Browser)
+    };
+    let sandbox = linux_sandbox::prepare(&policy).map_err(|error| refuse(error.to_string()))?;
+    // Temporary files go to the profile, the one writable tree Chromium
+    // otherwise has no reason to know about.
+    command.env("TMPDIR", &profile);
+    sandbox.install(command);
+    Ok(())
+}
+
+/// GPU render nodes, which Chromium's GPU process opens read-write.
+#[cfg(target_os = "linux")]
+fn render_nodes() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/dev/dri") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|entry| entry.path())
+        .collect();
+    nodes.sort();
+    nodes
+}
+
 /// The launch command for a driver-owned isolated browser on `profile`.
 ///
 /// Refuses any directory that is not a driver-owned profile directly under
@@ -1428,6 +1519,17 @@ impl BrowserEngine {
         } else {
             None
         };
+        // Registered last so the process-group gate above runs before the
+        // seccomp filter is installed.
+        #[cfg(target_os = "linux")]
+        if let Err(error) =
+            install_linux_browser_write_sandbox(&mut command, &prepared_profile.path, |name| {
+                std::env::var(name).ok()
+            })
+        {
+            cleanup_created_profile(&prepared_profile);
+            return Err(error);
+        }
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -3105,5 +3207,70 @@ mod tests {
             ["--no-sandbox"]
         );
         assert!(flags(&[("CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX", "0")]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_browser_write_sandbox_is_opt_in_and_refuses_unknown_values() {
+        let requested = |value: Option<&str>| {
+            linux_browser_write_sandbox_requested(|name| {
+                assert_eq!(name, LINUX_BROWSER_WRITE_SANDBOX_ENV);
+                value.map(str::to_owned)
+            })
+        };
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" off ")] {
+            assert!(!requested(off).unwrap(), "{off:?} turned the sandbox on");
+        }
+        assert!(requested(Some("landlock")).unwrap());
+        for unknown in ["1", "true", "bubblewrap", "Landlock"] {
+            let refusal = requested(Some(unknown)).unwrap_err();
+            assert_eq!(refusal.code, BrowserRefusalCode::BrowserRouteUnavailable);
+        }
+
+        // Off leaves the command untouched.
+        let profile = tempfile::tempdir().unwrap();
+        let mut command = Command::new("chromium-under-test");
+        install_linux_browser_write_sandbox(&mut command, profile.path(), |_| None).unwrap();
+        assert_eq!(command.get_envs().count(), 0);
+    }
+
+    /// A stand-in browser launched through the opt-in sandbox writes its
+    /// profile but nothing beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_browser_under_the_linux_write_sandbox_writes_only_its_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let script = format!(
+            "echo ok > \"$TMPDIR/inside\" && cat /etc/hostname >/dev/null && \
+             if echo x > '{}/planted' 2>/dev/null; then exit 3; fi",
+            outside.path().display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(&script);
+        let landlock =
+            |name: &str| (name == LINUX_BROWSER_WRITE_SANDBOX_ENV).then(|| "landlock".to_owned());
+        if let Err(refusal) =
+            install_linux_browser_write_sandbox(&mut command, profile.path(), landlock)
+        {
+            assert_ne!(
+                std::env::var("CUA_TEST_REQUIRE_LANDLOCK").as_deref(),
+                Ok("1"),
+                "{}",
+                refusal.message
+            );
+            eprintln!("skipping: {}", refusal.message);
+            return;
+        }
+        let status = command.status().unwrap();
+        assert!(
+            status.success(),
+            "the stand-in browser exited with {status}"
+        );
+        assert_eq!(
+            fs::read_to_string(profile.path().join("inside")).unwrap(),
+            "ok\n"
+        );
+        assert!(!outside.path().join("planted").exists());
     }
 }
