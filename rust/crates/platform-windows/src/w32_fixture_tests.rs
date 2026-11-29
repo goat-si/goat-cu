@@ -90,9 +90,11 @@ impl Fixture {
                 WINDOW_EX_STYLE(0),
                 class.lpszClassName,
                 w!(""),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                -32000,
-                -32000,
+                WS_OVERLAPPEDWINDOW,
+                // On screen: the shell treats a window parked at -32000 like a
+                // minimized one and may not place it on the current desktop.
+                120,
+                120,
                 400,
                 300,
                 None,
@@ -101,6 +103,9 @@ impl Fixture {
                 None,
             )
             .expect("create fixture window");
+            // Show without taking foreground from whatever owns it.
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
             let button = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
@@ -216,8 +221,25 @@ fn posted_messages_reach_window_and_controls() {
     let packed = ((15isize) << 16) | 15;
     crate::input::post_click(fixture.hwnd as u64, 15, 15, 1, "left").expect("left click");
     fixture.expect(&[(WM_LBUTTONDOWN, 1, packed), (WM_LBUTTONUP, 0, packed)]);
-    crate::input::post_click(fixture.hwnd as u64, 15, 15, 1, "right").expect("right click");
-    fixture.expect(&[(WM_RBUTTONDOWN, 2, packed), (WM_RBUTTONUP, 0, packed)]);
+    // A posted right click arms the no-activate guard, which refuses unless
+    // the shell confirms the window is on the current Task View desktop.
+    // Some hosted sessions never register a test window with the shell; the
+    // driver must then refuse with nothing sent, which is checked instead.
+    let on_current_desktop = on_current_desktop_within(fixture.hwnd(), TIMEOUT);
+    let right = crate::input::post_click(fixture.hwnd as u64, 15, 15, 1, "right");
+    if on_current_desktop {
+        right.expect("right click");
+        fixture.expect(&[(WM_RBUTTONDOWN, 2, packed), (WM_RBUTTONUP, 0, packed)]);
+    } else {
+        let error = right.expect_err("an unconfirmed desktop must refuse the right click");
+        assert!(
+            error.to_string().contains("Task View desktop")
+                && error.to_string().contains("no input was sent"),
+            "unexpected refusal: {error}"
+        );
+        eprintln!("right click: shell did not confirm the desktop; checked the refusal instead");
+        fixture.expect(&[]);
+    }
 
     crate::input::post_key(fixture.hwnd as u64, "f1", &[]).expect("post key");
     let down = (1 | (unsafe { MapVirtualKeyW(VK_F1.0 as u32, MAPVK_VK_TO_VSC) } << 16)) as isize;
@@ -253,6 +275,31 @@ fn posted_messages_reach_window_and_controls() {
     };
     assert_ne!(ok.0, 0, "read edit; recorded: {:?}", fixture.recorded);
     assert_eq!(String::from_utf16_lossy(&text[..result]), "Hi!");
+}
+
+/// Whether the shell reports `hwnd` on the current Task View desktop within
+/// `timeout`. The shell registers a new top-level window asynchronously.
+fn on_current_desktop_within(hwnd: HWND, timeout: Duration) -> bool {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let Ok(manager) = (unsafe {
+        CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+    }) else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.is_ok_and(|on| on.as_bool()) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn input_desktop_unavailable() -> Option<String> {
