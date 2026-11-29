@@ -364,7 +364,7 @@ fn merge_atspi_records(
 /// application name (`Firefox`) could name one app: their letters and digits,
 /// lowercased, one containing the other, or the app id's last dotted part.
 /// Either one missing is no evidence against.
-fn apps_compatible(app_id: &str, app_name: &str) -> bool {
+pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
     let squash = |text: &str| -> String {
         text.chars()
             .filter(char::is_ascii_alphanumeric)

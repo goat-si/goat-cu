@@ -402,7 +402,11 @@ fn lock_unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
 }
 
 fn connection_key(conn: &RustConnection) -> usize {
-    conn as *const RustConnection as usize
+    // The socket stays the connection's for its whole life, wherever the
+    // connection value moves; a later connection can reuse the number, so
+    // each new user of one starts with [`begin_unsettled`].
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    conn.stream().as_fd().as_raw_fd() as usize
 }
 
 /// Start input on `conn` with nothing left unsettled under its key: releases

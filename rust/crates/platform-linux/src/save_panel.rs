@@ -632,21 +632,29 @@ pub(crate) fn main_window(sizes: &[(u64, u32, u32)]) -> Option<u64> {
 }
 
 /// The windows input for `pid` could reach a chooser in, from every listed
-/// window: `pid`'s own, plus any window no owner is known for that carries
-/// the app id of one of them (a dialog whose owner could not be matched is
-/// still that app's window).
+/// window: `pid`'s own, plus any window no owner is known for whose app id
+/// could name the same app as one of them (a dialog whose owner could not be
+/// matched is still that app's window). An accessible application name and
+/// a Wayland app id rarely match exactly, so the comparison is loose.
 pub(crate) fn chooser_windows(
     all: Vec<crate::x11::WindowInfo>,
     pid: u32,
 ) -> Vec<crate::x11::WindowInfo> {
-    let apps: std::collections::HashSet<String> = all
+    let apps: Vec<String> = all
         .iter()
         .filter(|window| window.pid == Some(pid) && !window.app_name.is_empty())
         .map(|window| window.app_name.clone())
         .collect();
+    let same_app = |app: &str| {
+        !app.is_empty()
+            && apps.iter().any(|owned| {
+                crate::wayland::ext_toplevel::apps_compatible(app, owned)
+                    || crate::wayland::ext_toplevel::apps_compatible(owned, app)
+            })
+    };
     all.into_iter()
         .filter(|window| {
-            window.pid == Some(pid) || (window.pid.is_none() && apps.contains(&window.app_name))
+            window.pid == Some(pid) || (window.pid.is_none() && same_app(&window.app_name))
         })
         .collect()
 }
@@ -1842,9 +1850,17 @@ mod review_round_four_tests {
             window(2, None, "org.editor"),
             window(3, None, "org.other"),
             window(4, Some(8), "org.editor"),
+            // The owned record is an accessible window named for the app.
+            window(5, Some(9), "Firefox"),
+            window(6, None, "org.mozilla.firefox"),
         ];
-        let ids: Vec<u64> = chooser_windows(all, 7).iter().map(|w| w.xid).collect();
+        let ids: Vec<u64> = chooser_windows(all.clone(), 7)
+            .iter()
+            .map(|w| w.xid)
+            .collect();
         assert_eq!(ids, vec![1, 2]);
+        let ids: Vec<u64> = chooser_windows(all, 9).iter().map(|w| w.xid).collect();
+        assert_eq!(ids, vec![5, 6]);
     }
 
     #[test]

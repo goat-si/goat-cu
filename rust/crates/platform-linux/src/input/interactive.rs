@@ -84,6 +84,7 @@ impl InteractiveInputSession {
             ));
         }
         let (conn, root) = x::connect().map_err(native)?;
+        x::begin_unsettled(&conn);
         if let Some(window) = config.window {
             conn.get_geometry(window)
                 .map_err(|e| InteractiveInputError::Native(e.to_string()))?
@@ -133,7 +134,6 @@ impl InteractiveInputSession {
     /// Foreground sessions keep the target active; paid when the session opens
     /// and only again when another window took the focus.
     fn prepare(&self, state: &State) -> Result<(), TargetedInputError> {
-        x::begin_unsettled(&state.conn);
         if let (true, Some(window)) = (self.is_foreground(), self.config.window) {
             if x::active_window(&state.conn, state.root) != Some(window) {
                 x::activate(&state.conn, state.root, window)?;
