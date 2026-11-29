@@ -116,6 +116,25 @@ impl Tool for DoubleClickTool {
             }
             cua_driver_core::element_token::ResolvedElement::None => args.opt_u64("window_id"),
         };
+        let save_panel_intent = match &token {
+            Some(token) => crate::save_panel::Intent::Click {
+                role: token.observed.role.clone(),
+                name: None,
+                count: 2,
+            },
+            None => crate::save_panel::Intent::CoordinateClick { count: 2 },
+        };
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "double_click",
+            pid,
+            window_id_resolved,
+            save_panel_intent,
+            token.as_ref().and_then(|token| token.observed.bounds),
+        )
+        .await
+        {
+            return refusal;
+        }
         if let Some(token) = token {
             let idx = token.index;
             let xid_hint = window_id_resolved;

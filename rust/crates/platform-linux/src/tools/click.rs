@@ -1071,6 +1071,16 @@ impl Tool for ClickTool {
                 return refusal;
             }
             let draws_cursor = crate::overlay::draws_cursor(&cursor_id);
+            if let Some(refusal) = crate::save_panel::refuse_if_save_panel_at_point(
+                "click",
+                f64::from(overlay_x),
+                f64::from(overlay_y),
+                crate::save_panel::Intent::CoordinateClick { count: n as u32 },
+            )
+            .await
+            {
+                return refusal;
+            }
             let wayland = crate::wayland::is_wayland();
             let arrival = if !wayland || draws_cursor {
                 prepare_desktop_click_cursor(
@@ -1215,6 +1225,27 @@ impl Tool for ClickTool {
         };
         if let Err(refusal) =
             crate::security_prompt::guard_target(&args, pid, window_id_resolved, false).await
+        {
+            return refusal;
+        }
+        let save_panel_intent = match &token {
+            Some(token) => crate::save_panel::Intent::Click {
+                role: token.observed.role.clone(),
+                name: None,
+                count: count as u32,
+            },
+            None => crate::save_panel::Intent::CoordinateClick {
+                count: count as u32,
+            },
+        };
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "click",
+            pid,
+            window_id_resolved,
+            save_panel_intent,
+            token.as_ref().and_then(|token| token.observed.bounds),
+        )
+        .await
         {
             return refusal;
         }

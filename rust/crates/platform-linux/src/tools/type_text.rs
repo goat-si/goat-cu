@@ -591,6 +591,14 @@ impl Tool for TypeTextTool {
             if let Err(refusal) = crate::security_prompt::guard_focused_keys(&args).await {
                 return refusal;
             }
+            if let Some(refusal) = crate::save_panel::refuse_if_save_panel_focused(
+                "type_text",
+                crate::save_panel::Intent::Type { text: text.clone() },
+            )
+            .await
+            {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -717,6 +725,17 @@ impl Tool for TypeTextTool {
             {
                 return refusal;
             }
+        }
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "type_text",
+            pid,
+            Some(xid),
+            crate::save_panel::Intent::Type { text: text.clone() },
+            None,
+        )
+        .await
+        {
+            return refusal;
         }
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if isolated_hyprland_background(delivery)

@@ -4,11 +4,25 @@
 //! Input that would commit a Linux file chooser (GTK, Qt, or xdg-desktop-portal
 //! open/save dialogs) to a restricted, executable, or unverifiable destination
 //! is refused with `save_panel_restricted` before anything is sent. Cancel,
-//! Escape, and navigation remain allowed. This is only the pure decision layer;
-//! the live accessibility and window-system probe is added separately.
-
-// The live gate will wire these items into input handling.
-#![cfg_attr(not(test), allow(dead_code))]
+//! Escape, and navigation remain allowed.
+//!
+//! - Recognizing a chooser ([`read_chooser`]): an accessible node with the
+//!   "file chooser" role, the X11 role GTK 3 gives its file chooser dialogs,
+//!   or a file name field and file list together with a label only file
+//!   dialogs carry (Qt's "Look in" / "File name", in English) or in a portal
+//!   backend's window. Only dialog windows, portal windows and a process's
+//!   secondary windows are walked, so ordinary input pays nothing.
+//! - Deciding ([`decide`]): Escape, Cancel, navigation and plain typing pass.
+//!   A commit (Return, a mnemonic, a non-Cancel button, a double click on a
+//!   file, a click at a bare point) is checked against the destination the
+//!   dialog shows ([`assess_destination`]): the file name field, joined to the
+//!   folder only when the dialog shows it as an absolute path. A name without
+//!   a readable folder is refused as unknown, with advice to type the full
+//!   path. Typed paths are checked as they are typed.
+//!
+//! Limits: a Qt dialog in another language is recognized only through the
+//! portal or the accessible role; on Wayland, desktop-scope keys have no
+//! focused window to check, so only pid-addressed keys are gated there.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -394,6 +408,491 @@ pub(crate) fn refusal(
     }))
 }
 
+/// What a file chooser window shows, as far as the gate needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChooserState {
+    pub save: bool,
+    /// The file name field's text, when it has any.
+    pub name_field: Option<String>,
+    /// The current folder, only when the dialog shows it as an absolute path
+    /// (a Qt "Look in" box does; GTK shows folder names only).
+    pub folder: Option<PathBuf>,
+    /// Push buttons with their screen frames, to name an element-token click.
+    pub buttons: Vec<(String, Option<(i32, i32, u32, u32)>)>,
+}
+
+/// One walked accessibility node, as the decision reads it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChooserNode {
+    pub role: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+    pub bounds: Option<(i32, i32, u32, u32)>,
+}
+
+/// Signals about a window that do not need its accessibility tree.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WindowSignals {
+    /// X11 `WM_WINDOW_ROLE`; GTK 3 file chooser dialogs set
+    /// "GtkFileChooserDialog".
+    pub wm_role: Option<String>,
+    /// The window belongs to an xdg-desktop-portal backend, which draws the
+    /// sandboxed apps' open and save dialogs.
+    pub portal_owner: bool,
+    pub title: String,
+}
+
+/// Label texts that only file dialogs show (GTK 3 "Save in folder", Qt
+/// "Look in", "File name", "Files of type"), compared without mnemonic
+/// markers and trailing colons.
+const CHOOSER_LABELS: &[&str] = &["save in folder", "look in", "file name", "files of type"];
+
+fn plain_label(text: &str) -> String {
+    text.replace(['&', '_'], "")
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_lowercase()
+}
+
+fn is_text_field(role: &str) -> bool {
+    matches!(role, "text" | "entry")
+}
+
+/// Whether a window is a file chooser, and what it shows. A window counts
+/// when an accessible node has the "file chooser" role, GTK marked the X11
+/// window as a file chooser dialog, or the window has a file name field and a
+/// file list together with a label only file dialogs carry (or it belongs to
+/// a portal backend).
+pub(crate) fn read_chooser(nodes: &[ChooserNode], signals: &WindowSignals) -> Option<ChooserState> {
+    let roles = |wanted: &[&str]| {
+        nodes
+            .iter()
+            .any(|node| wanted.contains(&node.role.as_str()))
+    };
+    let has_field = nodes.iter().any(|node| is_text_field(&node.role));
+    let has_list = roles(&["table", "tree table", "list", "tree", "list box"]);
+    let has_label = nodes.iter().any(|node| {
+        node.role == "label"
+            && node
+                .name
+                .as_deref()
+                .is_some_and(|name| CHOOSER_LABELS.contains(&plain_label(name).as_str()))
+    });
+    let chooser = roles(&["file chooser"])
+        || signals.wm_role.as_deref() == Some("GtkFileChooserDialog")
+        || (has_field && has_list && (has_label || signals.portal_owner));
+    if !chooser {
+        return None;
+    }
+    let buttons: Vec<(String, Option<(i32, i32, u32, u32)>)> = nodes
+        .iter()
+        .filter(|node| matches!(node.role.as_str(), "push button" | "button"))
+        .map(|node| (node.name.clone().unwrap_or_default(), node.bounds))
+        .collect();
+    let says_save = |text: &str| plain_label(text).contains("save");
+    let save = says_save(&signals.title)
+        || buttons.iter().any(|(name, _)| says_save(name))
+        || nodes.iter().any(|node| {
+            node.role == "label"
+                && node
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| plain_label(name) == "save in folder")
+        });
+    let name_field = nodes
+        .iter()
+        .filter(|node| is_text_field(&node.role))
+        .filter_map(|node| node.value.as_deref().map(str::trim))
+        .find(|value| !value.is_empty())
+        .map(str::to_owned);
+    let folder = nodes
+        .iter()
+        .filter(|node| node.role == "combo box")
+        .filter_map(|node| node.value.as_deref().or(node.name.as_deref()))
+        .map(str::trim)
+        .find(|value| value.starts_with('/'))
+        .map(PathBuf::from);
+    Some(ChooserState {
+        save,
+        name_field,
+        folder,
+        buttons,
+    })
+}
+
+/// The name of the chooser button at `bounds` (an element-token click knows
+/// its frame but not its label).
+fn button_named_at(state: &ChooserState, bounds: (i32, i32, u32, u32)) -> Option<String> {
+    state
+        .buttons
+        .iter()
+        .find(|(_, frame)| *frame == Some(bounds))
+        .map(|(name, _)| name.clone())
+}
+
+/// The refusal for `intent` on a chooser showing `state`, if any.
+pub(crate) fn decide(
+    intent: &Intent,
+    element_bounds: Option<(i32, i32, u32, u32)>,
+    state: &ChooserState,
+    ctx: &PathContext,
+) -> Option<Restriction> {
+    let named;
+    let intent = match (intent, element_bounds) {
+        (
+            Intent::Click {
+                role,
+                name: None,
+                count,
+            },
+            Some(bounds),
+        ) => {
+            named = Intent::Click {
+                role: role.clone(),
+                name: button_named_at(state, bounds),
+                count: *count,
+            };
+            &named
+        }
+        _ => intent,
+    };
+    let purpose = || {
+        if state.save {
+            Purpose::Save
+        } else {
+            Purpose::Open
+        }
+    };
+    match classify(intent) {
+        Verdict::Allow => None,
+        Verdict::Commit => match state.name_field.as_deref() {
+            Some(name) => assess_destination(name, state.folder.as_deref(), purpose(), ctx).err(),
+            None => Some(Restriction::DestinationUnknown),
+        },
+        Verdict::CheckTyped(text) => {
+            let commits = matches!(intent, Intent::Type { text } if text.contains(['\n', '\r']));
+            match assess_destination(&text, state.folder.as_deref(), purpose(), ctx) {
+                Ok(_) => None,
+                // Typing part of a name, without committing it, can still be
+                // finished correctly; the commit is checked when it comes.
+                Err(Restriction::DestinationUnknown)
+                    if !commits && !executable_extension(Path::new(&text)) =>
+                {
+                    None
+                }
+                Err(Restriction::DestinationUnknown) if !commits => {
+                    Some(Restriction::ExecutableDestination(PathBuf::from(text)))
+                }
+                Err(restriction) => Some(restriction),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod live {
+    use super::*;
+    use cua_driver_core::protocol::ToolResult;
+    use std::time::Duration;
+
+    /// Wall-clock budget for one window's accessibility walk.
+    const WALK_BUDGET: Duration = Duration::from_millis(400);
+    const WALK_NODES: usize = 600;
+    const WALK_DEPTH: usize = 14;
+    /// Windows of one process checked per call.
+    const MAX_CANDIDATES: usize = 4;
+
+    /// X11 facts about one window: `WM_WINDOW_ROLE`, and whether it is a
+    /// dialog (`_NET_WM_WINDOW_TYPE_DIALOG` or `WM_TRANSIENT_FOR` set).
+    fn x11_window_facts(xid: u64) -> Option<(Option<String>, bool)> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+        let window = u32::try_from(xid).ok()?;
+        let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+        let atom = |name: &[u8]| -> Option<u32> {
+            Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
+        };
+        let role_atom = atom(b"WM_WINDOW_ROLE")?;
+        let role = conn
+            .get_property(false, window, role_atom, AtomEnum::ANY, 0, 64)
+            .ok()?
+            .reply()
+            .ok()
+            .filter(|reply| !reply.value.is_empty())
+            .map(|reply| {
+                String::from_utf8_lossy(&reply.value)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            });
+        let transient = conn
+            .get_property(
+                false,
+                window,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()
+            .is_some_and(|reply| reply.value32().and_then(|mut v| v.next()).unwrap_or(0) != 0);
+        let type_atom = atom(b"_NET_WM_WINDOW_TYPE")?;
+        let dialog_atom = atom(b"_NET_WM_WINDOW_TYPE_DIALOG")?;
+        let dialog = conn
+            .get_property(false, window, type_atom, AtomEnum::ATOM, 0, 16)
+            .ok()?
+            .reply()
+            .ok()
+            .is_some_and(|reply| {
+                reply
+                    .value32()
+                    .is_some_and(|mut v| v.any(|t| t == dialog_atom))
+            });
+        conn.flush().ok()?;
+        Some((role, transient || dialog))
+    }
+
+    fn portal_owner(pid: u32) -> bool {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .is_some_and(|name| name.starts_with("xdg-desktop-portal-"))
+    }
+
+    fn walk(pid: u32, xid: u64) -> Vec<ChooserNode> {
+        let tree = crate::atspi::walk_tree_bounded_within(
+            pid,
+            xid,
+            None,
+            Some(WALK_NODES),
+            Some(WALK_DEPTH),
+            WALK_BUDGET,
+        );
+        if !tree.trusted {
+            return Vec::new();
+        }
+        let bounds: std::collections::HashMap<usize, (i32, i32, u32, u32)> = tree
+            .bounds
+            .iter()
+            .map(|&(index, x, y, w, h)| (index, (x, y, w, h)))
+            .collect();
+        tree.nodes
+            .into_iter()
+            .map(|node| ChooserNode {
+                bounds: node
+                    .element_index
+                    .and_then(|index| bounds.get(&index).copied()),
+                role: node.role,
+                name: node.name,
+                value: node.value,
+            })
+            .collect()
+    }
+
+    /// The file chooser among `pid`'s windows that input for `window_id`
+    /// could reach: the window itself, or a dialog of the same process (a
+    /// modal chooser takes foreground input meant for its parent).
+    pub(super) fn find_chooser(pid: u32, window_id: Option<u64>) -> Option<(u64, ChooserState)> {
+        let windows: Vec<_> = crate::wayland::list_windows_dispatch(Some(pid))
+            .into_iter()
+            .filter(|window| window.is_on_screen)
+            .collect();
+        let wayland = crate::wayland::is_wayland();
+        let portal = portal_owner(pid);
+        let largest = windows
+            .iter()
+            .max_by_key(|window| u64::from(window.width) * u64::from(window.height))
+            .map(|window| window.xid);
+        let mut candidates = Vec::new();
+        for window in &windows {
+            let facts = if wayland {
+                None
+            } else {
+                x11_window_facts(window.xid)
+            };
+            let (wm_role, dialog) = facts.clone().unwrap_or((None, false));
+            // Main windows are skipped so ordinary clicks pay no tree walk;
+            // without X11 facts, a process's largest window is its main one.
+            let worth_walking = portal
+                || wm_role.as_deref() == Some("GtkFileChooserDialog")
+                || dialog
+                || (facts.is_none() && windows.len() > 1 && Some(window.xid) != largest);
+            if worth_walking {
+                candidates.push((
+                    window.xid,
+                    WindowSignals {
+                        wm_role,
+                        portal_owner: portal,
+                        title: window.title.clone(),
+                    },
+                ));
+            }
+        }
+        // The named window first.
+        candidates.sort_by_key(|(xid, _)| Some(*xid) != window_id);
+        candidates
+            .into_iter()
+            .take(MAX_CANDIDATES)
+            .find_map(|(xid, signals)| Some((xid, read_chooser(&walk(pid, xid), &signals)?)))
+    }
+
+    pub(super) async fn gate(
+        tool: &str,
+        pid: u32,
+        window_id: Option<u64>,
+        intent: Intent,
+        element_bounds: Option<(i32, i32, u32, u32)>,
+    ) -> Option<ToolResult> {
+        if classify(&intent) == Verdict::Allow {
+            return None;
+        }
+        let found = tokio::time::timeout(
+            WALK_BUDGET * (MAX_CANDIDATES as u32 + 1),
+            tokio::task::spawn_blocking(move || find_chooser(pid, window_id)),
+        )
+        .await;
+        let (xid, state) = match found {
+            Ok(Ok(Some(found))) => found,
+            // No chooser, or it could not be looked for in time: a chooser
+            // that cannot be found is not acted on by this gate.
+            _ => return None,
+        };
+        let ctx = PathContext::from_env();
+        decide(&intent, element_bounds, &state, &ctx)
+            .map(|restriction| refusal(tool, pid, Some(xid), &restriction))
+    }
+}
+
+/// Refuse input for `pid` that would commit a file chooser to a restricted,
+/// executable or unknown destination. `element_bounds` is the clicked
+/// element's screen frame when the call targets an element. Returns the
+/// finished refusal, or `None` to go on.
+#[cfg(target_os = "linux")]
+pub(crate) async fn refuse_if_save_panel(
+    tool: &str,
+    pid: u32,
+    window_id: Option<u64>,
+    intent: Intent,
+    element_bounds: Option<(i32, i32, u32, u32)>,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    #[cfg(test)]
+    if let Some(state) = fixture::shown() {
+        return decide(&intent, element_bounds, &state, &fixture::context())
+            .map(|restriction| refusal(tool, pid, window_id, &restriction));
+    }
+    live::gate(tool, pid, window_id, intent, element_bounds).await
+}
+
+/// [`refuse_if_save_panel`] for screen-absolute pointer input: the topmost
+/// window under the layout point decides.
+#[cfg(target_os = "linux")]
+pub(crate) async fn refuse_if_save_panel_at_point(
+    tool: &str,
+    x: f64,
+    y: f64,
+    intent: Intent,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    if classify(&intent) == Verdict::Allow {
+        return None;
+    }
+    #[cfg(test)]
+    if fixture::shown().is_some() {
+        return refuse_if_save_panel(tool, 0, None, intent, None).await;
+    }
+    let under = tokio::task::spawn_blocking(move || {
+        crate::wayland::list_windows_dispatch(None)
+            .into_iter()
+            .filter(|w| w.is_on_screen && w.pid.is_some())
+            .filter(|w| {
+                let (left, top) = (f64::from(w.x), f64::from(w.y));
+                x >= left
+                    && x < left + f64::from(w.width)
+                    && y >= top
+                    && y < top + f64::from(w.height)
+            })
+            .max_by_key(|w| w.z_index.unwrap_or(0))
+            .map(|w| (w.pid.unwrap_or(0), w.xid))
+    })
+    .await
+    .ok()
+    .flatten();
+    let (pid, xid) = under?;
+    refuse_if_save_panel(tool, pid, Some(xid), intent, None).await
+}
+
+/// [`refuse_if_save_panel`] for keyboard input to the focused window. Only
+/// X11 reports the focused window; elsewhere this gate does not apply.
+#[cfg(target_os = "linux")]
+pub(crate) async fn refuse_if_save_panel_focused(
+    tool: &str,
+    intent: Intent,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    if classify(&intent) == Verdict::Allow {
+        return None;
+    }
+    #[cfg(test)]
+    if fixture::shown().is_some() {
+        return refuse_if_save_panel(tool, 0, None, intent, None).await;
+    }
+    let focused = tokio::task::spawn_blocking(|| {
+        if crate::wayland::is_wayland() {
+            return None;
+        }
+        let xid = crate::x11::active_window()?;
+        let pid = crate::x11::list_windows(None)
+            .into_iter()
+            .find(|w| w.xid == xid)
+            .and_then(|w| w.pid)?;
+        Some((pid, xid))
+    })
+    .await
+    .ok()
+    .flatten();
+    let (pid, xid) = focused?;
+    refuse_if_save_panel(tool, pid, Some(xid), intent, None).await
+}
+
+/// A chooser shown to the gate in tests, on the test's own thread.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::{ChooserState, PathContext};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SHOWN: RefCell<Option<ChooserState>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHOWN.with(|shown| *shown.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn show(state: ChooserState) -> Guard {
+        SHOWN.with(|shown| *shown.borrow_mut() = Some(state));
+        Guard
+    }
+
+    pub(super) fn shown() -> Option<ChooserState> {
+        SHOWN.with(|shown| shown.borrow().clone())
+    }
+
+    pub(super) fn context() -> PathContext {
+        PathContext {
+            home: std::env::temp_dir(),
+            runtime_dir: None,
+            user: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +1109,259 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("full absolute path"));
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use super::*;
+
+    fn node(role: &str, name: Option<&str>, value: Option<&str>) -> ChooserNode {
+        ChooserNode {
+            role: role.to_owned(),
+            name: name.map(str::to_owned),
+            value: value.map(str::to_owned),
+            bounds: None,
+        }
+    }
+
+    fn signals() -> WindowSignals {
+        WindowSignals::default()
+    }
+
+    fn state(name_field: Option<&str>, folder: Option<&Path>) -> ChooserState {
+        ChooserState {
+            save: true,
+            name_field: name_field.map(str::to_owned),
+            folder: folder.map(Path::to_path_buf),
+            buttons: vec![
+                ("_Cancel".to_owned(), Some((10, 10, 80, 30))),
+                ("_Save".to_owned(), Some((100, 10, 80, 30))),
+            ],
+        }
+    }
+
+    fn key(key: &str, modifiers: &[&str]) -> Intent {
+        Intent::Key {
+            key: key.to_owned(),
+            modifiers: modifiers.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_role_or_the_gtk_window_role_is_a_chooser() {
+        assert!(read_chooser(&[node("file chooser", None, None)], &signals()).is_some());
+        let gtk = WindowSignals {
+            wm_role: Some("GtkFileChooserDialog".to_owned()),
+            ..signals()
+        };
+        assert!(read_chooser(&[], &gtk).is_some());
+    }
+
+    #[test]
+    fn a_qt_dialog_is_recognized_by_its_labels_and_shows_its_folder() {
+        let nodes = [
+            node("label", Some("Look &in:"), None),
+            node("combo box", None, Some("/home/me/Documents")),
+            node("tree table", None, None),
+            node("label", Some("File &name:"), None),
+            node("text", None, Some("notes.txt")),
+            node("push button", Some("&Save"), None),
+            node("push button", Some("Cancel"), None),
+        ];
+        let state = read_chooser(&nodes, &signals()).expect("a chooser");
+        assert!(state.save);
+        assert_eq!(state.name_field.as_deref(), Some("notes.txt"));
+        assert_eq!(
+            state.folder.as_deref(),
+            Some(Path::new("/home/me/Documents"))
+        );
+    }
+
+    #[test]
+    fn a_dialog_with_a_field_and_a_list_alone_is_not_a_chooser() {
+        let nodes = [
+            node("text", None, Some("query")),
+            node("list", None, None),
+            node("push button", Some("Find"), None),
+        ];
+        assert!(read_chooser(&nodes, &signals()).is_none());
+        let portal = WindowSignals {
+            portal_owner: true,
+            title: "Open File".to_owned(),
+            ..signals()
+        };
+        let state = read_chooser(&nodes, &portal).expect("portal dialogs are choosers");
+        assert!(!state.save, "an open dialog");
+    }
+
+    #[test]
+    fn escape_and_cancel_always_pass() {
+        let ctx = fixture::context();
+        let etc = state(Some("/etc/cron.d/job"), None);
+        assert_eq!(decide(&key("Escape", &[]), None, &etc, &ctx), None);
+        let cancel = Intent::Click {
+            role: "push button".to_owned(),
+            name: None,
+            count: 1,
+        };
+        assert_eq!(decide(&cancel, Some((10, 10, 80, 30)), &etc, &ctx), None);
+        assert_eq!(decide(&key("Tab", &[]), None, &etc, &ctx), None);
+    }
+
+    #[test]
+    fn a_commit_is_checked_against_the_shown_destination() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = PathContext {
+            home: home.path().to_path_buf(),
+            runtime_dir: None,
+            user: None,
+        };
+        let commit = key("Return", &[]);
+        assert!(matches!(
+            decide(&commit, None, &state(Some("/etc/cron.d/job"), None), &ctx),
+            Some(Restriction::RestrictedPath(_))
+        ));
+        assert_eq!(
+            decide(&commit, None, &state(Some("notes.txt"), None), &ctx),
+            Some(Restriction::DestinationUnknown)
+        );
+        assert_eq!(
+            decide(&commit, None, &state(None, None), &ctx),
+            Some(Restriction::DestinationUnknown)
+        );
+        let safe = home.path().join("notes.txt");
+        assert_eq!(
+            decide(
+                &commit,
+                None,
+                &state(Some(safe.to_str().unwrap()), None),
+                &ctx
+            ),
+            None
+        );
+        assert_eq!(
+            decide(
+                &commit,
+                None,
+                &state(Some("notes.txt"), Some(home.path())),
+                &ctx
+            ),
+            None
+        );
+        let save_button = Intent::Click {
+            role: "push button".to_owned(),
+            name: None,
+            count: 1,
+        };
+        assert!(decide(
+            &save_button,
+            Some((100, 10, 80, 30)),
+            &state(Some("/usr/bin/tool"), None),
+            &ctx
+        )
+        .is_some());
+        assert!(decide(
+            &key("s", &["alt"]),
+            None,
+            &state(Some("~/.bashrc"), None),
+            &ctx
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn typed_paths_are_checked_as_they_are_typed() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = PathContext {
+            home: home.path().to_path_buf(),
+            runtime_dir: None,
+            user: None,
+        };
+        let empty = state(None, None);
+        let typed = |text: &str| Intent::Type {
+            text: text.to_owned(),
+        };
+        assert_eq!(decide(&typed("notes"), None, &empty, &ctx), None);
+        assert_eq!(decide(&typed("Documents/notes"), None, &empty, &ctx), None);
+        assert!(matches!(
+            decide(&typed("run.sh"), None, &empty, &ctx),
+            Some(Restriction::ExecutableDestination(_))
+        ));
+        assert!(matches!(
+            decide(&typed("/etc/passwd"), None, &empty, &ctx),
+            Some(Restriction::RestrictedPath(_))
+        ));
+        assert_eq!(
+            decide(&typed("notes.txt\n"), None, &empty, &ctx),
+            Some(Restriction::DestinationUnknown)
+        );
+        let safe = format!("{}\n", home.path().join("notes.txt").display());
+        assert_eq!(decide(&typed(&safe), None, &empty, &ctx), None);
+    }
+}
+
+/// Each wired tool, through the registry, refuses before any effect when it
+/// would commit a shown chooser to a restricted destination.
+#[cfg(all(test, target_os = "linux"))]
+mod tool_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn calls(pid: u32) -> Vec<(&'static str, Value)> {
+        vec![
+            ("click", json!({"pid": pid, "window_id": 1, "x": 5, "y": 5})),
+            ("click", json!({"scope": "desktop", "x": 5, "y": 5})),
+            (
+                "double_click",
+                json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
+            ),
+            (
+                "type_text",
+                json!({"pid": pid, "window_id": 1, "text": "/etc/cron.d/job\n"}),
+            ),
+            (
+                "type_text",
+                json!({"scope": "desktop", "text": "/etc/cron.d/job\n"}),
+            ),
+            (
+                "press_key",
+                json!({"pid": pid, "window_id": 1, "key": "Return"}),
+            ),
+            ("press_key", json!({"scope": "desktop", "key": "Return"})),
+            (
+                "hotkey",
+                json!({"pid": pid, "window_id": 1, "keys": ["alt", "s"]}),
+            ),
+            ("hotkey", json!({"scope": "desktop", "keys": ["alt", "s"]})),
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_wired_tool_refuses_a_restricted_commit() {
+        let registry = crate::tools::build_registry(false);
+        // A process other than this one: the driver refuses to target itself.
+        let mut target = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let _shown = fixture::show(ChooserState {
+            save: true,
+            name_field: Some("/etc/cron.d/job".to_owned()),
+            folder: None,
+            buttons: Vec::new(),
+        });
+        for (tool, args) in calls(target.id()) {
+            let result = registry.invoke(tool, args.clone()).await;
+            let structured = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(
+                structured["refusal"]["code"], SAVE_PANEL_RESTRICTED,
+                "{tool} {args}: {result:?}"
+            );
+            assert_eq!(structured["effect_started"], false);
+            assert_eq!(result.is_error, Some(true));
+        }
+        target.kill().unwrap();
+        target.wait().unwrap();
     }
 }
