@@ -564,3 +564,226 @@ mod desktop_unavailable_tests {
         assert_eq!(classify_desktop_unavailable(false, Some("default")), None);
     }
 }
+
+// ── Input delivery cache diagnostics ─────────────────────────────────────────
+//
+// Read-only state of the caches and crash journals the input layer keeps:
+// observed background drops, the SendInput health verdict, the held-input
+// journal and the window-style journal. Collecting it never runs the probe,
+// sweeps a journal or writes a file.
+
+/// Why a cache last discarded what it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheInvalidationReason {
+    Expired,
+    SchemaMismatch,
+    Corrupt,
+    Cleared,
+    DesktopChanged,
+    SessionChanged,
+}
+
+impl CacheInvalidationReason {
+    /// Parse the snake_case label a cache records.
+    pub fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "expired" => Self::Expired,
+            "schema_mismatch" => Self::SchemaMismatch,
+            "corrupt" => Self::Corrupt,
+            "cleared" => Self::Cleared,
+            "desktop_changed" => Self::DesktopChanged,
+            "session_changed" => Self::SessionChanged,
+            _ => return None,
+        })
+    }
+}
+
+impl From<crate::input::observed_drops::CacheInvalidationReason> for CacheInvalidationReason {
+    fn from(reason: crate::input::observed_drops::CacheInvalidationReason) -> Self {
+        use crate::input::observed_drops::CacheInvalidationReason as Drop;
+        match reason {
+            Drop::Expired => Self::Expired,
+            Drop::SchemaMismatch => Self::SchemaMismatch,
+            Drop::Corrupt => Self::Corrupt,
+            Drop::Cleared => Self::Cleared,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ObservedDropsDiagnostics {
+    pub entries: usize,
+    pub active: usize,
+    pub last_invalidation: Option<CacheInvalidationReason>,
+    pub last_io_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SendInputHealthDiagnostics {
+    /// "ok", "swallowed" or "unknown" (not probed yet, or the probe could not run).
+    pub verdict: crate::input::swallow_probe::Verdict,
+    pub age_ms: Option<u64>,
+    pub last_invalidation: Option<CacheInvalidationReason>,
+}
+
+impl Default for SendInputHealthDiagnostics {
+    fn default() -> Self {
+        Self {
+            verdict: crate::input::swallow_probe::Verdict::Unknown,
+            age_ms: None,
+            last_invalidation: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HeldJournalDiagnostics {
+    pub own_entries: usize,
+    /// Journals written by other driver processes, live or not.
+    pub other_journals: usize,
+    /// The startup sweep has not finished releasing input a dead driver left.
+    pub pending_sweep: bool,
+    pub last_io_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WindowStateJournalDiagnostics {
+    pub own_entries: usize,
+    /// Journals of dead drivers that still list a window style to restore.
+    pub orphan_journals: usize,
+    pub last_io_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CacheDiagnostics {
+    pub observed_drops: ObservedDropsDiagnostics,
+    pub sendinput_health: SendInputHealthDiagnostics,
+    pub held_journal: HeldJournalDiagnostics,
+    pub window_state_journal: WindowStateJournalDiagnostics,
+}
+
+impl CacheDiagnostics {
+    /// Conditions that leave a recovery mechanism unable to do its job.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, error) in [
+            ("observed drop cache", &self.observed_drops.last_io_error),
+            ("held input journal", &self.held_journal.last_io_error),
+            (
+                "window style journal",
+                &self.window_state_journal.last_io_error,
+            ),
+        ] {
+            if let Some(error) = error {
+                problems.push(format!("{name}: {error}"));
+            }
+        }
+        if self.held_journal.pending_sweep && self.held_journal.other_journals > 0 {
+            problems.push(
+                "held input left by an earlier driver process has not been released yet".into(),
+            );
+        }
+        if self.window_state_journal.orphan_journals > 0 {
+            problems.push(format!(
+                "{} window style journal(s) from an earlier driver process still need restoring",
+                self.window_state_journal.orphan_journals
+            ));
+        }
+        problems
+    }
+
+    pub fn summary(&self) -> String {
+        let verdict = serde_json::to_value(self.sendinput_health.verdict)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        format!(
+            "observed drops: {} entries ({} active); SendInput health: {verdict}; held inputs: {}; \
+             window styles held: {}",
+            self.observed_drops.entries,
+            self.observed_drops.active,
+            self.held_journal.own_entries,
+            self.window_state_journal.own_entries,
+        )
+    }
+}
+
+/// Collect the current cache and journal state without changing it.
+#[cfg(target_os = "windows")]
+pub fn cache_diagnostics() -> CacheDiagnostics {
+    let drops = crate::input::observed_drops::snapshot();
+    let health = crate::input::swallow_probe::snapshot();
+    let held = crate::input::held_journal::snapshot();
+    let window = crate::input::window_state_journal::snapshot();
+    CacheDiagnostics {
+        observed_drops: ObservedDropsDiagnostics {
+            entries: drops.entries,
+            active: drops.active,
+            last_invalidation: drops.last_invalidation.map(Into::into),
+            last_io_error: drops.last_io_error,
+        },
+        sendinput_health: SendInputHealthDiagnostics {
+            verdict: health.verdict,
+            age_ms: health.age_ms,
+            last_invalidation: health
+                .last_invalidation_reason
+                .as_deref()
+                .and_then(CacheInvalidationReason::from_label),
+        },
+        held_journal: HeldJournalDiagnostics {
+            own_entries: held.own_entries,
+            other_journals: held.other_journals,
+            pending_sweep: held.pending_sweep,
+            last_io_error: held.last_io_error,
+        },
+        window_state_journal: WindowStateJournalDiagnostics {
+            own_entries: window.own_entries,
+            orphan_journals: window.orphan_journals,
+            last_io_error: window.last_io_error,
+        },
+    }
+}
+
+#[cfg(test)]
+mod cache_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_state_has_no_problems_and_serializes_snake_case() {
+        let diagnostics = CacheDiagnostics::default();
+        assert!(diagnostics.problems().is_empty());
+        let value = serde_json::to_value(&diagnostics).unwrap();
+        assert_eq!(value["sendinput_health"]["verdict"], "unknown");
+        assert!(value["held_journal"]["pending_sweep"].is_boolean());
+    }
+
+    #[test]
+    fn io_errors_and_unrecovered_journals_are_problems() {
+        let mut diagnostics = CacheDiagnostics::default();
+        diagnostics.held_journal.pending_sweep = true;
+        assert!(
+            diagnostics.problems().is_empty(),
+            "a pending sweep with no other journals leaves nothing to recover"
+        );
+        diagnostics.held_journal.other_journals = 1;
+        diagnostics.window_state_journal.orphan_journals = 2;
+        diagnostics.observed_drops.last_io_error = Some("access denied".into());
+        let problems = diagnostics.problems();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("access denied"));
+    }
+
+    #[test]
+    fn recorded_labels_map_to_reasons() {
+        assert_eq!(
+            CacheInvalidationReason::from_label("session_changed"),
+            Some(CacheInvalidationReason::SessionChanged)
+        );
+        assert_eq!(CacheInvalidationReason::from_label("something else"), None);
+        assert_eq!(
+            serde_json::to_value(CacheInvalidationReason::DesktopChanged).unwrap(),
+            "desktop_changed"
+        );
+    }
+}

@@ -589,22 +589,126 @@ impl Tool for ExactPidWindowTargetGuard {
     }
 }
 
+type TokenWindow = Arc<dyn Fn(&Value) -> Option<u64> + Send + Sync>;
+
 type PidWindowGuardParts = (
     WindowTargetCandidates,
     cua_driver_core::window_target::TokenPidResolver,
     cua_driver_core::window_target::SnapshotWindowResolver,
+    TokenWindow,
 );
+
+struct ObservedActionGuard {
+    inner: Box<dyn Tool>,
+    token_window: TokenWindow,
+}
+
+fn observed_event_kind(tool: &str, args: &Value) -> crate::input::delivery::EventKind {
+    use crate::input::delivery::EventKind;
+    match tool {
+        "drag" => EventKind::MouseMove,
+        "scroll" => EventKind::MouseScroll,
+        "type_text" | "set_value" => EventKind::TextInput,
+        "press_key" | "hotkey" => {
+            let modifiers = args
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || args.get("keys").and_then(Value::as_array).is_some_and(|a| {
+                    a.iter().filter_map(Value::as_str).any(|k| {
+                        matches!(
+                            k.to_lowercase().as_str(),
+                            "ctrl"
+                                | "control"
+                                | "shift"
+                                | "alt"
+                                | "win"
+                                | "windows"
+                                | "cmd"
+                                | "command"
+                        )
+                    })
+                });
+            if modifiers {
+                EventKind::KeyCombo
+            } else {
+                EventKind::Keystroke
+            }
+        }
+        _ => EventKind::MouseClick,
+    }
+}
+
+#[async_trait]
+impl Tool for ObservedActionGuard {
+    fn def(&self) -> &ToolDef {
+        self.inner.def()
+    }
+    fn has_independent_input_lane(&self, args: &Value) -> bool {
+        self.inner.has_independent_input_lane(args)
+    }
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> cua_driver_core::tool::ProtectedResourceOwnership {
+        self.inner
+            .protected_resource_ownership(adapter_id, args)
+            .await
+    }
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, cua_driver_core::tool::ProtectedResourceScopeError> {
+        self.inner.protected_resource_scope(adapter_id, args).await
+    }
+    async fn validate_protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+        approved_scope: &Value,
+    ) -> Result<(), cua_driver_core::tool::ProtectedResourceScopeError> {
+        self.inner
+            .validate_protected_resource_scope(adapter_id, args, approved_scope)
+            .await
+    }
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let tool = self.inner.def().name.as_str();
+        let hwnd = args
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .or_else(|| (self.token_window)(&args));
+        let reservation = hwnd.and_then(|hwnd| {
+            crate::input::observed_drops::begin(hwnd, observed_event_kind(tool, &args), tool, &args)
+        });
+        if reservation.is_none() {
+            crate::input::observed_drops::invalidate_unresolved();
+        }
+        let result = self.inner.invoke(args).await;
+        if let Some(reservation) = reservation {
+            crate::input::observed_drops::finish(reservation, &result);
+        }
+        result
+    }
+}
 
 fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
-    (candidates, token_pid_resolver, snapshot_resolver): &PidWindowGuardParts,
+    (candidates, token_pid_resolver, snapshot_resolver, token_window): &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
     Box::new(ExactPidWindowTargetGuard {
         snapshot_resolver: snapshot_resolver.clone(),
         inner: Box::new(
-            PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-                .with_token_pid_resolver(token_pid_resolver.clone())
-                .with_snapshot_resolver(snapshot_resolver.clone()),
+            PidOnlyWindowTargetGuard::new(
+                Box::new(ObservedActionGuard {
+                    inner: Box::new(tool),
+                    token_window: token_window.clone(),
+                }),
+                candidates.clone(),
+            )
+            .with_token_pid_resolver(token_pid_resolver.clone())
+            .with_snapshot_resolver(snapshot_resolver.clone()),
         ),
     })
 }
@@ -1484,7 +1588,6 @@ pub fn build_registry_with_provider(
         )),
     ));
     r.register(Box::new(LaunchAppTool));
-    r.register(Box::new(KillAppTool));
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
         token_pid_resolver(state.clone()),
@@ -1496,10 +1599,24 @@ pub fn build_registry_with_provider(
                 snapshots.window_for_snapshot(pid, id, session)
             })
         },
+        {
+            let snapshots = state.snapshots.clone();
+            Arc::new(move |args| snapshots.window_for_token(args).map(|(_, hwnd)| hwnd))
+        },
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
-    r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(InvokeMenuTool));
+    r.register(Box::new(ObservedActionGuard {
+        inner: Box::new(KillAppTool),
+        token_window: pid_window_candidates.3.clone(),
+    }));
+    r.register(Box::new(ObservedActionGuard {
+        inner: Box::new(SetWindowFrameTool),
+        token_window: pid_window_candidates.3.clone(),
+    }));
+    r.register(Box::new(ObservedActionGuard {
+        inner: Box::new(InvokeMenuTool),
+        token_window: pid_window_candidates.3.clone(),
+    }));
     r.register(Box::new(DebugWindowInfoTool));
     r.register(pid_window_guarded(
         ClickTool {

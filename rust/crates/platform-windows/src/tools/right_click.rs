@@ -202,6 +202,13 @@ impl Tool for RightClickTool {
             if (cx, cy) != recorded_center {
                 crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
             }
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -226,26 +233,43 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    cx,
+                    cy,
+                    1,
+                    "right",
+                    !modifiers.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, cx, cy, 1, "right", &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                modifiers.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, cx, cy, 1, "right", &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Err(e) => ToolResult::error(e.to_string()),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -316,6 +340,13 @@ impl Tool for RightClickTool {
             }
             // delivery_mode:"background" (default): try coordinate injection (no
             // foreground swap) for drop-prone targets (#1984).
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -340,26 +371,43 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    sx_i,
+                    sy_i,
+                    1,
+                    "right",
+                    !modifiers.is_empty(),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, sx_i, sy_i, 1, "right", &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                modifiers.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, sx_i, sy_i, 1, "right", &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Err(e) => ToolResult::error(e.to_string()),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

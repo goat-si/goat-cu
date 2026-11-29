@@ -84,8 +84,8 @@ pub(crate) fn key_name(edge: KeyEdge) -> String {
 
 #[derive(Debug)]
 pub(crate) struct CleanupReport {
-    names: Vec<String>,
-    inserted: usize,
+    pub(crate) names: Vec<String>,
+    pub(crate) inserted: usize,
 }
 
 impl std::fmt::Display for CleanupReport {
@@ -373,6 +373,16 @@ pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> 
 pub(crate) fn foreground_input_error(
     error: anyhow::Error,
 ) -> cua_driver_core::protocol::ToolResult {
+    if let Some(inner) = error.downcast_ref::<ForegroundNotRestored>() {
+        if let Some(result) = crate::input_refusal::refusal_from_error(&inner.error) {
+            let mut structured = result
+                .structured_content
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            structured["foreground_restored"] = serde_json::json!(false);
+            return result.with_structured(structured);
+        }
+    }
     let dispatch = dispatch_state(&error);
     let message = error.to_string();
     let base = crate::typing_turn::foreground_input_error(error);
@@ -410,6 +420,41 @@ pub(crate) fn foreground_input_error(
 /// give the previous window back), as opposed to a plain dispatch failure.
 pub(crate) fn is_foreground_envelope(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ForegroundNotRestored>().is_some()
+}
+
+fn finish_aborted(
+    result: Result<()>,
+    run: &crate::input::escape_abort::ForegroundRun,
+    inserted: usize,
+) -> Result<()> {
+    if !run.aborted() {
+        return result;
+    }
+    if let Err(error) = &result {
+        let inner = error
+            .downcast_ref::<ForegroundNotRestored>()
+            .map(|e| &e.error)
+            .unwrap_or(error);
+        if inner
+            .downcast_ref::<crate::input::escape_abort::StrokeAborted>()
+            .is_some()
+        {
+            return result;
+        }
+    }
+    let turn = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<ForegroundNotRestored>())
+        .map(|e| e.turn);
+    let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
+        inserted,
+        released: Vec::new(),
+    });
+    Err(match turn {
+        Some(turn) => ForegroundNotRestored { error, turn }.into(),
+        None => error,
+    })
 }
 
 /// What the producer reported about inserted input, if it reported anything:
@@ -760,14 +805,24 @@ pub fn send_key_synthesized_after_focus(
         .map(|(event, vk)| key_edge(event, vk))
         .collect();
 
-    with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
+    let run = crate::input::escape_abort::ForegroundRun::new();
+    let inserted = std::cell::Cell::new(0);
+    let result = with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
         let outcome = send_input_releasing(&events, &edges, |inputs| {
             crate::input::delivery::send_input(inputs)
         });
+        inserted.set(outcome.sent);
         if outcome.sent > 0 {
             *turn = TypingTurn::Undrained;
         }
         if outcome.sent != events.len() {
+            if run.aborted() {
+                return Err(crate::input::escape_abort::StrokeAborted {
+                    inserted: outcome.sent,
+                    released: outcome.cleanup.names[..outcome.cleanup.inserted].to_vec(),
+                }
+                .into());
+            }
             return Err(crate::keyboard_dispatch::key_batch_failure(
                 outcome.sent,
                 events.len(),
@@ -776,7 +831,8 @@ pub fn send_key_synthesized_after_focus(
             .into());
         }
         Ok(())
-    })
+    });
+    finish_aborted(result, &run, inserted.get())
 }
 
 /// Foreground-delivery text entry: the `delivery_mode:"foreground"` rung for
@@ -832,117 +888,166 @@ pub fn send_text_synthesized_paced_after_focus(
     }
     let n = units.len();
 
-    with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
-        if let Some(att) = att {
-            let ranges = if type_pacing::is_batched(delay_ms) {
-                type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
-            } else {
-                (0..n).map(|i| i..i + 1).collect()
-            };
-            for range in ranges {
-                let k = range.start;
-                let batch = &units[range.clone()];
-                let actual = GetForegroundWindow();
-                if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
-                    *turn = TypingTurn::Lost;
-                    return Err(crate::keyboard_dispatch::text_unit_failure(
-                        k,
-                        n,
-                        crate::keyboard_dispatch::UnitFailure::ForegroundLost {
-                            hwnd: format!("{:?}", actual.0),
-                        },
-                    )
-                    .into());
-                }
-                let events = batch_events(batch);
-                let edges = batch_edges(batch, &events);
-                let read = att.send_and_await_read(&events, &edges, Duration::from_secs(2));
-                match &read {
-                    UnitRead::Read => *turn = TypingTurn::Drained,
-                    UnitRead::Short { sent: 0, .. } => {}
-                    UnitRead::Short { .. } | UnitRead::Stalled => *turn = TypingTurn::Undrained,
-                }
-                let first = k + 1;
-                let last = range.end;
-                match read {
-                    UnitRead::Read => {}
-                    UnitRead::Short { sent, cleanup } => {
-                        // GOAT's producer shape keeps the insertion accounting
-                        // (a partial SendInput accounts the events it inserted);
-                        // a batch wider than one unit only widens the span text.
-                        let mut failure = crate::keyboard_dispatch::text_unit_failure(
+    let run = crate::input::escape_abort::ForegroundRun::new();
+    let inserted_total = std::cell::Cell::new(0);
+    let result = with_confirmed_foreground(
+        target,
+        "text delivery",
+        focus,
+        |att, ft, turn| unsafe {
+            if let Some(att) = att {
+                let mut inserted = 0;
+                let ranges = if type_pacing::is_batched(delay_ms) {
+                    type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+                } else {
+                    (0..n).map(|i| i..i + 1).collect()
+                };
+                for range in ranges {
+                    let k = range.start;
+                    let batch = &units[range.clone()];
+                    let actual = GetForegroundWindow();
+                    if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
+                        *turn = TypingTurn::Lost;
+                        return Err(crate::keyboard_dispatch::text_unit_failure(
                             k,
                             n,
-                            crate::keyboard_dispatch::UnitFailure::Short {
-                                sent,
-                                cleanup: cleanup.to_string(),
+                            crate::keyboard_dispatch::UnitFailure::ForegroundLost {
+                                hwnd: format!("{:?}", actual.0),
                             },
-                        );
-                        if last > first {
-                            failure.message = format!(
+                        )
+                        .into());
+                    }
+                    let events = batch_events(batch);
+                    let edges = batch_edges(batch, &events);
+                    let read = att.send_and_await_read(&events, &edges, Duration::from_secs(2));
+                    let sent = match &read {
+                        UnitRead::Short { sent, .. } => *sent,
+                        UnitRead::Read | UnitRead::Stalled => events.len(),
+                    };
+                    inserted_total.set(inserted + sent);
+                    if run.aborted() {
+                        let (sent, released) = match &read {
+                            UnitRead::Short { sent, cleanup } => {
+                                (*sent, cleanup.names[..cleanup.inserted].to_vec())
+                            }
+                            UnitRead::Read | UnitRead::Stalled => (events.len(), Vec::new()),
+                        };
+                        if inserted + sent > 0 {
+                            *turn = TypingTurn::Undrained;
+                        }
+                        return Err(crate::input::escape_abort::StrokeAborted {
+                            inserted: inserted + sent,
+                            released,
+                        }
+                        .into());
+                    }
+                    match &read {
+                        UnitRead::Read => *turn = TypingTurn::Drained,
+                        UnitRead::Short { sent: 0, .. } => {}
+                        UnitRead::Short { .. } | UnitRead::Stalled => *turn = TypingTurn::Undrained,
+                    }
+                    let first = k + 1;
+                    let last = range.end;
+                    match read {
+                        UnitRead::Read => {
+                            inserted += events.len();
+                        }
+                        UnitRead::Short { sent, cleanup } => {
+                            // GOAT's producer shape keeps the insertion accounting
+                            // (a partial SendInput accounts the events it inserted);
+                            // a batch wider than one unit only widens the span text.
+                            let mut failure = crate::keyboard_dispatch::text_unit_failure(
+                                k,
+                                n,
+                                crate::keyboard_dispatch::UnitFailure::Short {
+                                    sent,
+                                    cleanup: cleanup.to_string(),
+                                },
+                            );
+                            if last > first {
+                                failure.message = format!(
                                 "SendInput inserted only {sent} of {total} key events for text units \
                                  {first}..{last} of {n} ({k} earlier units were read). Possible \
                                  causes: UIPI or a locked or secure input desktop. {cleanup}",
                                 total = events.len()
                             );
+                            }
+                            return Err(failure.into());
                         }
-                        return Err(failure.into());
-                    }
-                    UnitRead::Stalled => {
-                        // Inserted but unread: effect uncertain, never resent.
-                        let mut failure = crate::keyboard_dispatch::text_unit_failure(
-                            k,
-                            n,
-                            crate::keyboard_dispatch::UnitFailure::Stalled,
-                        );
-                        if last > first {
-                            failure.message = format!(
-                                "text_delivery_stalled: the target did not read text units \
+                        UnitRead::Stalled => {
+                            // Inserted but unread: effect uncertain, never resent.
+                            let mut failure = crate::keyboard_dispatch::text_unit_failure(
+                                k,
+                                n,
+                                crate::keyboard_dispatch::UnitFailure::Stalled,
+                            );
+                            if last > first {
+                                failure.message = format!(
+                                    "text_delivery_stalled: the target did not read text units \
                                  {first}..{last} of {n} within 2000 ms; {k} earlier units were \
                                  read. Those units were inserted and may still appear, possibly \
                                  in the previously foreground window. Nothing was retried; \
                                  inspect the target before sending the rest."
-                            );
+                                );
+                            }
+                            return Err(failure.into());
                         }
-                        return Err(failure.into());
+                    }
+                    if delay_ms > 0 && last < n {
+                        if !run.sleep(Duration::from_millis(delay_ms)) {
+                            return Err(crate::input::escape_abort::StrokeAborted {
+                                inserted,
+                                released: Vec::new(),
+                            }
+                            .into());
+                        }
                     }
                 }
-                if delay_ms > 0 && last < n {
-                    sleep(Duration::from_millis(delay_ms));
-                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let mut events = Vec::with_capacity(n * 2);
-        let mut edges = Vec::with_capacity(n * 2);
-        for unit in &units {
-            let unit_inputs = unit_events(unit);
-            let unit_keys = unit_edges(unit, &unit_inputs);
-            events.extend_from_slice(&unit_inputs[..2]);
-            edges.extend_from_slice(&unit_keys[..2]);
-        }
-        let outcome = send_input_releasing(&events, &edges, |inputs| {
-            crate::input::delivery::send_input(inputs)
-        });
-        if outcome.sent > 0 {
-            *turn = TypingTurn::Undrained;
-        }
-        if outcome.sent != events.len() {
-            let mut failure = crate::keyboard_dispatch::key_batch_failure(
-                outcome.sent,
-                events.len(),
-                &outcome.cleanup,
-            );
-            failure.message = format!("SendInput inserted only {} of {} key events. Possible causes: UIPI or a locked or secure input desktop. {}", outcome.sent, events.len(), outcome.cleanup);
-            return Err(failure.into());
-        }
-        Ok(())
-    })
+            let mut events = Vec::with_capacity(n * 2);
+            let mut edges = Vec::with_capacity(n * 2);
+            for unit in &units {
+                let unit_inputs = unit_events(unit);
+                let unit_keys = unit_edges(unit, &unit_inputs);
+                events.extend_from_slice(&unit_inputs[..2]);
+                edges.extend_from_slice(&unit_keys[..2]);
+            }
+            let outcome = send_input_releasing(&events, &edges, |inputs| {
+                crate::input::delivery::send_input(inputs)
+            });
+            inserted_total.set(outcome.sent);
+            if outcome.sent > 0 {
+                *turn = TypingTurn::Undrained;
+            }
+            if outcome.sent != events.len() {
+                if run.aborted() {
+                    return Err(crate::input::escape_abort::StrokeAborted {
+                        inserted: outcome.sent,
+                        released: outcome.cleanup.names[..outcome.cleanup.inserted].to_vec(),
+                    }
+                    .into());
+                }
+                let mut failure = crate::keyboard_dispatch::key_batch_failure(
+                    outcome.sent,
+                    events.len(),
+                    &outcome.cleanup,
+                );
+                failure.message = format!("SendInput inserted only {} of {} key events. Possible causes: UIPI or a locked or secure input desktop. {}", outcome.sent, events.len(), outcome.cleanup);
+                return Err(failure.into());
+            }
+            Ok(())
+        },
+    );
+    finish_aborted(result, &run, inserted_total.get())
 }
 
 fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
+        if crate::input::escape_abort::current_aborted() {
+            return false;
+        }
         if unsafe { GetForegroundWindow() } == target {
             return true;
         }
@@ -985,6 +1090,9 @@ fn thread_activation_processed(foreground: HWND) -> bool {
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
+        if crate::input::escape_abort::current_aborted() {
+            return false;
+        }
         if thread_activation_processed(foreground) {
             return true;
         }
@@ -1149,6 +1257,13 @@ fn with_confirmed_foreground<T>(
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
         attachment = InputQueueAttachment::attach(actual);
+        if crate::input::escape_abort::current_aborted() {
+            return Err(crate::input::escape_abort::StrokeAborted {
+                inserted: 0,
+                released: Vec::new(),
+            }
+            .into());
+        }
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
 
@@ -1165,19 +1280,27 @@ fn with_confirmed_foreground<T>(
                 // thread still answers messages (busy in its own handler vs.
                 // waiting on input it never gets) and where its focus is.
                 let actual = unsafe { GetForegroundWindow() };
-                result = Err(anyhow::anyhow!(
-                    "input_delivery_stalled: Windows did not confirm that the target read the \
+                result = if crate::input::escape_abort::current_aborted() {
+                    Err(anyhow::anyhow!("foreground input aborted"))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "input_delivery_stalled: Windows did not confirm that the target read the \
                      {operation} input within 2000 ms. It was inserted and may still appear in \
                      the target. Nothing was retried; inspect the target before repeating it. \
                      Foreground window now: {fg}. {detail}",
-                    fg = window_process_label(actual),
-                    detail = attachment.stall_detail(actual),
-                ));
+                        fg = window_process_label(actual),
+                        detail = attachment.stall_detail(actual),
+                    ))
+                };
                 TypingTurn::Undrained
             }
             None => {
-                sleep(Duration::from_millis(40));
-                TypingTurn::Settled
+                if crate::input::escape_abort::sleep(Duration::from_millis(40)) {
+                    TypingTurn::Settled
+                } else {
+                    result = Err(anyhow::anyhow!("foreground input aborted"));
+                    TypingTurn::Undrained
+                }
             }
         };
     }
@@ -1338,6 +1461,9 @@ impl InputQueueAttachment {
         }
         let deadline = Instant::now() + timeout;
         loop {
+            if crate::input::escape_abort::current_aborted() {
+                return false;
+            }
             if toggled() != before {
                 return true;
             }
@@ -1372,6 +1498,9 @@ impl InputQueueAttachment {
         }
         let deadline = Instant::now() + timeout;
         loop {
+            if crate::input::escape_abort::current_aborted() {
+                return UnitRead::Stalled;
+            }
             let state = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) };
             if (state & 1) != before && state >= 0 {
                 return UnitRead::Read;

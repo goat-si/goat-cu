@@ -125,24 +125,44 @@ impl Tool for TypeTextTool {
                     return result;
                 }
             }
-            return match tokio::task::spawn_blocking(move || {
-                crate::input::send_text_synthesized(hwnd, &text)
-            })
+            let fallback_text = text.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                false,
+                || Ok(()),
+                move |target| crate::input::post_type_text(target, &fallback_text),
+            )
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
+                return result;
+            }
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| {
+                    crate::input::send_text_synthesized(hwnd, &text)
+                })
+            })
+            .await;
+            let (worker, unavailable) = match worker {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(
+                match worker {
+                    Ok(Ok(())) => ToolResult::text(format!(
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
                 ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "characters": text_len,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
-                    crate::input::keyboard::foreground_input_error(error)
-                }
-                Ok(Err(error)) => keyboard_dispatch_error(error),
-                Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
-            };
+                    .with_structured(json!({
+                        "scope": "desktop", "path": "SendInput", "characters": text_len,
+                        "effect": "unverifiable"
+                    })),
+                    Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
+                        crate::input::keyboard::foreground_input_error(error)
+                    }
+                    Ok(Err(error)) => keyboard_dispatch_error(error),
+                    Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
+                },
+                unavailable,
+            );
         }
         let text_raw = match args.require_str("text") {
             Ok(v) => v,
@@ -172,6 +192,36 @@ impl Tool for TypeTextTool {
             return refusal;
         }
         let delivery = DeliveryMode::from_args(&args);
+        let hwnd = match hwnd_opt {
+            Some(h) => h,
+            None => {
+                let windows = tokio::task::spawn_blocking({
+                    let admitted = admitted.clone();
+                    move || {
+                        let _admission = &admitted;
+                        crate::win32::list_windows(Some(pid))
+                    }
+                })
+                .await
+                .unwrap_or_default();
+                match windows.first() {
+                    Some(w) => w.hwnd,
+                    None => {
+                        return ToolResult::error(format!(
+                            "No windows found for pid {pid}. Provide window_id."
+                        ))
+                    }
+                }
+            }
+        };
+
+        if delivery.is_background() && args.get("x").is_some() && args.get("y").is_some() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::TextInput)
+            {
+                return result;
+            }
+        }
 
         // ── px form: focus by pixel-click, then type into the focused element ──
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
@@ -195,7 +245,7 @@ impl Tool for TypeTextTool {
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
-                    hwnd_opt,
+                    Some(hwnd),
                     cx,
                     cy,
                     delivery.is_foreground(),
@@ -230,28 +280,6 @@ impl Tool for TypeTextTool {
             _ => None,
         };
         let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = tokio::task::spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || {
-                        let _admission = &admitted;
-                        crate::win32::list_windows(Some(pid))
-                    }
-                })
-                .await
-                .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
-        };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -294,6 +322,13 @@ impl Tool for TypeTextTool {
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::TextInput)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
@@ -351,30 +386,55 @@ impl Tool for TypeTextTool {
             };
             let text_fg = text.clone();
             let fg_delay_ms = _delay_ms;
+            let fallback_text = text.clone();
+            let fallback_admitted = admitted.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                false,
+                move || {
+                    if let Some((idx, _)) = focus_target {
+                        focus_cached_element_for_foreground(&fallback_admitted, hwnd, idx, None)?;
+                    }
+                    Ok(())
+                },
+                move |target| {
+                    crate::input::post_type_text_with_delay(target, &fallback_text, fg_delay_ms)
+                },
+            )
+            .await
+            {
+                return result;
+            }
             let r = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
-                    crate::input::send_text_synthesized_paced_after_focus(
-                        hwnd,
-                        &text_fg,
-                        fg_delay_ms,
-                        || {
-                            if let Some((idx, point)) = focus_target {
-                                focus_cached_element_for_foreground(
-                                    &admitted,
-                                    hwnd,
-                                    idx,
-                                    Some(point),
-                                )?;
-                            }
-                            Ok(())
-                        },
-                    )
+                    crate::input::escape_abort::capture(|| {
+                        crate::input::send_text_synthesized_paced_after_focus(
+                            hwnd,
+                            &text_fg,
+                            fg_delay_ms,
+                            || {
+                                if let Some((idx, point)) = focus_target {
+                                    focus_cached_element_for_foreground(
+                                        &admitted,
+                                        hwnd,
+                                        idx,
+                                        Some(point),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
+                    })
                 }
             })
             .await;
-            return match r {
+            let (r, unavailable) = match r {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(match r {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
                 ))
@@ -392,7 +452,7 @@ impl Tool for TypeTextTool {
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),
-            };
+            }, unavailable);
         }
 
         // Pin the agent-cursor overlay above the target window so the synthetic

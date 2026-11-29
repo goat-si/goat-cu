@@ -103,25 +103,45 @@ impl Tool for PressKeyTool {
             ) {
                 return refusal;
             }
-            return match tokio::task::spawn_blocking(move || {
-                let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
-                crate::input::send_key_synthesized(hwnd, &key, &modifiers)
-            })
+            let fallback_key = key.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                || Ok(()),
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "key": key_display,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
-                    crate::input::keyboard::foreground_input_error(error)
-                }
-                Ok(Err(error)) => keyboard_dispatch_error(error),
-                Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
+                return result;
+            }
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| {
+                    let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
+                    crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+                })
+            })
+            .await;
+            let (worker, unavailable) = match worker {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
             };
+            return crate::input::escape_abort::annotate(
+                match worker {
+                    Ok(Ok(())) => ToolResult::text(format!(
+                        "Sent {key_display} to the foreground application (scope:desktop)."
+                    ))
+                    .with_structured(json!({
+                        "scope": "desktop", "path": "SendInput", "key": key_display,
+                        "effect": "unverifiable"
+                    })),
+                    Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
+                        crate::input::keyboard::foreground_input_error(error)
+                    }
+                    Ok(Err(error)) => keyboard_dispatch_error(error),
+                    Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
+                },
+                unavailable,
+            );
         }
         let key = match args.require_str("key") {
             Ok(v) => v,
@@ -208,6 +228,17 @@ impl Tool for PressKeyTool {
             return refusal;
         }
 
+        if delivery.is_background() && px_point.is_some() {
+            let kind = if mods.is_empty() {
+                EventKind::Keystroke
+            } else {
+                EventKind::KeyCombo
+            };
+            if let Some(result) = crate::input::observed_drops::observed_drop_refusal(hwnd, kind) {
+                return result;
+            }
+        }
+
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
         // plain background post path (the focus-click already handled fronting if
@@ -215,6 +246,15 @@ impl Tool for PressKeyTool {
         // below. Mirrors macOS press_key.
         let px_focus = match px_point {
             Some((cx, cy)) => {
+                if delivery.is_foreground() && !mods.is_empty() {
+                    if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                        crate::input::swallow_probe::Action::Chord,
+                    )
+                    .await
+                    {
+                        return result;
+                    }
+                }
                 let from_zoom = args
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
@@ -247,6 +287,13 @@ impl Tool for PressKeyTool {
         } else {
             EventKind::KeyCombo
         };
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, event_kind)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
         {
@@ -374,21 +421,44 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
+            let fallback_key = key.clone();
+            let fallback_admitted = admitted.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                move || {
+                    if let Some((idx, _)) = focus_target {
+                        focus_cached_element_for_foreground(&fallback_admitted, hwnd, idx, None)?;
+                    }
+                    Ok(())
+                },
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
+            .await
+            {
+                return result;
+            }
             let send_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
                     let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-                    crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
-                        if let Some((idx, point)) = focus_target {
-                            focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
-                        }
-                        Ok(())
+                    crate::input::escape_abort::capture(|| {
+                        crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
+                            if let Some((idx, point)) = focus_target {
+                                focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
+                            }
+                            Ok(())
+                        })
                     })
                 }
             })
             .await;
-            return match send_result {
+            let (send_result, unavailable) = match send_result {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(match send_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
                 )),
@@ -396,7 +466,20 @@ impl Tool for PressKeyTool {
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),
-            };
+            }, unavailable);
+        }
+        if px_focus && delivery == DeliveryMode::Foreground {
+            let fallback_key = key.clone();
+            if let Some(result) = crate::input::swallow_probe::message_fallback(
+                hwnd,
+                !mods.is_empty(),
+                || Ok(()),
+                move |target| crate::input::post_key(target, &fallback_key, &[]),
+            )
+            .await
+            {
+                return result;
+            }
         }
         let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();

@@ -99,6 +99,13 @@ impl Tool for ScrollTool {
             };
             let ticks = sign * amount as i32;
             let dir_disp = direction.as_str();
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Scroll,
+            )
+            .await
+            {
+                return result;
+            }
             let result = tokio::task::spawn_blocking(move || {
                 crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
             })
@@ -298,6 +305,13 @@ impl Tool for ScrollTool {
         // delivery_mode:"foreground") is now a real recovery because scroll's
         // foreground path is implemented below (SendInput wheel reaches the
         // Chromium/GTK targets PostMessage can't).
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseScroll)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseScroll)
         {
@@ -374,6 +388,13 @@ impl Tool for ScrollTool {
             };
             let dir_disp = direction.clone();
             let tick_disp = ticks.abs();
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Scroll,
+            )
+            .await
+            {
+                return result;
+            }
             let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {

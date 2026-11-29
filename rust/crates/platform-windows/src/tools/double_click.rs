@@ -203,6 +203,13 @@ impl Tool for DoubleClickTool {
             if (cx, cy) != recorded_center {
                 crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
             }
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -228,30 +235,48 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    cx,
+                    cy,
+                    2,
+                    "left",
+                    args.get("modifier").is_some_and(|value| {
+                        !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
+                    }),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd,
-                            cx,
-                            cy,
-                            2,
-                            "left",
-                            &[],
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd,
+                                cx,
+                                cy,
+                                2,
+                                "left",
+                                &[],
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -335,6 +360,13 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"background" (default): inject via the coordinate actuator
             // (no foreground swap) for targets that drop posted clicks (#1984).
+            if delivery.is_background() {
+                if let Some(result) =
+                    crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseClick)
+                {
+                    return result;
+                }
+            }
             if delivery.is_background()
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -360,30 +392,48 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
             if delivery == DeliveryMode::Foreground {
+                if let Some(result) = crate::input::swallow_probe::pen_fallback(
+                    hwnd,
+                    sx_i,
+                    sy_i,
+                    2,
+                    "left",
+                    args.get("modifier").is_some_and(|value| {
+                        !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
+                    }),
+                )
+                .await
+                {
+                    return result;
+                }
                 let prev_fg_addr = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 };
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd,
-                            sx_i,
-                            sy_i,
-                            2,
-                            "left",
-                            &[],
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd,
+                                sx_i,
+                                sy_i,
+                                2,
+                                "left",
+                                &[],
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

@@ -111,19 +111,28 @@ impl Tool for DragTool {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Drag,
+            )
+            .await
+            {
+                return result;
+            }
             let native_drag = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::mouse::send_drag_synthesized(
-                    hwnd,
-                    from_x,
-                    from_y,
-                    to_x,
-                    to_y,
-                    duration_ms,
-                    steps,
-                    button,
-                    &modifier_refs,
-                )
+                crate::input::escape_abort::capture(|| {
+                    crate::input::mouse::send_drag_synthesized(
+                        hwnd,
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        duration_ms,
+                        steps,
+                        button,
+                        &modifier_refs,
+                    )
+                })
             });
             let visual_drag = track_overlay_drag(
                 cursor_key.clone(),
@@ -133,7 +142,11 @@ impl Tool for DragTool {
                 steps,
             );
             let (native_drag, ()) = tokio::join!(native_drag, visual_drag);
-            return match native_drag {
+            let (native_drag, unavailable) = match native_drag {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            let result = match native_drag {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y}) (scope:desktop)."
                 ))
@@ -142,9 +155,10 @@ impl Tool for DragTool {
                     "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Err(error)) => crate::input_refusal::error_result(&error),
                 Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
             };
+            return crate::input::escape_abort::annotate(result, unavailable);
         }
         // Swift error wording 1:1.
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
@@ -261,6 +275,13 @@ impl Tool for DragTool {
         // synthetic-pen drag injection instead of refusing. No foreground swap,
         // no cursor move; the target is held non-activatable + cloaked for the
         // stroke (mirrors the click pen path).
+        if delivery.is_background() {
+            if let Some(result) =
+                crate::input::observed_drops::observed_drop_refusal(hwnd, EventKind::MouseMove)
+            {
+                return result;
+            }
+        }
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
         {
@@ -315,6 +336,13 @@ impl Tool for DragTool {
         // and never start tracking). Like the foreground click, it activates
         // the target and refuses rather than drag in a window that covers it.
         if delivery == DeliveryMode::Foreground {
+            if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
+                crate::input::swallow_probe::Action::Drag,
+            )
+            .await
+            {
+                return result;
+            }
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
             let prev_fg_addr = unsafe {
@@ -322,17 +350,19 @@ impl Tool for DragTool {
             };
             let send_result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::mouse::send_drag_synthesized_active(
-                    hwnd,
-                    sx_from,
-                    sy_from,
-                    sx_to,
-                    sy_to,
-                    duration_ms,
-                    steps,
-                    &btn_fg,
-                    &modifier_refs,
-                )
+                crate::input::escape_abort::capture(|| {
+                    crate::input::mouse::send_drag_synthesized_active(
+                        hwnd,
+                        sx_from,
+                        sy_from,
+                        sx_to,
+                        sy_to,
+                        duration_ms,
+                        steps,
+                        &btn_fg,
+                        &modifier_refs,
+                    )
+                })
             });
             let visual_drag = track_overlay_drag(
                 cursor_key.clone(),
@@ -348,7 +378,11 @@ impl Tool for DragTool {
             } else {
                 format!(" ({} button)", button)
             };
-            return match send_result {
+            let (send_result, unavailable) = match send_result {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            let result = match send_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent drag{button_suffix} via SendInput on pid {raw_pid} \
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
@@ -356,7 +390,9 @@ impl Tool for DragTool {
                 )),
                 Ok(Err(e)) => {
                     let message = e.to_string();
-                    if message.starts_with("foreground_unavailable:") {
+                    if let Some(refusal) = crate::input_refusal::refusal_from_error(&e) {
+                        refusal
+                    } else if message.starts_with("foreground_unavailable:") {
                         // Nothing was sent; give callers the structured code
                         // and its recovery hint rather than bare text.
                         ToolResult::error(message).with_structured(json!({
@@ -371,6 +407,7 @@ impl Tool for DragTool {
                 }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
+            return crate::input::escape_abort::annotate(result, unavailable);
         }
 
         // Background posted-message drags cannot move or resize a top-level

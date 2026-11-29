@@ -18,6 +18,10 @@ use cua_driver_core::health_report::{
     NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
 };
 
+/// Windows-only check: the input layer's caches and crash journals. Not a
+/// core check, so a failure degrades the report instead of failing it.
+pub const NAME_INPUT_DELIVERY_CACHES: &str = "input_delivery_caches";
+
 /// Windows canonical check names — the same Swift-PR contract, with
 /// TCC/bundle entries surfaced as `skip("not applicable on Windows")`
 /// rather than `fail`. Skipped entries still appear so cross-platform
@@ -31,6 +35,7 @@ pub const WINDOWS_CHECK_NAMES: &[&str] = &[
     NAME_TCC_SCREEN_RECORDING,
     NAME_AX_CAPABILITY,
     NAME_SCREEN_CAPTURE_CAPABILITY,
+    NAME_INPUT_DELIVERY_CACHES,
 ];
 
 pub struct WindowsHealthProvider;
@@ -55,6 +60,7 @@ impl HealthCheckProvider for WindowsHealthProvider {
             NAME_TCC_SCREEN_RECORDING => skip_not_applicable(NAME_TCC_SCREEN_RECORDING),
             NAME_AX_CAPABILITY => check_ax_capability().await,
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability().await,
+            NAME_INPUT_DELIVERY_CACHES => check_input_delivery_caches().await,
             other => CheckEntry::skip(
                 other.to_owned(),
                 "Unknown check name (not implemented on this platform).",
@@ -137,6 +143,51 @@ async fn check_screen_capture_capability() -> CheckEntry {
 }
 
 // ── Probes ───────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "windows")]
+async fn check_input_delivery_caches() -> CheckEntry {
+    match tokio::task::spawn_blocking(crate::diagnostics::cache_diagnostics).await {
+        Ok(diagnostics) => input_delivery_caches_entry(&diagnostics),
+        Err(error) => CheckEntry::fail(
+            NAME_INPUT_DELIVERY_CACHES,
+            "Input cache diagnostics could not be collected.",
+            "Re-run health_report; if it keeps failing, restart the driver.",
+        )
+        .with_data(CheckData {
+            error_detail: Some(error.to_string()),
+            ..Default::default()
+        }),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn check_input_delivery_caches() -> CheckEntry {
+    CheckEntry::skip(
+        NAME_INPUT_DELIVERY_CACHES.to_owned(),
+        "not applicable on this host".to_owned(),
+    )
+}
+
+/// Pass with a summary, or fail with every problem and the full state.
+pub(crate) fn input_delivery_caches_entry(
+    diagnostics: &crate::diagnostics::CacheDiagnostics,
+) -> CheckEntry {
+    let problems = diagnostics.problems();
+    if problems.is_empty() {
+        return CheckEntry::pass(NAME_INPUT_DELIVERY_CACHES, diagnostics.summary());
+    }
+    CheckEntry::fail(
+        NAME_INPUT_DELIVERY_CACHES,
+        format!("{}. {}", problems.join("; "), diagnostics.summary()),
+        "Held input and window styles left by a stopped driver are restored when the driver \
+         starts and nobody is typing; restart it while idle. For a file error, check that \
+         %LOCALAPPDATA%\\cua-driver is writable.",
+    )
+    .with_data(CheckData {
+        error_detail: serde_json::to_string(diagnostics).ok(),
+        ..Default::default()
+    })
+}
 
 /// Try to create a hardware D3D11 device + BGRA-capable feature level
 /// 11.0 — exactly what the WGC capture path needs.
@@ -269,5 +320,33 @@ mod tests {
             );
             assert_eq!(entry["message"], "not applicable on Windows");
         }
+    }
+
+    #[test]
+    fn input_delivery_caches_fail_only_on_a_recovery_problem() {
+        let mut diagnostics = crate::diagnostics::CacheDiagnostics::default();
+        let entry = input_delivery_caches_entry(&diagnostics);
+        assert_eq!(
+            entry.status,
+            cua_driver_core::health_report::CheckStatus::Pass
+        );
+        assert!(
+            entry.message.contains("SendInput health: unknown"),
+            "{}",
+            entry.message
+        );
+
+        diagnostics.window_state_journal.orphan_journals = 1;
+        let entry = input_delivery_caches_entry(&diagnostics);
+        assert_eq!(
+            entry.status,
+            cua_driver_core::health_report::CheckStatus::Fail
+        );
+        let detail = entry
+            .data
+            .and_then(|d| d.error_detail)
+            .expect("state attached");
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["window_state_journal"]["orphan_journals"], 1);
     }
 }

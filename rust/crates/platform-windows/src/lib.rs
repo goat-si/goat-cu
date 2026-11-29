@@ -99,6 +99,9 @@ pub fn install_pointer_shape_backend() -> bool {
 mod process_instance;
 
 #[cfg(any(target_os = "windows", test))]
+mod window_state_core;
+
+#[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
 #[cfg(any(target_os = "windows", test))]
@@ -183,13 +186,24 @@ pub mod msaa;
 
 #[cfg(target_os = "windows")]
 pub mod input;
+#[cfg(all(test, target_os = "windows"))]
+mod w32_fixture_tests;
 #[cfg(not(target_os = "windows"))]
 pub mod input {
     pub mod delivery;
     pub mod guarded_dispatch;
+    pub mod observed_drops;
+    pub mod swallow_probe;
     #[cfg(test)]
     pub mod uipi;
 }
+
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "input/escape_abort.rs"]
+mod escape_abort;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "input/held_journal.rs"]
+mod held_journal;
 
 // Typed refusals for input stopped before anything is sent, and the checks
 // that produce them. The decisions are cfg-independent so their unit tests
@@ -216,6 +230,8 @@ pub mod wgc;
 pub mod launch_uwp;
 
 pub fn register_tools() -> ToolRegistry {
+    #[cfg(all(target_os = "windows", not(test)))]
+    input::held_journal::startup();
     #[cfg(target_os = "windows")]
     display_awake::install();
     tools::build_registry(false)
@@ -232,6 +248,8 @@ pub fn register_tools_with_cursor_and_provider(
     cfg: cursor_overlay::CursorConfig,
     compat: bool,
 ) -> ToolRegistry {
+    #[cfg(all(target_os = "windows", not(test)))]
+    input::held_journal::startup();
     #[cfg(target_os = "windows")]
     display_awake::install();
     if cfg.enabled {
