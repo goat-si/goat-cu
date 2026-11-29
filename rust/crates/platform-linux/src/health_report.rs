@@ -639,7 +639,8 @@ impl A11yPreflight {
     }
 
     pub(crate) fn verdict(&self) -> A11yVerdict {
-        if !self.session_bus {
+        // A bus reached through AT_SPI_BUS_ADDRESS needs no session bus.
+        if !self.session_bus && !self.reachable() {
             A11yVerdict::NoSessionBus
         } else if !self.reachable() {
             A11yVerdict::BusUnreachable
@@ -678,11 +679,20 @@ impl A11yPreflight {
 #[cfg(target_os = "linux")]
 const A11Y_PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Probe the session's accessibility bus. Calls `org.a11y.Bus.GetAddress`
-/// rather than checking for an owner of the name: a cold session has an
-/// activatable launcher with no owner yet, and the call is what starts it.
+/// Probe the accessibility bus the driver would join. A reachable
+/// `AT_SPI_BUS_ADDRESS` comes first, as libatspi and the driver's own AT-SPI
+/// connection take it before asking the session bus. Otherwise calls
+/// `org.a11y.Bus.GetAddress` rather than checking for an owner of the name:
+/// a cold session has an activatable launcher with no owner yet, and the
+/// call is what starts it.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_a11y_preflight() -> A11yPreflight {
+    probe_a11y_preflight_with(std::env::var("AT_SPI_BUS_ADDRESS").ok())
+}
+
+/// [`probe_a11y_preflight`] with `environment` as `AT_SPI_BUS_ADDRESS`.
+#[cfg(target_os = "linux")]
+fn probe_a11y_preflight_with(environment: Option<String>) -> A11yPreflight {
     use atspi::zbus;
     let mut facts = A11yPreflight {
         accessibility_enabled_env: std::env::var("ACCESSIBILITY_ENABLED").as_deref() == Ok("1"),
@@ -695,29 +705,37 @@ pub(crate) fn probe_a11y_preflight() -> A11yPreflight {
         return facts;
     };
     rt.block_on(async {
+        let environment_bus = environment_bus_if_reachable(environment).await;
         let Ok(Ok(bus)) =
             tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, zbus::Connection::session()).await
         else {
+            facts.bus_address = environment_bus;
             return;
         };
         facts.session_bus = true;
-        let address = tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
-            let reply = bus
-                .call_method(
-                    Some("org.a11y.Bus"),
-                    "/org/a11y/bus",
-                    Some("org.a11y.Bus"),
-                    "GetAddress",
-                    &(),
-                )
-                .await
-                .ok()?;
-            reply.body().deserialize::<String>().ok()
-        })
-        .await
-        .ok()
-        .flatten();
-        facts.bus_address = address.filter(|address| !address.trim().is_empty());
+        let address = if environment_bus.is_some() {
+            None
+        } else {
+            tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
+                let reply = bus
+                    .call_method(
+                        Some("org.a11y.Bus"),
+                        "/org/a11y/bus",
+                        Some("org.a11y.Bus"),
+                        "GetAddress",
+                        &(),
+                    )
+                    .await
+                    .ok()?;
+                reply.body().deserialize::<String>().ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        facts.bus_address = environment_bus
+            .or(address)
+            .filter(|address| !address.trim().is_empty());
         facts.toolkit_accessibility = tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
             let status = zbus::Proxy::new(&bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")
                 .await
@@ -729,6 +747,26 @@ pub(crate) fn probe_a11y_preflight() -> A11yPreflight {
         .flatten();
     });
     facts
+}
+
+/// `environment`, read as libatspi reads `AT_SPI_BUS_ADDRESS`, when a bus
+/// answers there. An unreachable one is passed over, as the driver's own
+/// AT-SPI connection passes over it.
+#[cfg(target_os = "linux")]
+async fn environment_bus_if_reachable(environment: Option<String>) -> Option<String> {
+    let address = crate::atspi::native::session_accessibility_bus(environment)?;
+    let reachable = tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
+        atspi::zbus::connection::Builder::address(address.as_str())
+            .ok()?
+            .build()
+            .await
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    reachable.then_some(address)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -923,6 +961,57 @@ fn arch_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bus_reached_without_a_session_bus_is_ready() {
+        let facts = preflight(false, Some("unix:path=/run/a11y"), None, false);
+        assert_eq!(facts.verdict(), A11yVerdict::Ready);
+        let facts = preflight(false, None, None, false);
+        assert_eq!(facts.verdict(), A11yVerdict::NoSessionBus);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reachable_at_spi_bus_address_is_the_bus_reported() {
+        use std::io::BufRead;
+        struct Daemon(std::process::Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let spawned = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let mut daemon = match spawned {
+            Ok(child) => Daemon(child),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping: dbus-daemon is not installed");
+                return;
+            }
+            Err(error) => panic!("private test bus: {error}"),
+        };
+        let mut address = String::new();
+        std::io::BufReader::new(daemon.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_owned();
+        assert!(!address.is_empty(), "dbus-daemon printed no address");
+
+        let facts = probe_a11y_preflight_with(Some(address.clone()));
+        assert_eq!(facts.bus_address.as_deref(), Some(address.as_str()));
+        assert!(matches!(
+            facts.verdict(),
+            A11yVerdict::Ready | A11yVerdict::ReadyBridgesOff
+        ));
+
+        // An override nothing answers on is passed over, as the driver does.
+        let dead = "unix:path=/nonexistent/at-spi-bus".to_owned();
+        let facts = probe_a11y_preflight_with(Some(dead.clone()));
+        assert_ne!(facts.bus_address, Some(dead));
+    }
 
     fn preflight(
         session_bus: bool,

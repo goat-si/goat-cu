@@ -266,6 +266,18 @@ impl Journal {
         display: Option<&str>,
         held: Held,
     ) -> Result<()> {
+        self.record_releases(backend, display, &[held])
+    }
+    /// Forget every key and button in `held` in one journal write.
+    pub fn record_releases(
+        &self,
+        backend: Backend,
+        display: Option<&str>,
+        held: &[Held],
+    ) -> Result<()> {
+        if held.is_empty() {
+            return Ok(());
+        }
         let (pid, start_ticks) = Self::identity()?;
         self.with_locked(|s| {
             for e in &mut s.entries {
@@ -274,11 +286,13 @@ impl Journal {
                     && e.backend == backend
                     && e.display.as_deref() == display
                 {
-                    let (list, code) = match held {
-                        Held::Key(c) => (&mut e.keys, c),
-                        Held::Button(c) => (&mut e.buttons, c),
-                    };
-                    list.retain(|&c| c != code);
+                    for held in held {
+                        let (list, code) = match *held {
+                            Held::Key(c) => (&mut e.keys, c),
+                            Held::Button(c) => (&mut e.buttons, c),
+                        };
+                        list.retain(|&c| c != code);
+                    }
                 }
             }
             s.entries.retain(|e| {
@@ -383,11 +397,14 @@ fn global() -> Option<&'static Journal> {
         .as_ref()
 }
 
-/// Record one press or release. Best effort: input never waits on or fails
-/// because of the journal, which only helps a later start recover from a
-/// crash. The first failure is logged.
-fn note(backend: Backend, press: bool, held: Held) {
+/// Record one press, or the release of everything in `held` at once. Best
+/// effort: input never waits on or fails because of the journal, which only
+/// helps a later start recover from a crash. The first failure is logged.
+fn note(backend: Backend, press: bool, held: &[Held]) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if held.is_empty() {
+        return;
+    }
     let Some(journal) = global() else {
         return;
     };
@@ -396,9 +413,10 @@ fn note(backend: Backend, press: bool, held: Held) {
         Backend::Libei => None,
     };
     let result = if press {
-        journal.record_press(backend, display.as_deref(), held)
+        held.iter()
+            .try_for_each(|&held| journal.record_press(backend, display.as_deref(), held))
     } else {
-        journal.record_release(backend, display.as_deref(), held)
+        journal.record_releases(backend, display.as_deref(), held)
     };
     if let Err(error) = result {
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -407,23 +425,138 @@ fn note(backend: Backend, press: bool, held: Held) {
     }
 }
 
-/// An XTest key (`key`) or button press or release went to the X server.
-/// Wheel and side buttons (4 and up) are released in the same breath as
-/// they are pressed, so only keys and buttons 1 to 3 are recorded.
-pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
-    if !key && !(1..=3).contains(&code) {
-        return;
-    }
+/// What the journal records for an XTest key (`key`) or button. Wheel and
+/// side buttons (4 and up) are released in the same breath as they are
+/// pressed, so only keys and buttons 1 to 3 are recorded.
+pub(crate) fn xtest_held(key: bool, code: u8) -> Option<Held> {
     let code = u32::from(code);
-    note(
-        Backend::Xtest,
-        press,
-        if key {
-            Held::Key(code)
-        } else {
-            Held::Button(code)
-        },
-    );
+    if key {
+        Some(Held::Key(code))
+    } else {
+        (1..=3).contains(&code).then_some(Held::Button(code))
+    }
+}
+
+/// A released XTest key (`true`) or button, with the press generation of its
+/// code when the release went out (see [`release_ticket`]).
+pub(crate) type XtestRelease = (bool, u8, u64);
+
+/// One XTest key's or button's presses in this process, on any route,
+/// connection or thread: how many have begun, and how many of those are
+/// not yet sent.
+#[derive(Clone, Copy, Debug, Default)]
+struct Presses {
+    generation: u64,
+    unsent: u32,
+}
+
+type PressTable = std::collections::HashMap<(bool, u8), Presses>;
+
+/// Beginning and recording a press, taking a release ticket and confirming
+/// a release all happen under this lock, so a confirmation can tell that a
+/// press of the same code began after its ticket was taken.
+fn presses() -> std::sync::MutexGuard<'static, PressTable> {
+    static PRESSES: std::sync::OnceLock<std::sync::Mutex<PressTable>> = std::sync::OnceLock::new();
+    PRESSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// An XTest press begun with [`begin_xtest_press`] and not yet sent. Until
+/// [`PendingPress::sent`], every release ticket of its code is stale; if it
+/// is dropped unsent, its reservation is given up.
+pub(crate) struct PendingPress {
+    key: bool,
+    code: u8,
+    settled: bool,
+}
+
+impl PendingPress {
+    /// The press went to the X server: record it in the journal. Sending
+    /// also advances the code's generation, so a release ticket taken before
+    /// this press went out is stale even if the press began earlier. Returns
+    /// the generation now: the ticket for this press's own release.
+    pub(crate) fn sent(mut self) -> u64 {
+        let mut presses = presses();
+        let state = presses.entry((self.key, self.code)).or_default();
+        state.unsent = state.unsent.saturating_sub(1);
+        state.generation += 1;
+        let generation = state.generation;
+        if let Some(held) = xtest_held(self.key, self.code) {
+            note(Backend::Xtest, true, &[held]);
+        }
+        self.settled = true;
+        generation
+    }
+}
+
+impl Drop for PendingPress {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Some(state) = presses().get_mut(&(self.key, self.code)) {
+                state.unsent = state.unsent.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// An XTest key (`key`) or button press is about to go to the X server.
+/// Call before sending it: from here on, every older release ticket of the
+/// code is stale, and so is any ticket taken before it is sent, whatever
+/// order the server takes connections in.
+pub(crate) fn begin_xtest_press(key: bool, code: u8) -> PendingPress {
+    let mut presses = presses();
+    let state = presses.entry((key, code)).or_default();
+    state.generation += 1;
+    state.unsent += 1;
+    PendingPress {
+        key,
+        code,
+        settled: false,
+    }
+}
+
+/// The release of an XTest key (`key`) or button is about to go out: it
+/// carries the code's current press generation until it is confirmed. Take
+/// it before sending, so a press that begins after it makes it stale. Taken
+/// while a press of the code is begun but unsent, it is stale already (no
+/// generation is 0 once a press has begun).
+pub(crate) fn release_ticket(key: bool, code: u8) -> XtestRelease {
+    let state = presses().get(&(key, code)).copied().unwrap_or_default();
+    let generation = if state.unsent > 0 {
+        0
+    } else {
+        state.generation
+    };
+    (key, code, generation)
+}
+
+/// A round trip showed the X server processed these releases: they leave
+/// the journal in one write, except a code pressed again since its release
+/// went out, which is held anew.
+pub(crate) fn note_xtest_releases(released: impl IntoIterator<Item = XtestRelease>) {
+    let presses = presses();
+    let held = current_releases(&presses, released);
+    note(Backend::Xtest, false, &held);
+}
+
+/// What `released` still clears from the journal given the press
+/// `table`.
+fn current_releases(
+    table: &PressTable,
+    released: impl IntoIterator<Item = XtestRelease>,
+) -> Vec<Held> {
+    released
+        .into_iter()
+        .filter(|&(key, code, ticket)| {
+            // Not pressed since the ticket, and no press begun but unsent,
+            // which may yet reach the server after this release.
+            let state = table.get(&(key, code)).copied().unwrap_or_default();
+            state.generation == ticket && state.unsent == 0
+        })
+        .filter_map(|(key, code, _)| xtest_held(key, code))
+        .collect()
 }
 
 /// A libei key or button press or release went to the EIS server.
@@ -432,11 +565,11 @@ pub(crate) fn note_libei(press: bool, key: bool, code: u32) {
     note(
         Backend::Libei,
         press,
-        if key {
+        &[if key {
             Held::Key(code)
         } else {
             Held::Button(code)
-        },
+        }],
     );
 }
 
@@ -483,9 +616,29 @@ fn release_xtest(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+static STARTUP_SWEEP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Run [`sweep_at_startup`] once per process. Every route that sends input
+/// calls this before its first event, so a process that never started the
+/// standalone daemon (an embedded or in-process registry) still recovers
+/// what a driver that died left held. It must run before this process
+/// presses anything: the sweep keeps only keys a live entry holds, and a
+/// press this process sent but has not journaled yet would be released.
+/// Commands that only list or describe tools send no input and never get here.
+pub fn ensure_startup_sweep() {
+    STARTUP_SWEEP.get_or_init(|| {
+        sweep_at_startup();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn startup_sweep_ran() -> bool {
+    STARTUP_SWEEP.get().is_some()
+}
+
 /// Startup recovery: release what drivers that died left held, and forget
 /// them. Cheap when there is no journal. Entries whose release failed stay
-/// for the next start.
+/// for the next start. Prefer [`ensure_startup_sweep`], which runs it once.
 pub fn sweep_at_startup() -> Option<SweepReport> {
     let journal = global()?.clone().with_lock_budget(SWEEP_LOCK_BUDGET);
     if !journal.dir.join(JOURNAL_FILE).exists() {
@@ -723,7 +876,62 @@ mod system_releaser_tests {
     #[test]
     fn unit_tests_never_write_the_users_journal() {
         assert!(global().is_none());
-        note_xtest(true, true, 50);
+        begin_xtest_press(true, 50).sent();
+    }
+
+    #[test]
+    fn a_release_confirmed_after_a_newer_press_clears_nothing() {
+        // Codes no other test presses.
+        let key = release_ticket(true, 201);
+        let button = release_ticket(false, 3);
+        // The key is pressed again, on any route, before the round trip.
+        begin_xtest_press(true, 201).sent();
+        // A press's own release ticket comes from its send; a press begun or
+        // sent later elsewhere makes it stale, and the latest stays current.
+        let mine = begin_xtest_press(true, 202);
+        // Another press begins (even before either press is recorded).
+        let other = begin_xtest_press(true, 202);
+        let mine_ticket = mine.sent();
+        other.sent();
+        let latest_ticket = begin_xtest_press(true, 203).sent();
+        // A release ticket taken while a press is begun but unsent is stale:
+        // that press may reach the server after the release.
+        let racing = begin_xtest_press(true, 204);
+        let early = release_ticket(true, 204);
+        racing.sent();
+        let late = release_ticket(true, 204);
+        // A press whose send failed gives up its reservation.
+        drop(begin_xtest_press(true, 209));
+        let after_failure = release_ticket(true, 209);
+        let table = presses();
+        assert_eq!(
+            current_releases(&table, [key, button]),
+            vec![Held::Button(3)]
+        );
+        assert!(current_releases(&table, [(true, 202, mine_ticket)]).is_empty());
+        assert_eq!(
+            current_releases(&table, [(true, 203, latest_ticket)]),
+            vec![Held::Key(203)]
+        );
+        assert!(current_releases(&table, [early]).is_empty());
+        assert_eq!(current_releases(&table, [late]), vec![Held::Key(204)]);
+        assert_eq!(
+            current_releases(&table, [after_failure]),
+            vec![Held::Key(209)]
+        );
+        drop(table);
+
+        // Press A begins and stalls unsent; press B of the same key goes out
+        // and is released with its own ticket. B's confirmation must not
+        // clear the key while A may still reach the server.
+        let stalled = begin_xtest_press(true, 214);
+        let pressed = begin_xtest_press(true, 214);
+        let own = (true, 214, pressed.sent());
+        assert!(current_releases(&presses(), [own]).is_empty());
+        // A then goes out after B's release: still not cleared, as the
+        // server may take A's press after B's release.
+        stalled.sent();
+        assert!(current_releases(&presses(), [own]).is_empty());
     }
 }
 

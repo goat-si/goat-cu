@@ -84,6 +84,7 @@ impl InteractiveInputSession {
             ));
         }
         let (conn, root) = x::connect().map_err(native)?;
+        x::begin_unsettled(&conn);
         if let Some(window) = config.window {
             conn.get_geometry(window)
                 .map_err(|e| InteractiveInputError::Native(e.to_string()))?

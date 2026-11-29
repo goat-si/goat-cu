@@ -152,7 +152,9 @@ pub fn bind(action: Arc<Action>) -> Bound {
 }
 
 /// Admit `send` under the action bound to this thread; with none, run it.
+/// The first send in this process waits for the held-input startup sweep.
 pub fn admit<T>(send: impl FnOnce() -> T) -> Result<T> {
+    super::held_journal::ensure_startup_sweep();
     match current() {
         Some(action) => action.admit(send),
         None => Ok(send()),

@@ -433,7 +433,7 @@ async fn connect_accessibility_bus(
 }
 
 /// `AT_SPI_BUS_ADDRESS` as libatspi reads it: an empty value is unset.
-fn session_accessibility_bus(environment: Option<String>) -> Option<String> {
+pub(crate) fn session_accessibility_bus(environment: Option<String>) -> Option<String> {
     environment.filter(|address| !address.is_empty())
 }
 

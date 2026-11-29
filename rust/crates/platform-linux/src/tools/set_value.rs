@@ -166,6 +166,27 @@ impl Tool for SetValueTool {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // A value written into a file chooser's name field is checked as if
+        // typed, in the token's own window, before anything focuses or writes.
+        let chooser_window = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
+                Some(*window_id)
+            }
+            cua_driver_core::element_token::ResolvedElement::None => args.opt_u64("window_id"),
+        };
+        if let Some(refusal) = crate::save_panel::refuse_if_save_panel(
+            "set_value",
+            pid,
+            chooser_window,
+            crate::save_panel::Intent::Type {
+                text: value.clone(),
+            },
+            None,
+        )
+        .await
+        {
+            return refusal;
+        }
         let token = match prove_token_element(pid, &resolved, "set_value").await {
             Ok(token) => token,
             Err(refusal) => return refusal,

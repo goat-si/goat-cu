@@ -382,7 +382,64 @@ pub(crate) fn sync(conn: &RustConnection) -> Result<(), TargetedInputError> {
         .map_err(failed)?
         .reply()
         .map_err(failed)?;
+    // The server handles one connection's requests in order, so every
+    // release queued on `conn` before this round trip has been processed.
+    crate::input::held_journal::note_xtest_releases(settle(connection_key(conn)));
     Ok(())
+}
+
+/// Key and button releases queued on a connection that no round trip has
+/// yet shown the server processed, by connection. They leave the held-input
+/// journal at the next [`sync`] on that connection, unless pressed again.
+type Unsettled = std::collections::HashMap<usize, Vec<crate::input::held_journal::XtestRelease>>;
+
+fn lock_unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
+    static UNSETTLED: std::sync::OnceLock<std::sync::Mutex<Unsettled>> = std::sync::OnceLock::new();
+    UNSETTLED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn connection_key(conn: &RustConnection) -> usize {
+    // The socket stays the connection's for its whole life, wherever the
+    // connection value moves; a later connection can reuse the number, so
+    // each new user of one starts with [`begin_unsettled`].
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    conn.stream().as_fd().as_raw_fd() as usize
+}
+
+/// Start input on `conn` with nothing left unsettled under its key: releases
+/// another, closed connection queued there were never seen processed, so
+/// they stay in the journal.
+pub(crate) fn begin_unsettled(conn: &RustConnection) {
+    settle(connection_key(conn));
+}
+
+/// Take the releases unsettled on connection `id`.
+fn settle(id: usize) -> Vec<crate::input::held_journal::XtestRelease> {
+    lock_unsettled().remove(&id).unwrap_or_default()
+}
+
+/// Settle the journal for an XTest edge just sent on `conn`: a press
+/// (`pressed`) goes to the journal now; a release, with the ticket taken
+/// before it was sent, waits for [`sync`].
+fn note_edge(
+    conn: &RustConnection,
+    pressed: Option<crate::input::held_journal::PendingPress>,
+    release: Option<crate::input::held_journal::XtestRelease>,
+) {
+    if let Some(pressed) = pressed {
+        let _ = pressed.sent();
+    }
+    if let Some(ticket) = release {
+        queue_release(connection_key(conn), ticket);
+    }
+}
+
+/// Hold `ticket` unsettled on connection `id` until its next [`sync`].
+fn queue_release(id: usize, ticket: crate::input::held_journal::XtestRelease) {
+    lock_unsettled().entry(id).or_default().push(ticket);
 }
 
 fn to_local(
@@ -563,13 +620,15 @@ pub(crate) fn fake_button(
         BUTTON_RELEASE_EVENT
     };
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
+    let ticket = (!press).then(|| crate::input::held_journal::release_ticket(false, button));
+    let pressed = press.then(|| crate::input::held_journal::begin_xtest_press(false, button));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    crate::input::held_journal::note_xtest(press, false, button);
+    note_edge(conn, pressed, ticket);
     Ok(())
 }
 
@@ -585,13 +644,15 @@ pub(crate) fn fake_key(
         KEY_RELEASE_EVENT
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
+    let ticket = (!press).then(|| crate::input::held_journal::release_ticket(true, keycode));
+    let pressed = press.then(|| crate::input::held_journal::begin_xtest_press(true, keycode));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    crate::input::held_journal::note_xtest(press, true, keycode);
+    note_edge(conn, pressed, ticket);
     Ok(())
 }
 
@@ -730,6 +791,7 @@ pub(crate) fn background_key_event(
 /// Deliver one pointer operation.
 pub fn pointer(request: &PointerRequest) -> Result<DeliveryReport, TargetedInputError> {
     let (conn, root) = connect()?;
+    begin_unsettled(&conn);
     // Background input goes to the requested window, else (explicit
     // BACKGROUND only) the one under the point; its toolkit decides whether
     // synthetic events can reach it. AUTO without a window is a screen-space
@@ -923,6 +985,7 @@ fn pointer_foreground(
 /// Deliver one keyboard operation.
 pub fn keyboard(request: &KeyRequest) -> Result<DeliveryReport, TargetedInputError> {
     let (conn, root) = connect()?;
+    begin_unsettled(&conn);
     // Background keys go to the requested window, else the focused one.
     let target = match request.window {
         Some(window) => Some(window),
@@ -1080,6 +1143,25 @@ mod tests {
         );
         // This test process is not a GTK app.
         assert_eq!(synthetic_input_ignored_by(std::process::id()), None);
+    }
+
+    #[test]
+    fn releases_wait_for_a_round_trip_on_their_own_connection() {
+        // Ids no live connection has: an address is never this small.
+        let (one, other) = (1_usize, 2_usize);
+        settle(one);
+        settle(other);
+        queue_release(one, (true, 210, 0));
+        queue_release(other, (true, 211, 0));
+        let codes = |releases: Vec<crate::input::held_journal::XtestRelease>| {
+            releases
+                .into_iter()
+                .map(|(key, code, _)| (key, code))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(settle(one)), vec![(true, 210)]);
+        assert!(settle(one).is_empty());
+        assert_eq!(codes(settle(other)), vec![(true, 211)]);
     }
 
     #[test]

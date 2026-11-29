@@ -213,6 +213,24 @@ pub fn supports_ext_toplevel_capture() -> bool {
 
 /// Enumerate ext toplevels and enrich them with AT-SPI pid and geometry data.
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
+    let mut native = Vec::new();
+    for record in records()? {
+        native.push((stable_id(&record.identifier)?, record));
+    }
+    // No toplevel listed: an empty result, so a caller tries the next
+    // provider instead of taking accessible windows alone for this list.
+    if native.is_empty() {
+        return Ok(Vec::new());
+    }
+    native.sort_unstable_by_key(|(id, _)| *id);
+    Ok(merge_atspi_records(
+        native,
+        crate::atspi::list_windows(None),
+    ))
+}
+
+/// The toplevels the compositor lists now, each with its identifier.
+fn records() -> anyhow::Result<Vec<ToplevelRecord>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -227,19 +245,39 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
         queue.roundtrip(&mut state)?;
     }
 
-    let mut native = Vec::with_capacity(state.toplevels.len());
-    for record in state.toplevels.into_values() {
-        if record.identifier.is_empty() {
-            tracing::warn!("ignoring ext toplevel whose done batch had no identifier");
-            continue;
-        }
-        native.push((stable_id(&record.identifier)?, record));
+    Ok(state
+        .toplevels
+        .into_values()
+        .filter(|record| {
+            if record.identifier.is_empty() {
+                tracing::warn!("ignoring ext toplevel whose done batch had no identifier");
+            }
+            !record.identifier.is_empty()
+        })
+        .collect())
+}
+
+/// The current title and app id of the toplevel behind ext id `window_id`,
+/// when no other toplevel shares both: a toplevel found by that pair through
+/// another protocol can then only be this one. `None` when the toplevel is
+/// gone, the list cannot be read, or the pair is not distinct.
+pub(crate) fn distinct_identity(window_id: u64) -> Option<(String, String)> {
+    let identifier = identifier_for_window_id(window_id)?;
+    distinct_identity_in(&records().ok()?, &identifier)
+}
+
+fn distinct_identity_in(records: &[ToplevelRecord], identifier: &str) -> Option<(String, String)> {
+    let record = records
+        .iter()
+        .find(|record| record.identifier == identifier)?;
+    if record.title.is_empty() && record.app_id.is_empty() {
+        return None;
     }
-    native.sort_unstable_by_key(|(id, _)| *id);
-    Ok(merge_atspi_records(
-        native,
-        crate::atspi::list_windows(None),
-    ))
+    let sharing = records
+        .iter()
+        .filter(|other| other.title == record.title && other.app_id == record.app_id)
+        .count();
+    (sharing == 1).then(|| (record.title.clone(), record.app_id.clone()))
 }
 
 fn merge_atspi_records(
@@ -248,13 +286,37 @@ fn merge_atspi_records(
 ) -> Vec<WindowInfo> {
     let mut claimed = vec![false; atspi.len()];
     let mut out = Vec::with_capacity(native.len() + atspi.len());
+    let mut native_titles: HashMap<&str, usize> = HashMap::new();
+    let mut native_app_ids: HashMap<&str, usize> = HashMap::new();
+    for (_, record) in &native {
+        *native_titles.entry(record.title.as_str()).or_default() += 1;
+        *native_app_ids.entry(record.app_id.as_str()).or_default() += 1;
+    }
+    let native_titles: HashMap<String, usize> = native_titles
+        .into_iter()
+        .map(|(title, n)| (title.to_owned(), n))
+        .collect();
+    let native_app_ids: HashMap<String, usize> = native_app_ids
+        .into_iter()
+        .map(|(app_id, n)| (app_id.to_owned(), n))
+        .collect();
 
     for (id, record) in native {
-        let exact_title = atspi.iter().enumerate().find_map(|(index, window)| {
-            (!claimed[index] && !record.title.is_empty() && window.title == record.title)
-                .then_some(index)
-        });
+        // A title names one window only when no other toplevel and no other
+        // accessible window has it: a guess would give a window another
+        // process's pid and geometry.
+        let exact_title = (!record.title.is_empty()
+            && native_titles.get(&record.title) == Some(&1))
+        .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
+        .flatten()
+        // The one window with the title must also name the same app.
+        .filter(|&index| apps_identical(&record.app_id, &atspi[index].app_name));
         let matching_atspi = exact_title.or_else(|| {
+            // The same holds for an app id: only one toplevel and one
+            // accessible window may carry it.
+            if native_app_ids.get(&record.app_id) != Some(&1) {
+                return None;
+            }
             unique_match(&atspi, &claimed, |window| {
                 !record.app_id.is_empty() && window.app_name == record.app_id
             })
@@ -301,6 +363,44 @@ fn merge_atspi_records(
     out
 }
 
+/// Whether a Wayland app id (`org.example.browser`) and an accessible
+/// application name (`Browser`) could name one app: their letters and digits,
+/// lowercased, one containing the other, or the app id's last dotted part.
+/// Either one missing is no evidence for it.
+pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let (id, name) = (squash(app_id), squash(app_name));
+    if id.is_empty() || name.is_empty() {
+        return false;
+    }
+    let last = squash(app_id.rsplit('.').next().unwrap_or(app_id));
+    id.contains(&name) || name.contains(&id) || (!last.is_empty() && name.contains(&last))
+}
+
+/// Whether an accessible application name is a Wayland app id itself or its
+/// last dotted part (`Browser` for `org.example.browser`), ignoring case and
+/// punctuation. Strict enough to give a toplevel that window's owner, unlike
+/// [`apps_compatible`], which only widens a search.
+fn apps_identical(app_id: &str, app_name: &str) -> bool {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let name = squash(app_name);
+    !name.is_empty()
+        && (name == squash(app_id) || name == squash(app_id.rsplit('.').next().unwrap_or("")))
+}
+
+/// The one window `predicate` picks out of all `windows`, claimed or not,
+/// when it is still unclaimed. A value two windows share names neither, even
+/// once one of them is claimed.
 fn unique_match(
     windows: &[WindowInfo],
     claimed: &[bool],
@@ -309,9 +409,9 @@ fn unique_match(
     let mut matches = windows
         .iter()
         .enumerate()
-        .filter(|(index, window)| !claimed[*index] && predicate(window));
+        .filter(|(_, window)| predicate(window));
     let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    (matches.next().is_none() && !claimed[index]).then_some(index)
 }
 
 #[cfg(test)]
@@ -324,6 +424,24 @@ mod tests {
             title: title.to_owned(),
             app_id: app_id.to_owned(),
         }
+    }
+
+    #[test]
+    fn only_a_live_toplevel_with_a_distinct_title_and_app_id_has_an_identity() {
+        let now = vec![
+            record("a", "Notes", "editor"),
+            record("b", "Notes", "editor"),
+            record("c", "Report", "editor"),
+        ];
+        // Its title is current, not the one listed earlier.
+        assert_eq!(
+            distinct_identity_in(&now, "c"),
+            Some(("Report".to_owned(), "editor".to_owned()))
+        );
+        // Another toplevel shares the pair: no handle can be told apart.
+        assert_eq!(distinct_identity_in(&now, "a"), None);
+        // The listed toplevel closed.
+        assert_eq!(distinct_identity_in(&now, "gone"), None);
     }
 
     fn atspi(xid: u64, pid: u32, title: &str, app_name: &str, x: i32) -> WindowInfo {
@@ -396,7 +514,7 @@ mod tests {
         let merged = merge_atspi_records(
             native,
             vec![
-                atspi(11, 101, "Editor", "unrelated-name", 10),
+                atspi(11, 101, "Editor", "editor", 10),
                 atspi(12, 202, "Different title", "org.viewer", 30),
                 atspi(13, 303, "AT-SPI only", "org.extra", 50),
             ],
@@ -431,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_pairs_repeated_exact_titles_one_to_one() {
+    fn merge_does_not_guess_between_repeated_titles() {
         let merged = merge_atspi_records(
             vec![
                 (
@@ -448,9 +566,115 @@ mod tests {
                 atspi(12, 202, "Document", "second", 30),
             ],
         );
-        assert_eq!(merged.len(), 2);
+        // Neither toplevel can be told apart, so neither borrows a pid; the
+        // accessible windows stay listed under their own ids and pids.
+        assert_eq!(merged.len(), 4);
+        assert_eq!((merged[0].pid, merged[1].pid), (None, None));
+        assert_eq!((merged[2].xid, merged[2].pid), (11, Some(101)));
+        assert_eq!((merged[3].xid, merged[3].pid), (12, Some(202)));
+
+        // One toplevel, two accessible windows with its title.
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Document", ""),
+            )],
+            vec![
+                atspi(11, 101, "Document", "first", 10),
+                atspi(12, 202, "Document", "second", 30),
+            ],
+        );
+        assert_eq!(merged[0].pid, None);
+    }
+
+    #[test]
+    fn a_unique_title_of_an_unrelated_app_is_not_a_match() {
+        assert!(apps_compatible("org.example.browser", "Browser"));
+        assert!(apps_compatible(
+            "org.example.TextEditor",
+            "example-text-editor"
+        ));
+        assert!(!apps_compatible("kitty", ""));
+        assert!(!apps_compatible("org.example.terminal", "Browser"));
+        assert!(apps_identical("org.example.browser", "Browser"));
+        assert!(apps_identical("kitty", "Kitty"));
+        assert!(!apps_identical("org.example.editor", "Editor Preview"));
+        assert!(!apps_identical("kitty", ""));
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Notes", "org.example.editor"),
+            )],
+            vec![atspi(11, 101, "Notes", "Editor Preview", 10)],
+        );
+        assert_eq!(merged[0].pid, None);
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Untitled", "org.example.terminal"),
+            )],
+            vec![atspi(11, 101, "Untitled", "Browser", 10)],
+        );
+        assert_eq!(merged[0].pid, None);
+        // A second window with the title, from an unrelated app, still makes
+        // the title name no single window.
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Doc", "org.ed"),
+            )],
+            vec![
+                atspi(11, 101, "Doc", "ed", 10),
+                atspi(12, 202, "Doc", "Browser", 30),
+            ],
+        );
+        assert_eq!(merged[0].pid, None);
+    }
+
+    #[test]
+    fn a_claimed_window_does_not_make_its_twin_unique() {
+        // "Doc" claims the first org.ed window by title; the second org.ed
+        // window must not then pass as the only one with that app id.
+        let merged = merge_atspi_records(
+            vec![
+                (
+                    u64::from(EXT_ID_NAMESPACE_START),
+                    record("a", "Doc", "org-ed"),
+                ),
+                (
+                    u64::from(EXT_ID_NAMESPACE_START + 1),
+                    record("b", "Untitled", "org.ed"),
+                ),
+            ],
+            vec![
+                atspi(11, 101, "Doc", "org.ed", 10),
+                atspi(12, 202, "Other", "org.ed", 30),
+            ],
+        );
         assert_eq!(merged[0].pid, Some(101));
-        assert_eq!(merged[1].pid, Some(202));
+        assert_eq!(merged[1].pid, None);
+    }
+
+    #[test]
+    fn merge_does_not_guess_between_toplevels_sharing_an_app_id() {
+        // Two toplevels of one app, only one with an accessible window, and
+        // no title to tell them apart by.
+        let merged = merge_atspi_records(
+            vec![
+                (
+                    u64::from(EXT_ID_NAMESPACE_START),
+                    record("a", "Inbox", "org.mail"),
+                ),
+                (
+                    u64::from(EXT_ID_NAMESPACE_START + 1),
+                    record("b", "Compose", "org.mail"),
+                ),
+            ],
+            vec![atspi(11, 101, "Mail", "org.mail", 10)],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!((merged[0].pid, merged[1].pid), (None, None));
+        assert_eq!((merged[2].xid, merged[2].pid), (11, Some(101)));
     }
 
     #[test]
