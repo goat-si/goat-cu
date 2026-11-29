@@ -65,7 +65,15 @@ impl Journal {
             counts: BTreeMap::new(),
         }
     }
+    /// Persist under a shared lock on the journal directory, so a sweep in
+    /// another driver process never reads live journals between this write
+    /// and its own releases.
     fn persist(&self) -> io::Result<()> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        with_dir_lock(dir, false, || self.persist_unlocked())
+    }
+
+    fn persist_unlocked(&self) -> io::Result<()> {
         if self.counts.is_empty() {
             return match fs::remove_file(&self.path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -113,8 +121,36 @@ impl Journal {
         for &input in inputs {
             journal.counts.insert(input, 1);
         }
-        journal.persist()
+        // The sweep that calls this already holds the directory lock.
+        journal.persist_unlocked()
     }
+}
+
+/// Run `f` holding an advisory lock on `dir`: exclusive for a sweep, shared
+/// for a journal write. Writers in several processes do not block each
+/// other; a sweep waits for them and they wait for it.
+fn with_dir_lock<T>(
+    dir: &Path,
+    exclusive: bool,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    let operation = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    // SAFETY: the descriptor is open for the call; closing it releases the lock.
+    if unsafe { libc::flock(lock.as_raw_fd(), operation) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    f()
 }
 
 /// What a sweep did.
@@ -131,6 +167,23 @@ pub(crate) struct SweepOutcome {
 /// that came up since is not released again. An input whose release could
 /// not be posted stays in the journal for the next sweep.
 pub(crate) fn sweep_orphans(
+    dir: &Path,
+    is_live: &dyn Fn(&Owner) -> bool,
+    still_down: &dyn Fn(HeldInput) -> bool,
+    release: &mut dyn FnMut(HeldInput) -> bool,
+) -> SweepOutcome {
+    match with_dir_lock(dir, true, || {
+        Ok(sweep_locked(dir, is_live, still_down, release))
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!(%e, "held input sweep could not lock the journal directory");
+            SweepOutcome::default()
+        }
+    }
+}
+
+fn sweep_locked(
     dir: &Path,
     is_live: &dyn Fn(&Owner) -> bool,
     still_down: &dyn Fn(HeldInput) -> bool,

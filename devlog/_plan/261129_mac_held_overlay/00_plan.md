@@ -150,6 +150,9 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
   applied only when position, visibility and button state were all delivered.
 - A dead driver's journaled input could be released while a live driver holds it: fixed, inputs
   held by live journals are kept and retried later.
+- A live driver could journal the same input between the sweep's snapshot and its release:
+  fixed, journal writes take a shared advisory lock on the directory and the sweep holds it
+  exclusively from snapshot to release.
 
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.
