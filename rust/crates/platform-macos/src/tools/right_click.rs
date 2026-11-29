@@ -293,6 +293,9 @@ impl RightClickTool {
 
     async fn invoke_in(&self, args: Value, space: super::window_points::PointSpace) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let pid = match super::target_pid(&self.state, &args) {
             Ok(v) => v,
             Err(e) => return e,
@@ -350,6 +353,13 @@ impl RightClickTool {
             if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
                 return refusal;
             }
+        }
+        if let Err(refusal) = crate::save_panel::guard_target_action(
+            pid,
+            window_id,
+            crate::save_panel::SavePanelAction::RightClick,
+        ) {
+            return refusal;
         }
 
         // ── AX element path ──────────────────────────────────────────────────
@@ -2534,5 +2544,47 @@ mod wp3c_review_tests {
         assert_eq!(fields["code"], "action_unavailable");
         assert_eq!(fields["effect"], "refused");
         assert_eq!(fields["dispatched"], false);
+    }
+
+    #[tokio::test]
+    async fn right_click_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = RightClickTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 1,
+                "x": 10,
+                "y": 10
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[tokio::test]
+    async fn right_click_refuses_inside_save_panel() {
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel =
+            crate::save_panel::fixture::PanelShown::in_dir("/Users/testuser/Documents", Some("notes.txt"))
+                .install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = RightClickTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "x": 10,
+                "y": 10
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "panel_right_click");
+        assert_eq!(structured["effect_started"], false);
     }
 }

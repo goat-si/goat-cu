@@ -2009,14 +2009,15 @@ impl ClickTool {
             let ax_identifier = element_guard
                 .as_ref()
                 .and_then(|g| crate::save_panel::element_ax_identifier(g.as_ptr()));
-            if let Err(refusal) = crate::save_panel::guard_target_action(
-                pid,
-                window_id,
+            let action = if button_str == "right" {
+                crate::save_panel::SavePanelAction::RightClick
+            } else {
                 crate::save_panel::SavePanelAction::Click {
                     ax_identifier: ax_identifier.as_deref(),
                     is_double_click: count >= 2,
-                },
-            ) {
+                }
+            };
+            if let Err(refusal) = crate::save_panel::guard_target_action(pid, window_id, action) {
                 return refusal;
             }
         }

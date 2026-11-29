@@ -334,30 +334,45 @@ pub unsafe fn copy_visible_character_range_string(
     let loc = usize::try_from(range.location).ok()?;
     let visible_len = usize::try_from(range.length).ok()?;
     let request_len = visible_len.min(max_chars);
-    let clamped_len = CFIndex::try_from(request_len).ok()?;
-    range.location.checked_add(clamped_len)?;
-    let clamped = CFRange {
-        location: range.location,
-        length: clamped_len,
-    };
-    let param = AXValueCreate(kAXValueCFRangeType, (&clamped as *const CFRange).cast());
-    if param.is_null() {
-        return None;
-    }
+    let was_clamped = request_len < visible_len;
 
-    let string_attr = CFStr::new("AXStringForRange");
-    let mut out_value: CFTypeRef = std::ptr::null();
-    let text_err = AXUIElementCopyParameterizedAttributeValue(
-        element,
-        string_attr.as_concrete_TypeRef(),
-        param as CFTypeRef,
-        &mut out_value,
-    );
-    CFRelease(param as CFTypeRef);
-    if text_err != kAXErrorSuccess || out_value.is_null() {
-        return None;
-    }
-    let slice = string_from_cf(out_value);
+    let copy_slice = |len: usize| -> Option<CFTypeRef> {
+        let cf_len = CFIndex::try_from(len).ok()?;
+        range.location.checked_add(cf_len)?;
+        let clamped = CFRange {
+            location: range.location,
+            length: cf_len,
+        };
+        let param = AXValueCreate(kAXValueCFRangeType, (&clamped as *const CFRange).cast());
+        if param.is_null() {
+            return None;
+        }
+        let string_attr = CFStr::new("AXStringForRange");
+        let mut out_value: CFTypeRef = std::ptr::null();
+        let text_err = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            string_attr.as_concrete_TypeRef(),
+            param as CFTypeRef,
+            &mut out_value,
+        );
+        CFRelease(param as CFTypeRef);
+        if text_err != kAXErrorSuccess || out_value.is_null() {
+            None
+        } else {
+            Some(out_value)
+        }
+    };
+
+    // If an AX server rejects a clamped range that splits a UTF-16 surrogate
+    // pair, retry one UTF-16 code unit shorter.
+    let out_value = copy_slice(request_len).or_else(|| {
+        if was_clamped && request_len > 1 {
+            copy_slice(request_len - 1)
+        } else {
+            None
+        }
+    })?;
+    let slice = string_from_cf_clamped(out_value, was_clamped);
     CFRelease(out_value);
     slice
         .filter(|s| !s.is_empty())
@@ -411,6 +426,50 @@ pub(crate) unsafe fn string_from_cf(value: CFTypeRef) -> Option<String> {
         return None;
     }
     Some(CFStr::from_void(value).to_string())
+}
+
+/// Decode a UTF-16 slice, trimming a trailing unpaired high surrogate
+/// (`0xD800..=0xDBFF`) when `was_clamped` is true so clamping a UTF-16
+/// `CFRange` never splits a supplementary-plane surrogate pair.
+fn decode_clamped_utf16(units: &[u16], was_clamped: bool) -> String {
+    let trimmed = if was_clamped
+        && units
+            .last()
+            .is_some_and(|&unit| (0xD800..=0xDBFF).contains(&unit))
+    {
+        &units[..units.len() - 1]
+    } else {
+        units
+    };
+    String::from_utf16_lossy(trimmed)
+}
+
+/// Convert a borrowed `CFString` returned for a (possibly clamped) UTF-16
+/// `CFRange`. When `was_clamped` is true, reads the raw UTF-16 code units via
+/// `CFStringGetCharacters` and drops a trailing unpaired high surrogate before
+/// UTF-8 conversion (avoiding a `core-foundation` panic on split surrogates).
+///
+/// # Safety
+/// `value` must be a live CF object (or null) for the duration of the call.
+pub(crate) unsafe fn string_from_cf_clamped(value: CFTypeRef, was_clamped: bool) -> Option<String> {
+    if value.is_null() || core_foundation::base::CFGetTypeID(value) != CFStr::type_id() {
+        return None;
+    }
+    if !was_clamped {
+        return string_from_cf(value);
+    }
+    let cf_str = value as core_foundation::string::CFStringRef;
+    let len = core_foundation::string::CFStringGetLength(cf_str);
+    if len <= 0 {
+        return Some(String::new());
+    }
+    let mut units = vec![0_u16; len as usize];
+    let range = core_foundation::base::CFRange {
+        location: 0,
+        length: len,
+    };
+    core_foundation::string::CFStringGetCharacters(cf_str, range, units.as_mut_ptr());
+    Some(decode_clamped_utf16(&units, true))
 }
 
 /// Copy the `AXURL` attribute (a `CFURL`) as its absolute URL string.
@@ -2102,5 +2161,56 @@ mod tests {
 
         let native = choose_accessibility_opt_in(|_| kAXErrorNotImplemented, || false, |_| false);
         assert_eq!(native, AccessibilityOptIn::NotNeeded);
+    }
+
+    #[test]
+    fn clamped_visible_range_does_not_split_utf16_surrogate_pair() {
+        use core_foundation::base::kCFAllocatorDefault;
+        use core_foundation::string::CFStringCreateWithCharacters;
+
+        // "ab😀cd" in UTF-16 is ['a', 'b', 0xD83D, 0xDE00, 'c', 'd'].
+        // Clamping to 3 UTF-16 code units leaves a lone trailing high surrogate.
+        let units: [u16; 3] = ['a' as u16, 'b' as u16, 0xD83D];
+        let cf = unsafe {
+            CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(
+                kCFAllocatorDefault,
+                units.as_ptr(),
+                units.len() as CFIndex,
+            ))
+        };
+        let decoded = unsafe { string_from_cf_clamped(cf.as_CFTypeRef(), true) };
+        assert_eq!(
+            decoded.as_deref(),
+            Some("ab"),
+            "clamped UTF-16 slice must drop trailing lone high surrogate cleanly"
+        );
+
+        // Complete surrogate pair at the clamp boundary is preserved intact.
+        let complete: [u16; 3] = ['a' as u16, 0xD83D, 0xDE00];
+        let cf_complete = unsafe {
+            CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(
+                kCFAllocatorDefault,
+                complete.as_ptr(),
+                complete.len() as CFIndex,
+            ))
+        };
+        assert_eq!(
+            unsafe { string_from_cf_clamped(cf_complete.as_CFTypeRef(), true) }.as_deref(),
+            Some("a😀")
+        );
+
+        // A 1-unit clamped slice that is only a lone high surrogate trims to empty without panicking.
+        let lone_only: [u16; 1] = [0xD83D];
+        let cf_lone = unsafe {
+            CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(
+                kCFAllocatorDefault,
+                lone_only.as_ptr(),
+                lone_only.len() as CFIndex,
+            ))
+        };
+        assert_eq!(
+            unsafe { string_from_cf_clamped(cf_lone.as_CFTypeRef(), true) }.as_deref(),
+            Some("")
+        );
     }
 }

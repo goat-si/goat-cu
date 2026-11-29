@@ -74,6 +74,10 @@ impl Journal {
     }
 
     fn persist_unlocked(&self) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
         if self.counts.is_empty() {
             return match fs::remove_file(&self.path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -81,7 +85,7 @@ impl Journal {
             };
         }
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
         let mut tmp = self.path.as_os_str().to_os_string();
         tmp.push(".tmp");
@@ -91,7 +95,19 @@ impl Journal {
             held: self.held(),
         })
         .map_err(io::Error::other)?;
-        fs::write(&tmp, bytes)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        // SAFETY: `file` holds an open descriptor to the verified non-symlink temp file.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.write_all(&bytes)?;
+        drop(file);
         fs::rename(tmp, &self.path)
     }
     pub(crate) fn note_down(&mut self, input: HeldInput) -> io::Result<()> {
@@ -126,6 +142,41 @@ impl Journal {
     }
 }
 
+/// Ensure `dir` exists as a real (non-symlink) directory with `0o700` mode.
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    match fs::DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    // SAFETY: `dir_fd` is an open descriptor to a verified non-symlink directory.
+    if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read a journal file without following symlinks.
+fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Run `f` holding an advisory lock on `dir`: exclusive for a sweep, shared
 /// for a journal write. Writers in several processes do not block each
 /// other; a sweep waits for them and they wait for it.
@@ -135,12 +186,20 @@ fn with_dir_lock<T>(
     f: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     use std::os::fd::AsRawFd;
-    fs::create_dir_all(dir)?;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    ensure_private_dir(dir)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(".lock"))?;
+    // SAFETY: `lock` holds an open descriptor to the verified non-symlink lock file.
+    if unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let operation = if exclusive {
         libc::LOCK_EX
     } else {
@@ -202,7 +261,7 @@ fn sweep_locked(
         })
         .map(|entry| {
             let path = entry.path();
-            let record = fs::read(&path)
+            let record = read_no_follow(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
             (path, record)
@@ -357,6 +416,16 @@ static SWEEP: Mutex<SweepState> = Mutex::new(SweepState {
     last_attempt: None,
 });
 
+/// Whether a journal `owner` is verified live against the current process's
+/// start time. An absent `start_time` on either side cannot prove process
+/// identity (PID reuse), so `(None, None)` never evaluates to `true`.
+fn owner_matches_live_start_time(owner: &Owner, live_start_time: Option<u64>) -> bool {
+    match (owner.start_time, live_start_time) {
+        (Some(recorded), Some(live)) => recorded == live,
+        (None, _) | (_, None) => false,
+    }
+}
+
 /// Release what dead driver processes left held, once per process. Called at
 /// tool registration and again before pointer and key actions until it has
 /// run: while the person is using the hardware it is deferred, because the
@@ -385,7 +454,7 @@ pub(crate) fn sweep_if_pending() {
             // recorded start time.
             &|owner| {
                 crate::process_identity::process_fingerprint(i64::from(owner.pid))
-                    .is_some_and(|f| f.start_time == owner.start_time)
+                    .is_some_and(|f| owner_matches_live_start_time(owner, f.start_time))
             },
             &|input| unsafe {
                 match input {
@@ -541,5 +610,73 @@ mod tests {
         let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
         assert_eq!(record.held, vec![key(1)]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn journal_enforces_private_modes_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (dir, owner) = setup();
+        // Pre-create with permissive mode to verify existing dirs are tightened.
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = dir.join("held-123-4.json");
+        let mut j = Journal::new(path.clone(), owner);
+        j.note_down(key(1)).unwrap();
+
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(dir.join(".lock")).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // A symlink at .tmp must be refused via O_NOFOLLOW instead of writing through it.
+        let decoy = dir.join("decoy.txt");
+        fs::write(&decoy, b"untouched").unwrap();
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::os::unix::fs::symlink(&decoy, &tmp).unwrap();
+        assert!(j.note_down(key(2)).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+        fs::remove_file(&tmp).unwrap();
+
+        // A symlink at .lock must be refused via O_NOFOLLOW.
+        let lock = dir.join(".lock");
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&decoy, &lock).unwrap();
+        assert!(j.note_down(key(3)).is_err());
+        fs::remove_file(&lock).unwrap();
+
+        // A symlinked journal directory itself must be refused via O_NOFOLLOW.
+        let real_dir = std::env::temp_dir().join(format!("held-journal-real-{}", uuid::Uuid::new_v4()));
+        let link_dir = std::env::temp_dir().join(format!("held-journal-link-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let mut linked_journal = Journal::new(link_dir.join("held-999-1.json"), owner);
+        assert!(linked_journal.note_down(key(1)).is_err());
+        fs::remove_file(&link_dir).unwrap();
+        fs::remove_dir_all(&real_dir).unwrap();
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owner_live_check_never_treats_missing_start_time_as_matching() {
+        let missing = Owner {
+            pid: 123,
+            start_time: None,
+        };
+        let recorded = Owner {
+            pid: 123,
+            start_time: Some(42),
+        };
+        assert!(!owner_matches_live_start_time(&missing, None));
+        assert!(!owner_matches_live_start_time(&missing, Some(42)));
+        assert!(!owner_matches_live_start_time(&recorded, None));
+        assert!(!owner_matches_live_start_time(&recorded, Some(43)));
+        assert!(owner_matches_live_start_time(&recorded, Some(42)));
     }
 }

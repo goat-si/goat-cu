@@ -352,6 +352,9 @@ impl Tool for SelectTextTool {
                 "selection must be text, cursor_before or cursor_after",
             );
         }
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let evidence = crate::process_identity::evidence(&args, pid).await;
         let resolved =
             match latency::resolve(|| self.state.snapshots.resolve_for_instance(pid, &args, evidence)) {
@@ -719,5 +722,24 @@ mod u32_outcome_tests {
         assert!(select_text_with(&mut ops, "hello", None, None, None, "text").is_err());
         assert_eq!(ops.values, 1);
         assert_eq!(ops.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn select_text_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = SelectTextTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 1,
+                "element_token": "tok-1",
+                "text": "hello"
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
     }
 }

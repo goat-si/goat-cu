@@ -75,7 +75,10 @@ fn check_reviewed_glob_targets(root: &Path) {
         // Wave 2 re-audit: adds AXVisibleCharacterRange parameterized read,
         // AXObserver FFI bindings, and AXManualAccessibility readback;
         // neither launches workers nor exports mutating dispatch entry points.
-        (root.join("ax/bindings.rs"), 2898396086220064363_u64),
+        // Re-audited after UTF-16 surrogate-safe range clamping in
+        // copy_visible_character_range_string: pure string decoding helper only,
+        // no worker launcher or mutating dispatch entry point added.
+        (root.join("ax/bindings.rs"), 13472916632455729979_u64),
         (
             root.join("../../cua-driver-contract/src/vocabulary.rs"),
             7383688377390068226_u64,

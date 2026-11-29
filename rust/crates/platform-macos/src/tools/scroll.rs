@@ -172,6 +172,9 @@ impl Tool for ScrollTool {
 impl ScrollTool {
     async fn invoke_in(&self, args: Value, space: super::window_points::PointSpace) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -2483,5 +2486,23 @@ mod upstream_wheel_point_tests {
             element_wheel_point([0.0, 50.0, 800.0, 3000.0], None),
             (400.0, 1550.0)
         );
+    }
+
+    #[tokio::test]
+    async fn scroll_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = ScrollTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 1,
+                "direction": "down"
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
     }
 }
