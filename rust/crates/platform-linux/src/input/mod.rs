@@ -3665,9 +3665,10 @@ impl Delivered {
         // send: any press of the code begun later, from anywhere, keeps the
         // journal entry.
         let key = kind == KEY_PRESS_EVENT;
-        let ticket = held_journal::begin_xtest_press(key, detail);
+        let pending = held_journal::begin_xtest_press(key, detail);
+        let ticket = pending.generation();
         let sent = admitted(send)?;
-        held_journal::note_xtest_press(key, detail);
+        pending.sent();
         self.0.push((kind + 1, detail, true, ticket));
         Ok(sent)
     }
@@ -4853,8 +4854,10 @@ mod admission_tests {
                 Ok::<_, x11rb::errors::ConnectionError>(())
             })
             .unwrap();
-        // Older release tickets were already stale when the press went out.
-        assert_eq!(seen_while_sending, delivered.0[0].3);
+        // While the press is going out, a release ticket taken anywhere is
+        // stale (no press generation is 0 once one has begun).
+        assert_eq!(seen_while_sending, 0);
+        assert_eq!(held_journal::release_ticket(true, 206).2, delivered.0[0].3);
         delivered.0.clear();
     }
 
@@ -4868,8 +4871,7 @@ mod admission_tests {
             .unwrap();
         let own = delivered.0[0].3;
         // Another route presses the same key before cleanup runs.
-        held_journal::begin_xtest_press(true, 205);
-        held_journal::note_xtest_press(true, 205);
+        held_journal::begin_xtest_press(true, 205).sent();
         assert_eq!(
             abandoned_tickets(&delivered.0),
             vec![(true, 205, own)],

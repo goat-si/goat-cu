@@ -421,20 +421,19 @@ fn settle(id: usize) -> Vec<crate::input::held_journal::XtestRelease> {
     lock_unsettled().remove(&id).unwrap_or_default()
 }
 
-/// Record an XTest key (`key`) or button edge sent on `conn`: a press
-/// (`release` is `None`) goes to the journal now; a release, with the
-/// ticket taken before it was sent, waits for [`sync`].
+/// Settle the journal for an XTest edge just sent on `conn`: a press
+/// (`pressed`) goes to the journal now; a release, with the ticket taken
+/// before it was sent, waits for [`sync`].
 fn note_edge(
     conn: &RustConnection,
+    pressed: Option<crate::input::held_journal::PendingPress>,
     release: Option<crate::input::held_journal::XtestRelease>,
-    key: bool,
-    code: u8,
 ) {
-    match release {
-        Some(ticket) => queue_release(connection_key(conn), ticket),
-        None => {
-            crate::input::held_journal::note_xtest_press(key, code);
-        }
+    if let Some(pressed) = pressed {
+        pressed.sent();
+    }
+    if let Some(ticket) = release {
+        queue_release(connection_key(conn), ticket);
     }
 }
 
@@ -622,16 +621,14 @@ pub(crate) fn fake_button(
     };
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
     let ticket = (!press).then(|| crate::input::held_journal::release_ticket(false, button));
-    if press {
-        crate::input::held_journal::begin_xtest_press(false, button);
-    }
+    let pressed = press.then(|| crate::input::held_journal::begin_xtest_press(false, button));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    note_edge(conn, ticket, false, button);
+    note_edge(conn, pressed, ticket);
     Ok(())
 }
 
@@ -648,16 +645,14 @@ pub(crate) fn fake_key(
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
     let ticket = (!press).then(|| crate::input::held_journal::release_ticket(true, keycode));
-    if press {
-        crate::input::held_journal::begin_xtest_press(true, keycode);
-    }
+    let pressed = press.then(|| crate::input::held_journal::begin_xtest_press(true, keycode));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    note_edge(conn, ticket, true, keycode);
+    note_edge(conn, pressed, ticket);
     Ok(())
 }
 
