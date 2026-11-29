@@ -17,6 +17,7 @@ pub mod guarded_dispatch;
 pub mod inject;
 pub mod keyboard;
 pub mod mouse;
+pub mod observed_drops;
 pub mod swallow_probe;
 pub mod uipi;
 pub mod window_state_journal;

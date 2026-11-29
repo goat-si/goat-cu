@@ -192,6 +192,7 @@ mod w32_fixture_tests;
 pub mod input {
     pub mod delivery;
     pub mod guarded_dispatch;
+    pub mod observed_drops;
     pub mod swallow_probe;
     #[cfg(test)]
     pub mod uipi;
