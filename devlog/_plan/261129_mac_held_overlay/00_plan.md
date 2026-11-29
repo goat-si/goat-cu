@@ -128,6 +128,19 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
 - Sharing mode reported before the window changed: fixed, the guard applies the mode to the live
   windows on the main thread before returning, and a rebuild reapplies it after publishing.
 
+## Final review dispositions
+
+- Main-thread sync while holding the recording lock: fixed, the count is updated under the lock
+  and the main thread reads it when it applies; no lock is held across the dispatch.
+- Orphan journal removed even when a release could not be posted: fixed, unreleased inputs stay.
+- Bridge recorded state for dropped commands: fixed, visibility and button state count only once
+  delivered, so a dropped command is resent with the next frame.
+- A second recording could start before the first one's switch reached the windows: fixed, every
+  start and stop syncs.
+- One tracked button hid a second held button: fixed, every held button is tracked to its own up.
+- abort() reported success when a release failed: fixed, it returns true only when the worker
+  acknowledged and every release posted.
+
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.
 - Unit tests: journal crash recovery (dead owner swept, live owner kept, refcount, only-held

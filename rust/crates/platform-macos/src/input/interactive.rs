@@ -114,11 +114,11 @@ enum Work {
 }
 
 /// An abort request, shared by a session and its worker, and the worker's
-/// acknowledgement that it ran.
+/// acknowledgement that it ran and whether every release posted.
 #[derive(Default)]
 struct AbortSignal {
     requested: AtomicBool,
-    done: Mutex<bool>,
+    done: Mutex<Option<bool>>,
     finished: Condvar,
 }
 
@@ -131,16 +131,17 @@ impl AbortSignal {
         self.requested.load(Ordering::SeqCst)
     }
 
-    fn acknowledge(&self) {
-        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    fn acknowledge(&self, released: bool) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(released);
         self.finished.notify_all();
     }
 
-    fn wait_acknowledged(&self, deadline: Duration) -> bool {
+    /// The worker's result, or `None` when it did not answer in time.
+    fn wait_acknowledged(&self, deadline: Duration) -> Option<bool> {
         let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         let (done, _) = self
             .finished
-            .wait_timeout_while(done, deadline, |done| !*done)
+            .wait_timeout_while(done, deadline, |done| done.is_none())
             .unwrap_or_else(|e| e.into_inner());
         *done
     }
@@ -208,8 +209,8 @@ impl InteractiveInputSession {
     /// Stop the session ahead of its queue. The worker stops before its next
     /// event, drops the batches still queued, releases every key and button
     /// the session holds, then posts one Escape to cancel a drag or menu in
-    /// progress. Later batches are refused as closed. Returns whether the
-    /// worker finished that within 100 ms.
+    /// progress. Later batches are refused as closed. Returns true only when
+    /// the worker finished that within 100 ms and every release posted.
     pub fn abort(&self) -> bool {
         self.abort.request();
         if let Some(sender) = &self.sender {
@@ -217,7 +218,7 @@ impl InteractiveInputSession {
             // between events.
             let _ = sender.try_send(Work::Abort);
         }
-        self.abort.wait_acknowledged(ABORT_ACK_DEADLINE)
+        self.abort.wait_acknowledged(ABORT_ACK_DEADLINE) == Some(true)
     }
 }
 
@@ -371,20 +372,34 @@ enum Release {
     Escape,
 }
 
-/// The releases for a held button and keys, in order: the button first (it
-/// ends a drag), then the keys, then Escape when asked, so Escape is not
-/// combined with a modifier still down.
-fn release_steps(
-    button: Option<PointerButton>,
-    keys: &BTreeSet<u16>,
-    escape: bool,
-) -> Vec<Release> {
-    button
+/// The releases for held buttons and keys, in order: buttons first (they end
+/// a drag), then the keys, then Escape when asked, so Escape is not combined
+/// with a modifier still down.
+fn release_steps(buttons: &[PointerButton], keys: &BTreeSet<u16>, escape: bool) -> Vec<Release> {
+    buttons
+        .iter()
+        .copied()
         .map(Release::ButtonUp)
-        .into_iter()
         .chain(keys.iter().copied().map(Release::KeyUp))
         .chain(escape.then_some(Release::Escape))
         .collect()
+}
+
+/// Track one button transition in `held`, the buttons pressed and not yet
+/// released. Returns whether the set changed: a repeated down or an up for a
+/// button that is not held changes nothing.
+fn track_button(held: &mut Vec<PointerButton>, button: PointerButton, down: bool) -> bool {
+    match (down, held.iter().position(|b| *b == button)) {
+        (true, None) => {
+            held.push(button);
+            true
+        }
+        (false, Some(index)) => {
+            held.remove(index);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn held_button(button: PointerButton) -> super::held_journal::HeldInput {
@@ -402,12 +417,16 @@ struct NativeInputState {
     config: InteractiveInputConfig,
     source: CGEventSource,
     pressed_button: Option<PointerButton>,
+    /// Every button this session pressed and has not released.
+    held_buttons: Vec<PointerButton>,
     /// Keys this session pressed and has not released.
     held_keys: BTreeSet<u16>,
     /// Last normalized pointer position, where a release lands.
     last_pointer: (f64, f64),
     abort: Arc<AbortSignal>,
     abort_finished: bool,
+    /// Whether every release of the abort posted.
+    abort_released: bool,
     click_group_id: i64,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
@@ -425,10 +444,12 @@ impl NativeInputState {
             config,
             source,
             pressed_button: None,
+            held_buttons: Vec::new(),
             held_keys: BTreeSet::new(),
             last_pointer: (0.5, 0.5),
             abort: Arc::default(),
             abort_finished: false,
+            abort_released: false,
             click_group_id: 1,
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
@@ -483,20 +504,24 @@ impl NativeInputState {
     fn finish_abort(&mut self) {
         if !self.abort_finished {
             self.abort_finished = true;
-            self.release(true);
+            self.abort_released = self.release(true);
         }
-        self.abort.acknowledge();
+        self.abort.acknowledge(self.abort_released);
     }
 
     /// Release every key and button this session still holds.
     fn release_held(&mut self) {
-        self.release(false);
+        if !self.release(false) {
+            tracing::warn!("an interactive session could not release every held input");
+        }
     }
 
-    fn release(&mut self, escape: bool) {
-        let steps = release_steps(self.pressed_button, &self.held_keys, escape);
+    /// Post the releases; false when any failed to post.
+    fn release(&mut self, escape: bool) -> bool {
+        let steps = release_steps(&self.held_buttons, &self.held_keys, escape);
+        let mut released = true;
         for step in steps {
-            let _ = match step {
+            let result = match step {
                 Release::ButtonUp(button) => {
                     let (x, y) = self.last_pointer;
                     self.pointer(PointerPhase::Up, Some(button), x, y, &[])
@@ -504,7 +529,9 @@ impl NativeInputState {
                 Release::KeyUp(code) => self.key_code(code, KeyState::Up, &[], false),
                 Release::Escape => self.tap_escape(),
             };
+            released &= result.is_ok();
         }
+        released
     }
 
     fn tap_escape(&self) -> Result<()> {
@@ -646,7 +673,7 @@ impl NativeInputState {
         if phase == PointerPhase::Down {
             self.pressed_button = Some(effective_button);
             self.click_group_id = self.click_group_id.wrapping_add(1).max(1);
-            if journal {
+            if track_button(&mut self.held_buttons, effective_button, true) && journal {
                 super::held_journal::note_down(held_button(effective_button));
             }
         }
@@ -657,11 +684,11 @@ impl NativeInputState {
             matches!(phase, PointerPhase::Down | PointerPhase::Up),
         );
         if releases {
-            if let Some(held) = self.pressed_button.take() {
-                if journal {
-                    super::held_journal::note_up(held_button(held));
-                }
+            if track_button(&mut self.held_buttons, effective_button, false) && journal {
+                super::held_journal::note_up(held_button(effective_button));
             }
+            // A button still held keeps dragging.
+            self.pressed_button = self.held_buttons.last().copied();
         }
         Ok(())
     }
@@ -987,9 +1014,10 @@ mod tests {
     fn an_abort_releases_the_button_then_keys_then_taps_escape() {
         let keys = BTreeSet::from([56, 0]);
         assert_eq!(
-            release_steps(Some(PointerButton::Left), &keys, true),
+            release_steps(&[PointerButton::Left, PointerButton::Right], &keys, true),
             [
                 Release::ButtonUp(PointerButton::Left),
+                Release::ButtonUp(PointerButton::Right),
                 Release::KeyUp(0),
                 Release::KeyUp(56),
                 Release::Escape,
@@ -997,18 +1025,37 @@ mod tests {
         );
         // Closing a session releases without Escape.
         assert_eq!(
-            release_steps(None, &keys, false),
+            release_steps(&[], &keys, false),
             [Release::KeyUp(0), Release::KeyUp(56)]
         );
-        assert!(release_steps(None, &BTreeSet::new(), false).is_empty());
+        assert!(release_steps(&[], &BTreeSet::new(), false).is_empty());
+    }
+
+    /// A second button does not hide the first, and an up for a button that
+    /// is not held releases nothing.
+    #[test]
+    fn every_held_button_is_tracked_until_its_own_up() {
+        let mut held = Vec::new();
+        assert!(track_button(&mut held, PointerButton::Left, true));
+        assert!(track_button(&mut held, PointerButton::Right, true));
+        assert!(
+            !track_button(&mut held, PointerButton::Right, true),
+            "repeat"
+        );
+        assert!(track_button(&mut held, PointerButton::Right, false));
+        assert_eq!(held, [PointerButton::Left]);
+        assert!(!track_button(&mut held, PointerButton::Middle, false));
+        assert_eq!(held, [PointerButton::Left]);
     }
 
     #[test]
     fn an_abort_waits_for_the_worker_only_until_the_deadline() {
         let signal = AbortSignal::default();
-        assert!(!signal.wait_acknowledged(Duration::ZERO));
-        signal.acknowledge();
-        assert!(signal.wait_acknowledged(Duration::ZERO));
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), None);
+        signal.acknowledge(false);
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), Some(false));
+        signal.acknowledge(true);
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), Some(true));
     }
 
     #[test]

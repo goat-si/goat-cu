@@ -65,25 +65,27 @@ impl MonotonicCursorGate {
     }
 }
 
-/// Where the bridge sends overlay commands.
+/// Where the bridge sends overlay commands. `send` returns whether the
+/// command was delivered; a lossy queue may drop it.
 pub trait CursorCommandSink {
-    fn send(&self, key: &str, cmd: OverlayCommand);
+    fn send(&self, key: &str, cmd: OverlayCommand) -> bool;
 }
 
 /// The macOS overlay.
 pub struct OverlaySink;
 
 impl CursorCommandSink for OverlaySink {
-    fn send(&self, key: &str, cmd: OverlayCommand) {
-        crate::cursor::overlay::send_command(key.to_owned(), cmd);
+    fn send(&self, key: &str, cmd: OverlayCommand) -> bool {
+        crate::cursor::overlay::send_required(key.to_owned(), cmd)
     }
 }
 
 #[derive(Debug, Default)]
 struct BridgeState {
     gate: MonotonicCursorGate,
-    /// Last applied (visible, pressed) per host-driven cursor.
-    applied: HashMap<String, (bool, bool)>,
+    /// Last delivered visibility and button state per host-driven cursor;
+    /// `None` for a field whose command has not been delivered yet.
+    applied: HashMap<String, (Option<bool>, Option<bool>)>,
 }
 
 /// Applies admitted host frames to the overlay.
@@ -105,8 +107,9 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
     }
 
     /// Apply `frame` if it is the newest for its cursor. The cursor snaps to
-    /// the frame's position; visibility and the held button change only when
-    /// they differ from the last frame. Returns whether the frame was applied.
+    /// the frame's position; visibility and the held button are sent when
+    /// they differ from what was last delivered, so a dropped command is sent
+    /// again with the next frame. Returns whether the frame was admitted.
     pub fn apply(&self, frame: HostCursorFrame) -> bool {
         // One lock across admission and sending keeps frames of one cursor
         // in order even when two threads apply at once.
@@ -114,12 +117,17 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
         if !state.gate.admit(&frame) {
             return false;
         }
-        let previous = state
+        let (mut visible, mut pressed) = state
             .applied
-            .insert(frame.key.clone(), (frame.visible, frame.pressed));
-        if previous.is_none_or(|(visible, _)| visible != frame.visible) {
-            self.sink
-                .send(&frame.key, OverlayCommand::SetEnabled(frame.visible));
+            .get(&frame.key)
+            .copied()
+            .unwrap_or((None, None));
+        if visible != Some(frame.visible)
+            && self
+                .sink
+                .send(&frame.key, OverlayCommand::SetEnabled(frame.visible))
+        {
+            visible = Some(frame.visible);
         }
         if frame.visible {
             self.sink.send(
@@ -131,10 +139,14 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
                 },
             );
         }
-        if previous.is_none_or(|(_, pressed)| pressed != frame.pressed) {
-            self.sink
-                .send(&frame.key, OverlayCommand::SetPressed(frame.pressed));
+        if pressed != Some(frame.pressed)
+            && self
+                .sink
+                .send(&frame.key, OverlayCommand::SetPressed(frame.pressed))
+        {
+            pressed = Some(frame.pressed);
         }
+        state.applied.insert(frame.key.clone(), (visible, pressed));
         true
     }
 
@@ -167,11 +179,21 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Recorded(Mutex<Vec<(String, OverlayCommand)>>);
+    struct Recorded {
+        sent: Mutex<Vec<(String, OverlayCommand)>>,
+        /// Commands to drop before delivering again.
+        drop_next: Mutex<usize>,
+    }
 
     impl CursorCommandSink for Recorded {
-        fn send(&self, key: &str, cmd: OverlayCommand) {
-            self.0.lock().unwrap().push((key.to_owned(), cmd));
+        fn send(&self, key: &str, cmd: OverlayCommand) -> bool {
+            let mut drop_next = self.drop_next.lock().unwrap();
+            if *drop_next > 0 {
+                *drop_next -= 1;
+                return false;
+            }
+            self.sent.lock().unwrap().push((key.to_owned(), cmd));
+            true
         }
     }
 
@@ -188,7 +210,7 @@ mod tests {
     }
 
     fn take(bridge: &HostCursorBridge<Recorded>) -> Vec<OverlayCommand> {
-        std::mem::take(&mut *bridge.sink.0.lock().unwrap())
+        std::mem::take(&mut *bridge.sink.sent.lock().unwrap())
             .into_iter()
             .map(|(_, cmd)| cmd)
             .collect()

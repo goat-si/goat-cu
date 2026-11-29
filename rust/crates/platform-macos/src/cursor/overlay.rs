@@ -193,19 +193,17 @@ pub struct RecordingShareGuard(());
 
 /// Start sharing the overlay with captures for one recording.
 pub fn share_for_recording() -> RecordingShareGuard {
-    let switched = recording_share_transition(&mut recording_shares(), true).is_some();
-    if switched {
-        sync_sharing_mode();
-    }
+    recording_share_transition(&mut recording_shares(), true);
+    // Every start syncs, not only the first: a second recording must not
+    // start before the first one's switch reached the windows.
+    sync_sharing_mode();
     RecordingShareGuard(())
 }
 
 impl Drop for RecordingShareGuard {
     fn drop(&mut self) {
-        let switched = recording_share_transition(&mut recording_shares(), false).is_some();
-        if switched {
-            sync_sharing_mode();
-        }
+        recording_share_transition(&mut recording_shares(), false);
+        sync_sharing_mode();
     }
 }
 
