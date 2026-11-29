@@ -281,12 +281,22 @@ fn merge_atspi_records(
 ) -> Vec<WindowInfo> {
     let mut claimed = vec![false; atspi.len()];
     let mut out = Vec::with_capacity(native.len() + atspi.len());
+    let native_titles: HashMap<String, usize> =
+        native
+            .iter()
+            .fold(HashMap::new(), |mut counts, (_, record)| {
+                *counts.entry(record.title.clone()).or_default() += 1;
+                counts
+            });
 
     for (id, record) in native {
-        let exact_title = atspi.iter().enumerate().find_map(|(index, window)| {
-            (!claimed[index] && !record.title.is_empty() && window.title == record.title)
-                .then_some(index)
-        });
+        // A title names one window only when no other toplevel and no other
+        // accessible window has it: a guess would give a window another
+        // process's pid and geometry.
+        let exact_title = (!record.title.is_empty()
+            && native_titles.get(&record.title) == Some(&1))
+        .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
+        .flatten();
         let matching_atspi = exact_title.or_else(|| {
             unique_match(&atspi, &claimed, |window| {
                 !record.app_id.is_empty() && window.app_name == record.app_id
@@ -482,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_pairs_repeated_exact_titles_one_to_one() {
+    fn merge_does_not_guess_between_repeated_titles() {
         let merged = merge_atspi_records(
             vec![
                 (
@@ -499,9 +509,25 @@ mod tests {
                 atspi(12, 202, "Document", "second", 30),
             ],
         );
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].pid, Some(101));
-        assert_eq!(merged[1].pid, Some(202));
+        // Neither toplevel can be told apart, so neither borrows a pid; the
+        // accessible windows stay listed under their own ids and pids.
+        assert_eq!(merged.len(), 4);
+        assert_eq!((merged[0].pid, merged[1].pid), (None, None));
+        assert_eq!((merged[2].xid, merged[2].pid), (11, Some(101)));
+        assert_eq!((merged[3].xid, merged[3].pid), (12, Some(202)));
+
+        // One toplevel, two accessible windows with its title.
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Document", ""),
+            )],
+            vec![
+                atspi(11, 101, "Document", "first", 10),
+                atspi(12, 202, "Document", "second", 30),
+            ],
+        );
+        assert_eq!(merged[0].pid, None);
     }
 
     #[test]

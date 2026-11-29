@@ -868,9 +868,26 @@ mod live {
         }
         // The named window first, then the likely choosers.
         candidates.sort_by_key(|(xid, _, strong, _)| (Some(*xid) != window_id, !*strong));
+        decide_candidates(
+            candidates
+                .into_iter()
+                .map(|(xid, signals, _, counts)| (xid, signals, counts))
+                .collect(),
+            |xid| walk(pid, xid),
+        )
+    }
+
+    /// Walk at most [`MAX_CANDIDATES`] of `candidates` (id, signals, whether
+    /// an unfinished walk leaves the question open), in order. An eligible
+    /// window left unwalked leaves the question open too.
+    pub(super) fn decide_candidates(
+        candidates: Vec<(u64, WindowSignals, bool)>,
+        mut walk: impl FnMut(u64) -> Option<(Vec<ChooserNode>, bool)>,
+    ) -> Discovery {
+        let unwalked = candidates.get(MAX_CANDIDATES).map(|(xid, _, _)| *xid);
         let mut inconclusive = None;
-        for (xid, signals, _, counts) in candidates.into_iter().take(MAX_CANDIDATES) {
-            let walked = walk(pid, xid);
+        for (xid, signals, counts) in candidates.into_iter().take(MAX_CANDIDATES) {
+            let walked = walk(xid);
             let complete = walked.as_ref().is_some_and(|(_, complete)| *complete);
             let nodes = walked.map(|(nodes, _)| nodes).unwrap_or_default();
             if let Some(state) = read_chooser(&nodes, &signals) {
@@ -879,6 +896,9 @@ mod live {
             if walk_left_open(counts, complete) {
                 inconclusive.get_or_insert(xid);
             }
+        }
+        if let Some(xid) = unwalked {
+            inconclusive.get_or_insert(xid);
         }
         inconclusive.map_or(Discovery::Absent, Discovery::Inconclusive)
     }
@@ -1758,6 +1778,27 @@ mod review_round_four_tests {
         // Ext toplevels without AT-SPI geometry report no size.
         assert_eq!(main_window(&[(1, 0, 0), (2, 0, 0)]), None);
         assert_eq!(main_window(&[(1, 800, 600), (2, 0, 0)]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eligible_windows_past_the_walk_limit_leave_the_search_open() {
+        use live::{decide_candidates, Discovery};
+        let candidates = |n: u64| -> Vec<(u64, WindowSignals, bool)> {
+            (1..=n)
+                .map(|xid| (xid, WindowSignals::default(), false))
+                .collect()
+        };
+        let mut walked = Vec::new();
+        // Every walk finishes and finds no chooser.
+        let found = decide_candidates(candidates(5), |xid| {
+            walked.push(xid);
+            Some((Vec::new(), true))
+        });
+        assert!(matches!(found, Discovery::Inconclusive(5)));
+        assert_eq!(walked, vec![1, 2, 3, 4]);
+        let found = decide_candidates(candidates(4), |_| Some((Vec::new(), true)));
+        assert!(matches!(found, Discovery::Absent));
     }
 
     #[test]
