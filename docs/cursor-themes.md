@@ -34,7 +34,8 @@ soon as activity settles. A cursor that parked while the float was off stays
 upright when it is turned back on, until its next move or action.
 
 A soft halo sits behind the arrow body: a round glow about 28 pt across in the
-cursor's own color (the session color, or a custom theme's accent), about 11%
+cursor's own color (the session color, or a custom theme's most colorful
+artwork color; grayscale artwork uses its most opaque fill or stroke), about 11%
 opaque at the centre and fading to nothing at its edge. It moves, floats and
 turns with the arrow and has no click effect. Turn it off with
 `cua-driver config set cursor.halo off`.
@@ -70,6 +71,12 @@ press keys, scroll, drag, open a menu), it stays the plain arrow, and custom
 themes paint only their `idle` animation. The old `cursor.marks` setting is
 retired: it is still accepted so existing configs and callers keep working,
 but it does nothing.
+
+On the macOS, Windows, X11, and Wayland overlays, a custom theme's idle loop
+parks on its `still_frame` after the same resting window as the built-in
+float, stopping frame redraws until activity, a re-show, or a theme change.
+As with the built-in float, resting animation is disabled when idle hide is
+off or reduced motion is on.
 
 The badge below the pointer follows the `cursor.badges` setting, which applies
 to every cursor at once:
@@ -276,7 +283,8 @@ unbounded archives, and other unsupported Lottie features are rejected.
 }
 ```
 
-The `still_frame` is used when reduced motion is active. Use a reverse-DNS
+The `still_frame` is used when reduced motion is active or a custom idle loop
+parks. Use a reverse-DNS
 theme ID. Profile v2 does not compile dotLottie color/theme variants; publish a
 visually distinct variant under a separate theme ID.
 

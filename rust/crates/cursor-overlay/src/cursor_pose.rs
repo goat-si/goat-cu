@@ -567,6 +567,19 @@ mod tests {
     }
 
     #[test]
+    fn grayscale_custom_theme_halo_uses_artwork_colour() {
+        let theme =
+            crate::theme_artifact::decode_theme(include_bytes!("../assets/goat.default.cua-theme"))
+                .unwrap();
+        assert_eq!(halo_rgb(Some(&theme), "agent-1"), [13, 13, 13]);
+        let [r, g, b, _] = crate::session_fill_rgba("agent-1");
+        assert_eq!(
+            halo_rgb(Some(&crate::embedded_default_theme()), "agent-1"),
+            [r, g, b]
+        );
+    }
+
+    #[test]
     fn the_halo_peaks_at_eleven_percent_and_fades_to_nothing_at_its_edge() {
         let mut pm = tiny_skia::Pixmap::new(64, 64).unwrap();
         paint_halo(&mut pm, 32.0, 32.0, 28.0, [94, 192, 232], HALO_PEAK_ALPHA);
