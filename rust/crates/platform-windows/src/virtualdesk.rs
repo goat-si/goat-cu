@@ -21,6 +21,56 @@
 //! `from_virtualdesk_absolute` must recover the input screen pixel within ±1
 //! (rounding only — never sign-flip, never land on a different monitor).
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualDesktop {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl VirtualDesktop {
+    pub fn from_metrics(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    pub fn contains(&self, sx: i32, sy: i32) -> bool {
+        let x = i64::from(sx) - i64::from(self.x);
+        let y = i64::from(sy) - i64::from(self.y);
+        x >= 0 && y >= 0 && x < i64::from(self.width) && y < i64::from(self.height)
+    }
+}
+
+pub fn physical_to_virtual_desktop_abs(
+    sx: i32,
+    sy: i32,
+    desk: VirtualDesktop,
+) -> Option<(i32, i32)> {
+    desk.contains(sx, sy)
+        .then(|| to_virtualdesk_absolute(sx, sy, desk.x, desk.y, desk.width, desk.height))
+}
+
+#[cfg(target_os = "windows")]
+pub fn current() -> Option<VirtualDesktop> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        VirtualDesktop::from_metrics(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
 /// Convert a screen-space pixel `(sx, sy)` to the `MOUSEEVENTF_VIRTUALDESK`
 /// normalized absolute coordinate `(dx, dy)` for `MOUSEINPUT`.
 ///
@@ -101,6 +151,48 @@ pub fn from_virtualdesk_absolute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_desktop_corners_round_trip_and_reject_outside() {
+        for (_, x, y, w, h, points) in layouts() {
+            let desk = VirtualDesktop::from_metrics(x, y, w, h).unwrap();
+            for (sx, sy, expected) in [
+                (x, y, (0, 0)),
+                (x + w - 1, y, (65535, 0)),
+                (x, y + h - 1, (0, 65535)),
+                (x + w - 1, y + h - 1, (65535, 65535)),
+            ] {
+                assert_eq!(
+                    physical_to_virtual_desktop_abs(sx, sy, desk),
+                    Some(expected)
+                );
+            }
+            for (sx, sy) in [
+                (x - 1, y),
+                (x + w, y),
+                (x, y - 1),
+                (x, y + h),
+                (i32::MIN, i32::MAX),
+                (i32::MAX, i32::MIN),
+            ] {
+                assert_eq!(physical_to_virtual_desktop_abs(sx, sy, desk), None);
+            }
+            for (sx, sy) in points {
+                let (dx, dy) = physical_to_virtual_desktop_abs(sx, sy, desk).unwrap();
+                let (rx, ry) = from_virtualdesk_absolute(dx, dy, x, y, w, h);
+                assert!((rx - sx).abs() <= 1 && (ry - sy).abs() <= 1);
+            }
+        }
+        for (w, h) in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
+            assert!(VirtualDesktop::from_metrics(0, 0, w, h).is_none());
+        }
+        let desk = VirtualDesktop::from_metrics(i32::MAX, i32::MIN, i32::MAX, i32::MAX).unwrap();
+        assert!(desk.contains(i32::MAX, i32::MIN));
+        assert_eq!(
+            physical_to_virtual_desktop_abs(i32::MIN, i32::MAX, desk),
+            None
+        );
+    }
 
     /// (label, virt_x, virt_y, virt_w, virt_h, sample points).
     type Layout = (&'static str, i32, i32, i32, i32, Vec<(i32, i32)>);

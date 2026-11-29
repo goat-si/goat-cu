@@ -16,12 +16,14 @@ use windows::core::Interface as _;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
     overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, reveal_uncertain_result,
-    screenshot_scale,
-    winui3_background_gesture, ToolState,
+    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort,
+    reveal_uncertain_result, screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::input_refusal::refusal_from_error(&error) {
+        return refusal;
+    }
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
     ToolResult::error(format!("Capture-bound click refused: {error}")).with_structured(json!({
         "code": code,
@@ -302,7 +304,11 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
     let refuse = || basis_refusal("stale_basis", "unknown_snapshot", None, None);
     let hwnd = args.get("window_id").and_then(Value::as_u64).or_else(|| {
         let (id, _) = cua_driver_core::window_basis::parse_basis_id(snapshot_id)?;
-        state.snapshots.window_for_snapshot(pid, id, args.get("_session_id").and_then(Value::as_str))
+        state.snapshots.window_for_snapshot(
+            pid,
+            id,
+            args.get("_session_id").and_then(Value::as_str),
+        )
     });
     let Some(hwnd) = hwnd else {
         return Some(refuse());
@@ -362,6 +368,19 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
         ));
     }
     let button = button.to_owned();
+    // The exact point is known here, so the file-dialog Cancel exemption can
+    // use it.
+    if let Err(refusal) = crate::input_preflight::check(
+        args,
+        hwnd,
+        &crate::save_panel::DialogInput::Click {
+            screen_point: Some((sx32, sy32)),
+            automation_id: None,
+            double: count >= 2,
+        },
+    ) {
+        return Some(refusal);
+    }
     crate::recording_hooks::capture_dispatch_click_target(hwnd, pid as u32, sx32, sy32);
     let cursor_key = resolve_cursor_key(args);
     pin_overlay_above(&cursor_key, hwnd);
@@ -387,9 +406,9 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
                 let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_guarded(hwnd, sx32, sy32, count, &button, &refs, guard)
             }
-            Transport::Background => Ok(crate::input::post_click_guarded(
-                hwnd, sx32, sy32, count, &button, guard,
-            )),
+            Transport::Background => {
+                crate::input::post_click_guarded(hwnd, sx32, sy32, count, &button, guard)
+            }
             Transport::Unavailable => unreachable!(),
         };
         (result, snapshot_id, mode)
@@ -412,9 +431,13 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
                 ToolResult::text("Basis click sent.").with_structured(value)
             }
         }
-        Ok((Err(error), _, _)) => ToolResult::error(error.to_string()).with_structured(
-            json!({"code":"dispatch_failed","effect":"refused","nothing_sent":true}),
-        ),
+        Ok((Err(error), _, _)) => {
+            crate::input_refusal::refusal_from_error(&error).unwrap_or_else(|| {
+                ToolResult::error(error.to_string()).with_structured(
+                    json!({"code":"dispatch_failed","effect":"refused","nothing_sent":true}),
+                )
+            })
+        }
         Err(error) => ToolResult::error(error.to_string())
             .with_structured(json!({"code":"uncertain","effect":"uncertain"})),
     })
@@ -592,6 +615,17 @@ impl Tool for ClickTool {
                 }
             };
             let hwnd_u = root.0 as u64;
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd_u,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: Some((sx, sy)),
+                    automation_id: None,
+                    double: count >= 2,
+                },
+            ) {
+                return refusal;
+            }
 
             // Animate the agent cursor to the screen point, then click.
             overlay_glide_to(&cursor_key, sx as f64, sy as f64).await;
@@ -632,7 +666,7 @@ impl Tool for ClickTool {
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => crate::input_refusal::error_result(&e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -772,6 +806,20 @@ impl Tool for ClickTool {
         };
 
         if let Some(idx) = elem_idx {
+            // The element's center stands in for the click point: a Cancel
+            // button resolves by its control id there, anything else is
+            // checked against the dialog's destination.
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: admitted.as_ref().map(|element| element.center),
+                    automation_id: None,
+                    double: count >= 2,
+                },
+            ) {
+                return refusal;
+            }
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
             // For MSAA elements, route by role:
             //   - `action:"expand"` on BUTTONDROPDOWN → SendInput at the
@@ -892,7 +940,7 @@ impl Tool for ClickTool {
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1094,7 +1142,7 @@ impl Tool for ClickTool {
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1163,7 +1211,7 @@ impl Tool for ClickTool {
                         ActionTransport::WindowsPostMessage,
                         vec![],
                     ),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    Ok(Err(error)) => crate::input_refusal::error_result(&error),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -1348,7 +1396,7 @@ impl Tool for ClickTool {
                     EventKind::MouseClick,
                     &error,
                 ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Err(error)) => crate::input_refusal::error_result(&error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             }
         } else if let (Some(mut px), Some(mut py)) = (x, y) {
@@ -1385,6 +1433,17 @@ impl Tool for ClickTool {
             // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: Some((sx_i, sy_i)),
+                    automation_id: None,
+                    double: count >= 2,
+                },
+            ) {
+                return refusal;
+            }
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
             crate::overlay::send_command(
@@ -1453,7 +1512,7 @@ impl Tool for ClickTool {
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                     }
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1495,7 +1554,7 @@ impl Tool for ClickTool {
                         "verified": false,
                         "effect": "unverifiable"
                     })),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    Ok(Err(error)) => crate::input_refusal::error_result(&error),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -1601,7 +1660,7 @@ impl Tool for ClickTool {
                     };
                     posted_pixel_click_result(pid, click_word)
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => crate::input_refusal::error_result(&e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
         } else {

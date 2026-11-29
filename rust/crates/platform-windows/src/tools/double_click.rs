@@ -139,6 +139,18 @@ impl Tool for DoubleClickTool {
                 }
             };
             let recorded_center = (cx, cy);
+            // Before scrolling the element into view: scrolling is input too.
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: Some(recorded_center),
+                    automation_id: None,
+                    double: true,
+                },
+            ) {
+                return refusal;
+            }
             let (cx, cy) = match resolve_onscreen_point_with_scroll(
                 &admitted,
                 hwnd,
@@ -239,7 +251,7 @@ impl Tool for DoubleClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -264,7 +276,7 @@ impl Tool for DoubleClickTool {
             .await;
             match result {
                 Ok(Ok(msg)) => ToolResult::text(msg),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => crate::input_refusal::error_result(&e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
         } else if let (Some(mut px), Some(mut py)) = (x, y) {
@@ -293,6 +305,17 @@ impl Tool for DoubleClickTool {
             // `bitmap_to_screen` doc for why ClientToScreen is wrong).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: Some((sx_i, sy_i)),
+                    automation_id: None,
+                    double: true,
+                },
+            ) {
+                return refusal;
+            }
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
             crate::overlay::send_command(
@@ -360,7 +383,7 @@ impl Tool for DoubleClickTool {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -385,7 +408,7 @@ impl Tool for DoubleClickTool {
                     ToolResult::text(format!(
                         "✅ Posted double-click to pid {pid} at window-pixel ({xi}, {yi}) → screen-point ({sx_i}, {sy_i})."))
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => crate::input_refusal::error_result(&e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
         } else {

@@ -187,7 +187,21 @@ pub mod input;
 pub mod input {
     pub mod delivery;
     pub mod guarded_dispatch;
+    #[cfg(test)]
+    pub mod uipi;
 }
+
+// Typed refusals for input stopped before anything is sent, and the checks
+// that produce them. The decisions are cfg-independent so their unit tests
+// run on any host; the Win32 probes inside are Windows-only.
+#[cfg(target_os = "windows")]
+mod input_preflight;
+#[cfg(any(target_os = "windows", test))]
+pub mod input_refusal;
+#[cfg(any(target_os = "windows", test))]
+mod save_panel;
+#[cfg(any(target_os = "windows", test))]
+mod security_prompt;
 
 #[cfg(any(target_os = "windows", test))]
 pub mod capture;

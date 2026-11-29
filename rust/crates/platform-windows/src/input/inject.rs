@@ -791,10 +791,7 @@ pub fn inject_click_screen(
             bail!("inject_click_screen: invalid or stale target HWND");
         }
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        // Higher-integrity target: injection into its queue is blocked too.
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(target)?;
 
     let barrel = match button {
         "left" => false,
@@ -1453,9 +1450,7 @@ pub fn inject_drag_screen(
             bail!("inject_drag_screen: invalid or stale target HWND");
         }
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(target)?;
     let barrel = match button {
         "left" => false,
         "right" => true,

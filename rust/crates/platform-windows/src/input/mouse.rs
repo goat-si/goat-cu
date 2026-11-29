@@ -150,12 +150,12 @@ pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Resu
         count,
         button,
         || Ok(()),
-    ))
+    )?)
 }
 
 /// Post a click at screen coordinates.
 pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
-    legacy_guarded_result(post_click_guarded(root, sx, sy, count, button, || Ok(())))
+    legacy_guarded_result(post_click_guarded(root, sx, sy, count, button, || Ok(()))?)
 }
 
 use crate::input::guarded_dispatch::{run_guarded, GuardedResult, InputSink};
@@ -196,6 +196,7 @@ struct PostedClick<'a> {
     noact: Option<crate::input::NoActivateGuard>,
     suspended: Option<SuspendedThread>,
     error: Option<String>,
+    refusal: Option<crate::input_refusal::InputRefused>,
     /// Post to `target` at `client` as given instead of resolving the
     /// deepest child of `root` at `screen`.
     exact: bool,
@@ -205,8 +206,8 @@ impl InputSink for PostedClick<'_> {
         if !self.exact {
             (self.target, self.client) = deepest_child(self.root, self.screen);
         }
-        if let Some(error) = crate::input::post_message_blocked_by_uipi(self.target.0 as u64) {
-            self.error = Some(error);
+        if let Err(error) = crate::input::uipi::preflight_target(self.target.0 as u64) {
+            self.refusal = Some(error);
             return vec![];
         }
         (self.down, self.double, self.up, self.flag) = match self.button {
@@ -249,6 +250,9 @@ impl InputSink for PostedClick<'_> {
         index: usize,
     ) -> std::result::Result<(), crate::input::guarded_dispatch::SendFailure> {
         (|| -> std::result::Result<(), String> {
+            if let Some(refusal) = &self.refusal {
+                return Err(refusal.to_string());
+            }
             if let Some(error) = self.error.take() {
                 return Err(error);
             }
@@ -330,7 +334,7 @@ pub fn post_click_guarded(
     count: usize,
     button: &str,
     guard: impl FnOnce() -> std::result::Result<(), BasisRefusal>,
-) -> GuardedResult {
+) -> Result<GuardedResult> {
     let sink = PostedClick {
         root: HWND(root as *mut _),
         screen: POINT { x: sx, y: sy },
@@ -347,6 +351,7 @@ pub fn post_click_guarded(
         noact: None,
         suspended: None,
         error: None,
+        refusal: None,
         exact: false,
     };
     post_click_with(sink, count, guard)
@@ -372,17 +377,32 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
         noact: None,
         suspended: None,
         error: None,
+        refusal: None,
         exact: true,
     };
-    legacy_guarded_result(post_click_with(sink, count, || Ok(())))
+    legacy_guarded_result(post_click_with(sink, count, || Ok(()))?)
 }
 
 fn post_click_with(
     mut sink: PostedClick<'_>,
     count: usize,
     guard: impl FnOnce() -> std::result::Result<(), BasisRefusal>,
-) -> GuardedResult {
+) -> Result<GuardedResult> {
     let mut result = run_guarded(&mut sink, count.saturating_mul(3), guard);
+    if let GuardedResult::Sent { outcome } = &result {
+        if outcome.events_sent == 0 {
+            if let Some(mut refusal) = sink.refusal.take() {
+                if outcome.cleanup_results.iter().any(|entry| {
+                    entry
+                        .get("error")
+                        .is_some_and(|error| error.as_str() != Some(refusal.message.as_str()))
+                }) {
+                    refusal = refusal.with("cleanup_results", json!(outcome.cleanup_results));
+                }
+                return Err(anyhow::Error::new(refusal));
+            }
+        }
+    }
     if let GuardedResult::Sent { outcome } = &mut result {
         if outcome.effect == DispatchEffect::Unverifiable {
             if let Some(error) = sink.error.take() {
@@ -400,7 +420,7 @@ fn post_click_with(
             sink.restore();
         }
     }
-    result
+    Ok(result)
 }
 
 /// Post a press-drag-release gesture via PostMessage.
@@ -487,9 +507,7 @@ pub fn post_drag_screen(
     unsafe {
         let _ = ScreenToClient(target, &mut c_to);
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
-        anyhow::bail!(msg);
-    }
+    crate::input::uipi::preflight_target(target.0 as u64)?;
     let (down_msg, up_msg, mk_flag) = match button {
         "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
         "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
@@ -811,12 +829,7 @@ fn send_click_guarded_impl(
     if target.0.is_null() {
         bail!("invalid target hwnd");
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
-        // Same UIPI defense as PostMessage path — SendInput from non-UIAccess
-        // would fail just as silently as PostMessage when target is at higher
-        // integrity. Surface the diagnostic early.
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(target.0 as u64)?;
 
     let (down_flag, up_flag) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -834,20 +847,9 @@ fn send_click_guarded_impl(
     // Math lives in `crate::virtualdesk` so it can be unit-tested cross-platform
     // (no Win32 runtime required) — see issue #1979 for the negative-offset
     // multi-monitor case the tests there pin down.
-    let (vd_x, vd_y) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-        )
-    };
-    let (vd_w, vd_h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-        )
-    };
-    let (norm_x, norm_y) =
-        crate::virtualdesk::to_virtualdesk_absolute(sx, sy, vd_x, vd_y, vd_w, vd_h);
+    // A point outside every monitor would be clamped onto the desktop edge,
+    // i.e. clicked somewhere else: refuse it instead.
+    let (norm_x, norm_y) = virtual_desktop_point(sx, sy)?;
 
     let move_input = INPUT {
         r#type: INPUT_MOUSE,
@@ -908,6 +910,7 @@ fn send_click_guarded_impl(
         noactivate: None,
         foreground_target: None,
         error: None,
+        refusal: None,
         batch_remaining: 0,
         batch_failed: false,
         activated: false,
@@ -917,6 +920,28 @@ fn send_click_guarded_impl(
     // One pointer move, then the modifier downs, then move/down/up per click.
     let planned = 1 + sink.downs.len() + sink.count * 3;
     let mut result = run_guarded(&mut sink, planned, guard);
+    if let GuardedResult::Sent { outcome } = &result {
+        if outcome.events_sent == 0 {
+            if let Some(mut refusal) = sink.refusal.take() {
+                if outcome.cleanup_results.iter().any(|entry| {
+                    entry
+                        .get("error")
+                        .is_some_and(|error| error.as_str() != Some(refusal.message.as_str()))
+                }) {
+                    refusal = refusal.with("cleanup_results", json!(outcome.cleanup_results));
+                }
+                // Activation may have emitted assist input before the hit
+                // test; the click itself was never sent, but say so.
+                if !outcome.prepared_side_effects.is_empty() {
+                    refusal = refusal.with(
+                        "prepared_side_effects",
+                        json!(outcome.prepared_side_effects),
+                    );
+                }
+                return Err(anyhow::Error::new(refusal));
+            }
+        }
+    }
     if let GuardedResult::Sent { outcome } = &mut result {
         crate::input::guarded_dispatch::discount_unmoved_pointer(outcome, sink.cursor_moved);
     }
@@ -950,6 +975,7 @@ struct ForegroundClick {
     noactivate: Option<crate::input::NoActivateGuard>,
     foreground_target: Option<crate::win32::windows::ForegroundTarget>,
     error: Option<String>,
+    refusal: Option<crate::input_refusal::InputRefused>,
     batch_remaining: usize,
     batch_failed: bool,
     /// Preparation activated the target (only then is the previous
@@ -1017,6 +1043,31 @@ impl InputSink for ForegroundClick {
                 }
             }
         }
+        if self.mode != ClickMode::Desktop {
+            unsafe {
+                let hit = WindowFromPoint(POINT {
+                    x: self.sx,
+                    y: self.sy,
+                });
+                let target_root = GetAncestor(self.target, GA_ROOT);
+                let hit_root = GetAncestor(hit, GA_ROOT);
+                let mut target_pid = 0;
+                let mut hit_pid = 0;
+                crate::input::GetWindowThreadProcessId(self.target, Some(&mut target_pid));
+                crate::input::GetWindowThreadProcessId(hit, Some(&mut hit_pid));
+                if !crate::input::uipi::point_hits_target(
+                    target_root.0 as u64,
+                    target_pid,
+                    hit_root.0 as u64,
+                    hit_pid,
+                ) {
+                    self.refusal = Some(crate::input_refusal::InputRefused::new(
+                        crate::input_refusal::WINDOW_OCCLUDED, "point_covered_by_other_window",
+                        "Another window covers the click point. Nothing was sent. Move the covering window or choose a visible point."
+                    ).with("covering_pid", hit_pid));
+                }
+            }
+        }
         effects
     }
     fn send(
@@ -1024,6 +1075,7 @@ impl InputSink for ForegroundClick {
         index: usize,
     ) -> std::result::Result<(), crate::input::guarded_dispatch::SendFailure> {
         (|| -> std::result::Result<(), String> {
+        if let Some(refusal) = &self.refusal { return Err(refusal.to_string()); }
         if let Some(error) = self.error.take() {
             return Err(error);
         }
@@ -1328,6 +1380,32 @@ mod modifier_release_guard_tests {
     }
 }
 
+/// The SendInput absolute coordinate for a physical screen point, refusing
+/// points that lie on no monitor.
+fn virtual_desktop_point(sx: i32, sy: i32) -> Result<(i32, i32)> {
+    use crate::input_refusal::{InputRefused, POINT_OUTSIDE_DESKTOP};
+    let desk = crate::virtualdesk::current().ok_or_else(|| {
+        anyhow::Error::new(InputRefused::new(
+            POINT_OUTSIDE_DESKTOP,
+            "virtual_desktop_unreadable",
+            "Windows reported no virtual desktop size. Nothing was sent.",
+        ))
+    })?;
+    crate::virtualdesk::physical_to_virtual_desktop_abs(sx, sy, desk).ok_or_else(|| {
+        anyhow::Error::new(
+            InputRefused::new(
+                POINT_OUTSIDE_DESKTOP,
+                "point_outside_virtual_desktop",
+                format!(
+                    "Screen point ({sx},{sy}) is outside every monitor. Nothing was sent; take a fresh screenshot and choose a visible point."
+                ),
+            )
+            .with("x", sx)
+            .with("y", sy),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_drag_synthesized_impl(
     target: u64,
@@ -1345,9 +1423,7 @@ fn send_drag_synthesized_impl(
     if target.0.is_null() {
         bail!("invalid target hwnd");
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(target.0 as u64)?;
 
     let (down_flag, up_flag) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -1365,6 +1441,9 @@ fn send_drag_synthesized_impl(
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     };
+    // Both ends on the desktop means every interpolated point is too.
+    virtual_desktop_point(sx_from, sy_from)?;
+    virtual_desktop_point(sx_to, sy_to)?;
     // Same VIRTUALDESK normalization as `send_click_synthesized`; see
     // `crate::virtualdesk` for the math + the cross-platform unit tests.
     let norm = |sx: i32, sy: i32| -> (i32, i32) {
@@ -2209,6 +2288,7 @@ mod guarded_prefix_tests {
                 noact: None,
                 suspended: None,
                 error: Some("post failed".into()),
+                refusal: None,
                 exact: true,
             };
             let mut sink = Harness {
@@ -2253,6 +2333,7 @@ mod guarded_prefix_tests {
             noactivate: None,
             foreground_target: None,
             error: None,
+            refusal: None,
             batch_remaining: 2,
             batch_failed: true,
             activated: false,

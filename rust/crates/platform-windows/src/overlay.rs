@@ -49,6 +49,8 @@ use cursor_overlay::{
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static CAPTURE_HIDDEN: Mutex<bool> = Mutex::new(false);
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
 //
@@ -1469,6 +1471,12 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::*;
 
+            let Ok(hidden) = CAPTURE_HIDDEN.try_lock() else {
+                return;
+            };
+            if *hidden {
+                return;
+            }
             let hwnd = HWND(self.hwnd_isize as *mut _);
 
             let pinned_target = target.and_then(|wid| {
@@ -1569,33 +1577,116 @@ pub const CAPTURE_EXCLUSION_METHOD: &str = "win32_display_affinity_exclude_from_
 /// a permanent affinity would also hide the cursor from screen recorders and
 /// from the Driver's own recordings, which must keep showing it.
 ///
-/// The affinity is Windows 10 2004+ only. Older builds reject it; the capture
-/// then runs anyway and reports `not_excluded` with the system error.
 pub struct CaptureExcluder;
 
-impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExcluder {
-    type Hidden = isize;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCapturePolicy {
+    AlwaysExcludeFromCapture,
+    ExcludeWhenSupported,
+}
 
-    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<isize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExclusionMethod {
+    Affinity,
+    Hide,
+}
+
+fn exclusion_method(
+    policy: OverlayCapturePolicy,
+    affinity_succeeded: bool,
+) -> Option<ExclusionMethod> {
+    if affinity_succeeded {
+        Some(ExclusionMethod::Affinity)
+    } else if policy == OverlayCapturePolicy::AlwaysExcludeFromCapture {
+        Some(ExclusionMethod::Hide)
+    } else {
+        None
+    }
+}
+
+pub struct HiddenOverlay {
+    hwnd: isize,
+    method: ExclusionMethod,
+}
+
+impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExcluder {
+    type Hidden = HiddenOverlay;
+
+    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<HiddenOverlay> {
         use cursor_overlay::capture_exclusion::ExclusionStart;
         let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
         if hwnd == 0 {
             return ExclusionStart::NotPresent;
         }
-        match set_capture_excluded(hwnd, true) {
-            Ok(()) => ExclusionStart::Excluded {
+        let affinity = set_capture_excluded(hwnd, true);
+        match exclusion_method(
+            OverlayCapturePolicy::AlwaysExcludeFromCapture,
+            affinity.is_ok(),
+        ) {
+            Some(ExclusionMethod::Affinity) => ExclusionStart::Excluded {
                 method: CAPTURE_EXCLUSION_METHOD,
-                hidden: hwnd,
+                hidden: HiddenOverlay {
+                    hwnd,
+                    method: ExclusionMethod::Affinity,
+                },
             },
-            Err(reason) => ExclusionStart::Unsupported { reason },
+            Some(ExclusionMethod::Hide) => match set_capture_hidden(hwnd, true) {
+                Ok(()) => ExclusionStart::Excluded {
+                    method: "win32_hide_window_for_capture",
+                    hidden: HiddenOverlay {
+                        hwnd,
+                        method: ExclusionMethod::Hide,
+                    },
+                },
+                Err(error) => ExclusionStart::Unsupported {
+                    reason: format!("affinity: {}; hide: {error}", affinity.unwrap_err()),
+                },
+            },
+            None => ExclusionStart::Unsupported {
+                reason: affinity.unwrap_err(),
+            },
         }
     }
 
-    fn restore(&self, hwnd: isize) {
-        if let Err(error) = set_capture_excluded(hwnd, false) {
+    fn restore(&self, hidden: HiddenOverlay) {
+        let result = match hidden.method {
+            ExclusionMethod::Affinity => set_capture_excluded(hidden.hwnd, false),
+            ExclusionMethod::Hide => set_capture_hidden(hidden.hwnd, false),
+        };
+        if let Err(error) = result {
             tracing::warn!("Win32 overlay: could not restore capture visibility: {error}");
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn set_capture_hidden(hwnd: isize, hide: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW,
+    };
+    let mut hidden = CAPTURE_HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    let flags = SWP_NOACTIVATE
+        | SWP_NOMOVE
+        | SWP_NOSIZE
+        | SWP_NOZORDER
+        | if hide { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+    unsafe { SetWindowPos(HWND(hwnd as *mut _), None, 0, 0, 0, 0, flags) }
+        .map_err(|e| e.to_string())?;
+    *hidden = hide;
+    if hide {
+        for _ in 0..2 {
+            let _ = unsafe { DwmFlush() };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_capture_hidden(_hwnd: isize, _hide: bool) -> Result<(), String> {
+    Err("window hiding is only available on Windows".into())
 }
 
 /// Apply or clear `WDA_EXCLUDEFROMCAPTURE` and wait for DWM to compose a frame
@@ -1655,6 +1746,27 @@ fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exclusion_policy_selects_hide_only_when_required() {
+        use super::{exclusion_method, ExclusionMethod, OverlayCapturePolicy};
+        for policy in [
+            OverlayCapturePolicy::AlwaysExcludeFromCapture,
+            OverlayCapturePolicy::ExcludeWhenSupported,
+        ] {
+            assert_eq!(
+                exclusion_method(policy, true),
+                Some(ExclusionMethod::Affinity)
+            );
+        }
+        assert_eq!(
+            exclusion_method(OverlayCapturePolicy::AlwaysExcludeFromCapture, false),
+            Some(ExclusionMethod::Hide)
+        );
+        assert_eq!(
+            exclusion_method(OverlayCapturePolicy::ExcludeWhenSupported, false),
+            None
+        );
+    }
     use super::*;
 
     /// A human-origin session (a Cua Spaces viewer's relayed input) never

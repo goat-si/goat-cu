@@ -98,7 +98,14 @@ pub fn screenshot_for_recording(window_id: Option<u64>, pid: Option<i64>) -> Scr
         Err(error) if error.to_string().contains("minimized window") => {
             ScreenshotCapture::unavailable("target_minimized")
         }
-        Err(_) => ScreenshotCapture::unavailable("capture_failed"),
+        Err(error) => {
+            if let Some(refusal) = error.downcast_ref::<crate::input_refusal::InputRefused>() {
+                tracing::warn!(target: "recording", code = refusal.code, reason = refusal.reason, "window capture refused");
+                ScreenshotCapture::unavailable(refusal.code)
+            } else {
+                ScreenshotCapture::unavailable("capture_failed")
+            }
+        }
     }
 }
 
