@@ -431,16 +431,26 @@ fn note_edge(conn: &RustConnection, press: bool, key: bool, code: u8) {
 }
 
 /// [`note_edge`]'s bookkeeping on connection `id`; true for a press, which
-/// the caller journals.
+/// the caller journals. The journal is the process's, so a press supersedes
+/// an unsettled release of the same code on every connection.
 fn queue_edge(id: usize, press: bool, key: bool, code: u8) -> bool {
     let mut unsettled = lock_unsettled();
-    let queued = unsettled.entry(id).or_default();
     if press {
-        queued.retain(|&edge| edge != (key, code));
+        for queued in unsettled.values_mut() {
+            queued.retain(|&edge| edge != (key, code));
+        }
     } else {
-        queued.push((key, code));
+        unsettled.entry(id).or_default().push((key, code));
     }
     press
+}
+
+/// A press of `code` went out on some route: no unsettled release of it may
+/// later clear it from the journal.
+pub(crate) fn supersede(key: bool, code: u8) {
+    for queued in lock_unsettled().values_mut() {
+        queued.retain(|&edge| edge != (key, code));
+    }
 }
 
 fn to_local(
@@ -1158,6 +1168,14 @@ mod tests {
         assert_eq!(settle(one), vec![(false, 1)]);
         assert!(settle(one).is_empty());
         assert_eq!(settle(other), vec![(true, 64)]);
+
+        // A press on one connection supersedes a release unsettled on another.
+        assert!(!queue_edge(other, false, true, 37));
+        assert!(queue_edge(one, true, true, 37));
+        assert!(settle(other).is_empty());
+        assert!(!queue_edge(other, false, true, 38));
+        supersede(true, 38);
+        assert!(settle(other).is_empty());
     }
 
     #[test]

@@ -302,12 +302,10 @@ fn merge_atspi_records(
         // process's pid and geometry.
         let exact_title = (!record.title.is_empty()
             && native_titles.get(&record.title) == Some(&1))
-        .then(|| {
-            unique_match(&atspi, &claimed, |window| {
-                window.title == record.title && apps_compatible(&record.app_id, &window.app_name)
-            })
-        })
-        .flatten();
+        .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
+        .flatten()
+        // The one window with the title must also name the same app.
+        .filter(|&index| apps_compatible(&record.app_id, &atspi[index].app_name));
         let matching_atspi = exact_title.or_else(|| {
             // The same holds for an app id: only one toplevel and one
             // accessible window may carry it.
@@ -363,7 +361,7 @@ fn merge_atspi_records(
 /// Whether a Wayland app id (`org.mozilla.firefox`) and an accessible
 /// application name (`Firefox`) could name one app: their letters and digits,
 /// lowercased, one containing the other, or the app id's last dotted part.
-/// Either one missing is no evidence against.
+/// Either one missing is no evidence for it.
 pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
     let squash = |text: &str| -> String {
         text.chars()
@@ -373,7 +371,7 @@ pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
     };
     let (id, name) = (squash(app_id), squash(app_name));
     if id.is_empty() || name.is_empty() {
-        return true;
+        return false;
     }
     let last = squash(app_id.rsplit('.').next().unwrap_or(app_id));
     id.contains(&name) || name.contains(&id) || (!last.is_empty() && name.contains(&last))
@@ -572,7 +570,7 @@ mod tests {
     fn a_unique_title_of_an_unrelated_app_is_not_a_match() {
         assert!(apps_compatible("org.mozilla.firefox", "Firefox"));
         assert!(apps_compatible("org.gnome.TextEditor", "gnome-text-editor"));
-        assert!(apps_compatible("kitty", ""));
+        assert!(!apps_compatible("kitty", ""));
         assert!(!apps_compatible("org.gnome.Terminal", "Firefox"));
         let merged = merge_atspi_records(
             vec![(
@@ -580,6 +578,19 @@ mod tests {
                 record("a", "Untitled", "org.gnome.Terminal"),
             )],
             vec![atspi(11, 101, "Untitled", "Firefox", 10)],
+        );
+        assert_eq!(merged[0].pid, None);
+        // A second window with the title, from an unrelated app, still makes
+        // the title name no single window.
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Doc", "org.ed"),
+            )],
+            vec![
+                atspi(11, 101, "Doc", "ed", 10),
+                atspi(12, 202, "Doc", "Firefox", 30),
+            ],
         );
         assert_eq!(merged[0].pid, None);
     }
@@ -590,7 +601,10 @@ mod tests {
         // window must not then pass as the only one with that app id.
         let merged = merge_atspi_records(
             vec![
-                (u64::from(EXT_ID_NAMESPACE_START), record("a", "Doc", "")),
+                (
+                    u64::from(EXT_ID_NAMESPACE_START),
+                    record("a", "Doc", "org.ed.doc"),
+                ),
                 (
                     u64::from(EXT_ID_NAMESPACE_START + 1),
                     record("b", "Untitled", "org.ed"),

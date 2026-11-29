@@ -439,6 +439,11 @@ pub(crate) fn xtest_held(key: bool, code: u8) -> Option<Held> {
 
 /// An XTest key (`key`) or button press or release went to the X server.
 pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
+    if press {
+        // A release still waiting for its round trip on another connection
+        // must not clear this new hold.
+        crate::input::targeted::supersede(key, code);
+    }
     if let Some(held) = xtest_held(key, code) {
         note(Backend::Xtest, press, &[held]);
     }
