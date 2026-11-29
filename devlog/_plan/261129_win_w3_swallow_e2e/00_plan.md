@@ -1,4 +1,4 @@
-# 261129 Windows background-first delivery hardening, swallow probe, held journal, deterministic Win32 fixture
+# 261129 Windows background-first delivery hardening, swallow probe, held journal, deterministic Win32 fixture (platform-windows lib tests)
 
 Lane: cu-win-w3-swallow-e2e. Base: origin/main 7cee5dfd (#322 to #328 included).
 Work class: C3 (input safety, crash recovery, delivery semantics). Write scope:
@@ -130,3 +130,58 @@ Contract (mirrors platform-macos input/held_journal.rs from #324):
 - PR CI on the exact head: windows-x86_64 build, pr-unit-windows (runs the fixture and the
   Windows-only unit tests), clippy, plus the other PR jobs green.
 
+
+## A-phase amendments (terra audit round 1: FAIL, 7 amendments; dispositions)
+
+1. Held journal sweep vs a person's hold. Accepted with a Windows-specific rule: a physically held
+   keyboard key auto-repeats (repeat delay is at most about 1 s), and every repeat refreshes
+   GetLastInputInfo, while an injected down from a dead process never repeats. The sweep therefore
+   releases a journaled key only when physical input has been idle >= 1.5 s, re-read immediately
+   before each release. Mouse buttons do not repeat: a person holding a journaled button motionless
+   for 1.5 s at driver start is an accepted residual (same as macOS #324). Unknown owner start time
+   counts as alive (kept). Unreadable journals are kept and reported. Lock order: in-process mutex,
+   then the directory lock; the sweep releases through a raw sender that never re-enters the journal.
+   keybd_event(VK_NONAME) is a tap (down and up in one call site) and synthetic pointer strokes are
+   created and destroyed per stroke, so neither is journaled; documented in the module.
+   A failed journal write logs at warn and does not block input (same disposition as macOS).
+2. Escape abort is a per-run token (ForegroundRun guard). While the token is aborted, every further
+   batch of that run is refused except release-only batches (key-ups, button-ups); movement and wheel
+   are refused too. The refusal is a typed StrokeAborted error carrying the inserted prefix and the
+   released inputs, never a bare 0. Paced and settle sleeps inside a run wait on the token. The hook
+   callback only bumps an atomic epoch and always calls CallNextHookEx. Hook install failure leaves
+   the run unarmed and reports escape_abort: "unavailable" in the result; it does not refuse input.
+   Scope: synthesized keys and chords, paced typing, foreground clicks and multi-clicks, foreground
+   drag. Background pen strokes are out of scope (no held state, no foreground).
+3. Human yield is a refusal that carries a notice; it is not a running pause. Unknown idle keeps the
+   existing gate policy and yields nothing. Tests cover the press_key foreground entry and assert the
+   background paths never reach the gate.
+4. Observed drops need correlated evidence: one observation is a background success whose reported
+   route was a posted-message or pen route, followed within 30 s by the same tool, same top-level
+   window (same pid and process start time), same action identity (element index, or the same point
+   within 4 px) with delivery_mode foreground, with no other action on that window in between. The
+   pending background attempt is consumed by the first follow-up. Two observations from distinct
+   background attempts activate a refusal. Key: window class + exe basename + event kind; '<unknown>'
+   identities are never recorded. Expiry 14 days from the last new evidence; refusals never refresh
+   it. CUA_DRIVER_OBSERVED_DROPS=off disables the cache; diagnostics report I/O failures. Refusal
+   cause "observed_drop" with the observation count.
+5. Swallow probe redesigned without any focus change or window: inject one VK_NONAME down through
+   send_input, then read GetAsyncKeyState(VK_NONAME) for up to 100 ms (low-level hooks run before the
+   async key state is updated, so a swallowed down never sets it), then always inject the up.
+   Verdicts Ok / Swallowed / Unknown (no input desktop, SendInput inserted 0). Runs only at the entry
+   of a foreground delivery that is about to use SendInput anyway; cached 60 s. Fallbacks are
+   reported as different capabilities, never equivalent success: click -> synthetic pen only when the
+   target is visible at the point, result delivery_path "foreground-pen", verified false, effect
+   "unverifiable"; plain text and single keys -> posted messages, delivery_path "foreground-message",
+   verified false; chords, modifier clicks, drags and scrolls -> refusal "sendinput_swallowed".
+6. Window-state journal records only bits this process added: entry written as pending before the
+   style write and marked applied after the confirmed write; removed after confirmed restore.
+   Startup sweep (dead owners only) restores pending or applied entries whose window still matches
+   pid, thread id and process start time and still has the bit, using the existing WM_NULL liveness
+   probe; failures stay journaled. Overlapping owners: a guard that found the bit already set does
+   not own it and does not journal.
+7. Diagnostics: diagnostics::cache_diagnostics() returns the serde CacheDiagnostics (read-only; never
+   runs the probe or mutates caches). Health check "input_delivery_caches" is registered in
+   WINDOWS_CHECK_NAMES with tests; it fails (degraded rollup) when a journal or cache file is
+   unreadable or orphan entries are pending, and reports unknown probe state as such.
+   Fixture: window creation failure in a session without a desktop skips with a reason; any other
+   failure fails. The cua-driver-e2e twin is out of this lane's scope (the title no longer claims it).
