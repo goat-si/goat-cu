@@ -112,6 +112,45 @@ impl Default for ObservedDropCache {
     }
 }
 impl ObservedDropCache {
+    /// Load, update and replace the cache as one cross-process transaction.
+    /// The lock lives in a separate file because replacing the data file changes
+    /// its identity and would otherwise invalidate the lock.
+    pub fn transact<R>(
+        path: &Path,
+        update: impl FnOnce(&mut Self) -> R,
+    ) -> std::io::Result<(R, CacheSnapshot)> {
+        static PROCESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _process_lock = PROCESS_LOCK
+            .lock()
+            .map_err(|_| std::io::Error::other("observed drop cache mutex poisoned"))?;
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        let mut cache = Self::load(path);
+        if let Some(error) = cache.last_io_error.as_ref() {
+            return Err(std::io::Error::other(error.clone()));
+        }
+        let result = update(&mut cache);
+        cache.save(path);
+        if let Some(error) = cache.last_io_error.as_ref() {
+            return Err(std::io::Error::other(error.clone()));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok((result, cache.snapshot(now)))
+    }
     pub fn load(path: &Path) -> Self {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -194,7 +233,7 @@ impl ObservedDropCache {
         &mut self,
         window: &WindowIdentity,
         tool: &str,
-        event_kind: Option<&str>,
+        key: Option<&DropKey>,
         action: Option<&ActionIdentity>,
         foreground: bool,
         now: u64,
@@ -205,7 +244,7 @@ impl ObservedDropCache {
         let pending = self.pending.remove(index);
         if !foreground
             || pending.tool != tool
-            || event_kind != Some(pending.key.event_kind.as_str())
+            || key != Some(&pending.key)
             || !action.is_some_and(|a| pending.action.matches(a))
             || now < pending.at
             || now - pending.at > FOLLOW_UP_SECS
@@ -327,30 +366,16 @@ mod tests {
         cache.follow_up(
             &a.window,
             "click",
-            Some("mouse_click"),
+            Some(&a.key),
             Some(&ActionIdentity::Point(13.0, 20.0)),
             true,
             105,
         );
-        cache.follow_up(
-            &a.window,
-            "click",
-            Some("mouse_click"),
-            Some(&a.action),
-            true,
-            106,
-        );
+        cache.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 106);
         assert_eq!(cache.active(&a.key, 106), None);
         a.at = 110;
         cache.background_success(a.clone());
-        cache.follow_up(
-            &a.window,
-            "click",
-            Some("mouse_click"),
-            Some(&a.action),
-            true,
-            111,
-        );
+        cache.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 111);
         assert_eq!(cache.active(&a.key, 111), Some(2));
         assert_eq!(cache.active(&a.key, 111 + EXPIRY_SECS + 1), None);
     }
@@ -368,37 +393,23 @@ mod tests {
             cache.follow_up(
                 &a.window,
                 tool,
-                Some("mouse_click"),
+                Some(&a.key),
                 action.as_ref(),
                 foreground,
                 at,
             );
-            cache.follow_up(
-                &a.window,
-                "click",
-                Some("mouse_click"),
-                Some(&a.action),
-                true,
-                102,
-            );
+            cache.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 102);
         }
         cache.background_success(a.clone());
         cache.follow_up(
             &a.window,
             "click",
-            Some("key_combo"),
+            Some(&DropKey::new("Window", "app.exe", "key_combo").unwrap()),
             Some(&a.action),
             true,
             101,
         );
-        cache.follow_up(
-            &a.window,
-            "click",
-            Some("mouse_click"),
-            Some(&a.action),
-            true,
-            102,
-        );
+        cache.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 102);
         assert_eq!(cache.snapshot(102).entries, 0);
         assert!(DropKey::new("<unknown>", "a.exe", "mouse_click").is_none());
         assert_eq!(a.key.executable, "app.exe");
@@ -410,15 +421,42 @@ mod tests {
         cache.background_success(a.clone());
         let bytes = serde_json::to_vec(&cache).unwrap();
         let mut loaded: ObservedDropCache = serde_json::from_slice(&bytes).unwrap();
-        loaded.follow_up(
-            &a.window,
-            "click",
-            Some("mouse_click"),
-            Some(&a.action),
-            true,
-            101,
-        );
+        loaded.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 101);
         assert_eq!(loaded.snapshot(101).entries, 1);
+    }
+
+    #[test]
+    fn changed_window_or_process_identity_never_counts_as_retry() {
+        let a = sample();
+        for window in [
+            WindowIdentity {
+                hwnd: 8,
+                ..a.window.clone()
+            },
+            WindowIdentity {
+                pid: 5,
+                ..a.window.clone()
+            },
+            WindowIdentity {
+                start_time: 10,
+                ..a.window.clone()
+            },
+        ] {
+            let mut cache = ObservedDropCache::default();
+            cache.background_success(a.clone());
+            cache.follow_up(&window, &a.tool, Some(&a.key), Some(&a.action), true, 101);
+            assert_eq!(cache.snapshot(101).entries, 0);
+        }
+        for key in [
+            DropKey::new("OtherWindow", "app.exe", "mouse_click").unwrap(),
+            DropKey::new("Window", "other.exe", "mouse_click").unwrap(),
+        ] {
+            let mut cache = ObservedDropCache::default();
+            cache.background_success(a.clone());
+            cache.follow_up(&a.window, &a.tool, Some(&key), Some(&a.action), true, 101);
+            cache.follow_up(&a.window, &a.tool, Some(&a.key), Some(&a.action), true, 102);
+            assert_eq!(cache.snapshot(102).entries, 0);
+        }
     }
 
     #[test]
@@ -430,14 +468,7 @@ mod tests {
         cache.background_success(a.clone());
         cache.save(&path);
         assert!(cache.last_io_error.is_none());
-        cache.follow_up(
-            &a.window,
-            "click",
-            Some("mouse_click"),
-            Some(&a.action),
-            true,
-            101,
-        );
+        cache.follow_up(&a.window, "click", Some(&a.key), Some(&a.action), true, 101);
         cache.save(&path);
         assert_eq!(ObservedDropCache::load(&path).snapshot(101).entries, 1);
         std::fs::write(&path, b"{").unwrap();
@@ -465,5 +496,82 @@ mod tests {
         );
         let cache = ObservedDropCache::load(dir.path());
         assert!(cache.last_io_error.is_some());
+    }
+
+    #[test]
+    fn concurrent_transactions_preserve_all_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::sync::Arc::new(dir.path().join("observed.json"));
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let path = path.clone();
+            workers.push(std::thread::spawn(move || {
+                ObservedDropCache::transact(&path, |cache| {
+                    let mut attempt = sample();
+                    attempt.window.hwnd = index + 1;
+                    cache.background_success(attempt.clone());
+                    cache.follow_up(
+                        &attempt.window,
+                        &attempt.tool,
+                        Some(&attempt.key),
+                        Some(&attempt.action),
+                        true,
+                        101,
+                    );
+                })
+                .unwrap();
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let cache = ObservedDropCache::load(&path);
+        assert_eq!(cache.active(&sample().key, 101), Some(8));
+    }
+
+    #[test]
+    fn transaction_child() {
+        let Some(path) = std::env::var_os("CUA_TEST_OBSERVED_DROP_CACHE") else {
+            return;
+        };
+        for _ in 0..10 {
+            ObservedDropCache::transact(Path::new(&path), |cache| {
+                let attempt = sample();
+                cache.background_success(attempt.clone());
+                cache.follow_up(
+                    &attempt.window,
+                    &attempt.tool,
+                    Some(&attempt.key),
+                    Some(&attempt.action),
+                    true,
+                    101,
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn separate_process_transactions_preserve_all_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observed.json");
+        let binary = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for _ in 0..4 {
+            children.push(
+                std::process::Command::new(&binary)
+                    .args(["--exact", "input::observed_drops::tests::transaction_child"])
+                    .env("CUA_TEST_OBSERVED_DROP_CACHE", &path)
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(
+            ObservedDropCache::load(&path).active(&sample().key, 101),
+            Some(40)
+        );
     }
 }
