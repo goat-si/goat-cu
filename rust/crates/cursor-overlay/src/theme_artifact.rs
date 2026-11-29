@@ -992,6 +992,32 @@ mod tests {
         assert_eq!(embedded_default_theme().source_hash, expected);
     }
 
+    #[test]
+    fn goat_default_was_compiled_from_the_checked_in_lottie() {
+        let source = include_bytes!("../assets/goat.default.lottie");
+        let artifact = include_bytes!("../assets/goat.default.cua-theme");
+        let expected: [u8; 32] = Sha256::digest(source).into();
+        assert_eq!(decode_theme(artifact).unwrap().source_hash, expected);
+    }
+
+    #[test]
+    fn goat_default_has_the_full_profile_and_static_actions() {
+        let artifact = include_bytes!("../assets/goat.default.cua-theme");
+        let theme = decode_theme(artifact).unwrap();
+        validate_compiled_theme(&theme, true).unwrap();
+        assert_eq!(theme.id, "goat.default");
+        assert_eq!(theme.hotspot, [48, 30]);
+        assert_eq!(theme.actions.len(), CursorAction::ALL.len());
+        for action in CursorAction::ALL {
+            let animation = &theme.actions[action.as_str()];
+            assert_eq!(animation.still_frame, 0);
+            assert_eq!(
+                animation.frames.len(),
+                if action.as_str() == "idle" { 120 } else { 1 }
+            );
+        }
+    }
+
     fn hotspot_theme(transforms: Vec<CompiledTransform>) -> CompiledTheme {
         let frames = transforms
             .into_iter()
