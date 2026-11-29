@@ -954,8 +954,12 @@ pub(crate) struct Locator<'a> {
 }
 
 enum LocatorRegistry<'a> {
+    #[cfg(any(test, feature = "script"))]
     Borrowed(&'a ToolRegistry),
-    Owned(Arc<ToolRegistry>),
+    Owned(
+        Arc<ToolRegistry>,
+        std::marker::PhantomData<&'a ToolRegistry>,
+    ),
 }
 
 pub(crate) type ReadAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -974,6 +978,7 @@ impl<'a> Locator<'a> {
         self
     }
 
+    #[cfg(any(test, feature = "script"))]
     pub fn new(registry: &'a ToolRegistry, session: Option<String>, deadline: Instant) -> Self {
         let (clock, clock_deadline) = locator_clock(deadline);
         Self {
@@ -1001,7 +1006,7 @@ impl<'a> Locator<'a> {
     ) -> Locator<'static> {
         let (clock, clock_deadline) = locator_clock(deadline);
         Locator {
-            registry: LocatorRegistry::Owned(registry),
+            registry: LocatorRegistry::Owned(registry, std::marker::PhantomData),
             session,
             clock,
             clock_deadline,
@@ -1017,8 +1022,9 @@ impl<'a> Locator<'a> {
 
     fn registry(&self) -> &ToolRegistry {
         match &self.registry {
+            #[cfg(any(test, feature = "script"))]
             LocatorRegistry::Borrowed(registry) => registry,
-            LocatorRegistry::Owned(registry) => registry.as_ref(),
+            LocatorRegistry::Owned(registry, _) => registry.as_ref(),
         }
     }
 
