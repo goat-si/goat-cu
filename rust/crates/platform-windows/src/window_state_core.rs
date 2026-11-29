@@ -37,13 +37,31 @@ pub(crate) fn sweep_entries(
     }
 }
 
-pub(crate) fn matches_identity(
+/// How a live window handle relates to the journaled window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Identity {
+    /// The journaled window: its style may be restored.
+    Same,
+    /// The handle now names another window, so the journaled one is gone.
+    Different,
+    /// The owner's start time cannot be read; keep the entry for a retry.
+    Unknown,
+}
+
+pub(crate) fn compare_identity(
     entry: &Entry,
     pid: u32,
     thread_id: u32,
     start: Option<u64>,
-) -> bool {
-    pid == entry.pid && thread_id == entry.thread_id && start == Some(entry.process_start)
+) -> Identity {
+    if pid != entry.pid || thread_id != entry.thread_id {
+        return Identity::Different;
+    }
+    match start {
+        Some(start) if start == entry.process_start => Identity::Same,
+        Some(_) => Identity::Different,
+        None => Identity::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -91,18 +109,12 @@ mod tests {
             |_| panic!("live owner's window was touched"),
         );
         assert_eq!(live.entries.len(), 1);
-        let mut mismatched = journal(State::Pending);
-        sweep_entries(
-            &mut mismatched,
-            |_| true,
-            |entry| matches_identity(entry, 99, 8, Some(9)),
-        );
-        assert_eq!(mismatched.entries.len(), 1);
-        let entry = &mismatched.entries[0];
-        assert!(!matches_identity(entry, 7, 9, Some(9)));
-        assert!(!matches_identity(entry, 7, 8, Some(10)));
-        assert!(!matches_identity(entry, 7, 8, None));
-        assert!(matches_identity(entry, 7, 8, Some(9)));
+        let entry = &journal(State::Pending).entries[0];
+        assert_eq!(compare_identity(entry, 7, 8, Some(9)), Identity::Same);
+        assert_eq!(compare_identity(entry, 99, 8, Some(9)), Identity::Different);
+        assert_eq!(compare_identity(entry, 7, 9, Some(9)), Identity::Different);
+        assert_eq!(compare_identity(entry, 7, 8, Some(10)), Identity::Different);
+        assert_eq!(compare_identity(entry, 7, 8, None), Identity::Unknown);
         let mut failed = journal(State::Applied);
         sweep_entries(&mut failed, |_| true, |_| false);
         assert_eq!(failed.entries.len(), 1);

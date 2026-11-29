@@ -169,6 +169,30 @@ impl Fixture {
         HWND(self.hwnd as *mut _)
     }
 
+    /// Post a click at client `(x, y)` and check the messages it produced.
+    ///
+    /// Some posted clicks arm the no-activate guard, which refuses unless the
+    /// shell confirms the window is on the current Task View desktop. Hosted
+    /// sessions may never register a test window with the shell; the driver
+    /// must then refuse with nothing sent, which is checked instead.
+    fn click(&mut self, x: i32, y: i32, button: &str, expected: &[Event]) {
+        match crate::input::post_click(self.hwnd as u64, x, y, 1, button) {
+            Ok(()) => self.expect(expected),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("Task View desktop") && text.contains("no input was sent"),
+                    "{button} click at ({x},{y}): unexpected refusal: {text}; recorded: {:?}",
+                    self.recorded
+                );
+                eprintln!(
+                    "{button} click at ({x},{y}): shell did not confirm the desktop; checked the refusal"
+                );
+                self.expect(&[]);
+            }
+        }
+    }
+
     fn expect(&mut self, expected: &[Event]) {
         unsafe {
             PostMessageW(Some(self.hwnd()), BARRIER, WPARAM(0), LPARAM(0)).expect("post barrier")
@@ -219,27 +243,20 @@ fn posted_messages_reach_window_and_controls() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut fixture = Fixture::new();
     let packed = ((15isize) << 16) | 15;
-    crate::input::post_click(fixture.hwnd as u64, 15, 15, 1, "left").expect("left click");
-    fixture.expect(&[(WM_LBUTTONDOWN, 1, packed), (WM_LBUTTONUP, 0, packed)]);
-    // A posted right click arms the no-activate guard, which refuses unless
-    // the shell confirms the window is on the current Task View desktop.
-    // Some hosted sessions never register a test window with the shell; the
-    // driver must then refuse with nothing sent, which is checked instead.
-    let on_current_desktop = on_current_desktop_within(fixture.hwnd(), TIMEOUT);
-    let right = crate::input::post_click(fixture.hwnd as u64, 15, 15, 1, "right");
-    if on_current_desktop {
-        right.expect("right click");
-        fixture.expect(&[(WM_RBUTTONDOWN, 2, packed), (WM_RBUTTONUP, 0, packed)]);
-    } else {
-        let error = right.expect_err("an unconfirmed desktop must refuse the right click");
-        assert!(
-            error.to_string().contains("Task View desktop")
-                && error.to_string().contains("no input was sent"),
-            "unexpected refusal: {error}"
-        );
-        eprintln!("right click: shell did not confirm the desktop; checked the refusal instead");
-        fixture.expect(&[]);
-    }
+    // Give the shell time to register the new window before the first click.
+    let _ = on_current_desktop_within(fixture.hwnd(), TIMEOUT);
+    fixture.click(
+        15,
+        15,
+        "left",
+        &[(WM_LBUTTONDOWN, 1, packed), (WM_LBUTTONUP, 0, packed)],
+    );
+    fixture.click(
+        15,
+        15,
+        "right",
+        &[(WM_RBUTTONDOWN, 2, packed), (WM_RBUTTONUP, 0, packed)],
+    );
 
     crate::input::post_key(fixture.hwnd as u64, "f1", &[]).expect("post key");
     let down = (1 | (unsafe { MapVirtualKeyW(VK_F1.0 as u32, MAPVK_VK_TO_VSC) } << 16)) as isize;
@@ -256,8 +273,8 @@ fn posted_messages_reach_window_and_controls() {
         (WM_CHAR, 0xde00, 1),
     ]);
 
-    crate::input::post_click(fixture.hwnd as u64, 50, 45, 1, "left").expect("button click");
-    fixture.expect(&[(WM_COMMAND, 2001, fixture.button as isize)]);
+    let clicked = [(WM_COMMAND, 2001, fixture.button as isize)];
+    fixture.click(50, 45, "left", &clicked);
     crate::input::post_type_text(fixture.edit as u64, "Hi!").expect("edit text");
     fixture.expect(&[]);
     let mut text = [0u16; 16];

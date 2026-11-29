@@ -572,20 +572,18 @@ pub fn gate_foreground_physical_idle_with_sample(
             idle_ms,
             threshold_ms,
         } => {
-            let notice = human_yield(RunDelivery::Foreground, Some(idle_ms), threshold_ms)
-                .expect("active input has a foreground yield notice");
-            Err(foreground_user_active_result(
-                idle_ms,
-                threshold_ms,
-                serde_json::json!({
-                    "window_id": hwnd,
-                    "event_kind": kind.name(),
-                    "human_yield": {
-                        "paused": notice.paused,
-                        "notice": notice.notice,
-                    },
-                }),
-            ))
+            let mut fields = serde_json::json!({
+                "window_id": hwnd,
+                "event_kind": kind.name(),
+            });
+            if let Some(notice) = human_yield(RunDelivery::Foreground, Some(idle_ms), threshold_ms)
+            {
+                fields["human_yield"] = serde_json::json!({
+                    "paused": notice.paused,
+                    "notice": notice.notice,
+                });
+            }
+            Err(foreground_user_active_result(idle_ms, threshold_ms, fields))
         }
     }
 }

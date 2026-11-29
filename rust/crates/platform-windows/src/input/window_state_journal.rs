@@ -5,7 +5,7 @@
 
 #[cfg(not(test))]
 use crate::window_state_core::sweep_entries;
-use crate::window_state_core::{matches_identity, Entry, Journal, State};
+use crate::window_state_core::{compare_identity, Entry, Identity, Journal, State};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
@@ -166,31 +166,23 @@ fn owner_dead(journal: &Journal) -> bool {
 
 fn restore(entry: &Entry) -> bool {
     let hwnd = HWND(entry.hwnd as usize as *mut _);
+    // A journaled window that no longer exists has nothing left to restore.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return false;
+        return true;
     }
-    let mut pid = 0;
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if !matches_identity(
-        entry,
-        pid,
-        thread,
-        crate::process_instance::instance_start_time(pid),
-    ) {
-        return false;
+    match live_identity(entry, hwnd) {
+        Identity::Same => {}
+        Identity::Different => return true,
+        Identity::Unknown => return false,
     }
     if !crate::input::inject::window_thread_responds(hwnd, 250) {
         return false;
     }
-    let mut current_pid = 0;
-    let current_thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) };
-    if !matches_identity(
-        entry,
-        current_pid,
-        current_thread,
-        crate::process_instance::instance_start_time(current_pid),
-    ) {
-        return false;
+    // Recheck after the liveness wait: the handle may have been reused.
+    match live_identity(entry, hwnd) {
+        Identity::Same => {}
+        Identity::Different => return true,
+        Identity::Unknown => return false,
     }
     let bit = WS_EX_NOACTIVATE.0 as isize;
     let Some(current) = read_style(hwnd) else {
@@ -202,6 +194,17 @@ fn restore(entry: &Entry) -> bool {
         }
     }
     read_style(hwnd).is_some_and(|style| style & bit == 0)
+}
+
+fn live_identity(entry: &Entry, hwnd: HWND) -> Identity {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    compare_identity(
+        entry,
+        pid,
+        thread,
+        crate::process_instance::instance_start_time(pid),
+    )
 }
 
 fn read_style(hwnd: HWND) -> Option<isize> {
