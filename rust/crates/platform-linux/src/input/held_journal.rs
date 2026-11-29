@@ -455,17 +455,23 @@ fn generations() -> std::sync::MutexGuard<'static, std::collections::HashMap<(bo
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// An XTest key (`key`) or button press went to the X server.
-pub(crate) fn note_xtest_press(key: bool, code: u8) {
+/// An XTest key (`key`) or button press went to the X server. Returns the
+/// code's press generation now: a release ticket that any later press of the
+/// code, on any route, makes stale.
+pub(crate) fn note_xtest_press(key: bool, code: u8) -> u64 {
     let mut generations = generations();
-    *generations.entry((key, code)).or_default() += 1;
+    let generation = generations.entry((key, code)).or_default();
+    *generation += 1;
+    let generation = *generation;
     if let Some(held) = xtest_held(key, code) {
         note(Backend::Xtest, true, &[held]);
     }
+    generation
 }
 
-/// The release of an XTest key (`key`) or button is going out now: it
-/// carries the code's current press generation until it is confirmed.
+/// The release of an XTest key (`key`) or button is about to go out: it
+/// carries the code's current press generation until it is confirmed. Take
+/// it before sending, so a press that lands after it makes it stale.
 pub(crate) fn release_ticket(key: bool, code: u8) -> XtestRelease {
     let generation = generations().get(&(key, code)).copied().unwrap_or(0);
     (key, code, generation)
@@ -822,10 +828,20 @@ mod system_releaser_tests {
         let button = release_ticket(false, 3);
         // The key is pressed again, on any route, before the round trip.
         note_xtest_press(true, 201);
+        // A call's own press is its release ticket; a later press elsewhere
+        // makes it stale, and the latest press's ticket stays current.
+        let mine = note_xtest_press(true, 202);
+        note_xtest_press(true, 202);
+        let latest = note_xtest_press(true, 203);
         let generations = generations();
         assert_eq!(
             current_releases(&generations, [key, button]),
             vec![Held::Button(3)]
+        );
+        assert!(current_releases(&generations, [(true, 202, mine)]).is_empty());
+        assert_eq!(
+            current_releases(&generations, [(true, 203, latest)]),
+            vec![Held::Key(203)]
         );
     }
 }

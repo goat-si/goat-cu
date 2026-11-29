@@ -363,8 +363,8 @@ fn merge_atspi_records(
     out
 }
 
-/// Whether a Wayland app id (`org.mozilla.firefox`) and an accessible
-/// application name (`Firefox`) could name one app: their letters and digits,
+/// Whether a Wayland app id (`org.example.browser`) and an accessible
+/// application name (`Browser`) could name one app: their letters and digits,
 /// lowercased, one containing the other, or the app id's last dotted part.
 /// Either one missing is no evidence for it.
 pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
@@ -383,7 +383,7 @@ pub(crate) fn apps_compatible(app_id: &str, app_name: &str) -> bool {
 }
 
 /// Whether an accessible application name is a Wayland app id itself or its
-/// last dotted part (`Firefox` for `org.mozilla.firefox`), ignoring case and
+/// last dotted part (`Browser` for `org.example.browser`), ignoring case and
 /// punctuation. Strict enough to give a toplevel that window's owner, unlike
 /// [`apps_compatible`], which only widens a search.
 fn apps_identical(app_id: &str, app_name: &str) -> bool {
@@ -589,11 +589,14 @@ mod tests {
 
     #[test]
     fn a_unique_title_of_an_unrelated_app_is_not_a_match() {
-        assert!(apps_compatible("org.mozilla.firefox", "Firefox"));
-        assert!(apps_compatible("org.gnome.TextEditor", "gnome-text-editor"));
+        assert!(apps_compatible("org.example.browser", "Browser"));
+        assert!(apps_compatible(
+            "org.example.TextEditor",
+            "example-text-editor"
+        ));
         assert!(!apps_compatible("kitty", ""));
-        assert!(!apps_compatible("org.gnome.Terminal", "Firefox"));
-        assert!(apps_identical("org.mozilla.firefox", "Firefox"));
+        assert!(!apps_compatible("org.example.terminal", "Browser"));
+        assert!(apps_identical("org.example.browser", "Browser"));
         assert!(apps_identical("kitty", "Kitty"));
         assert!(!apps_identical("org.example.editor", "Editor Preview"));
         assert!(!apps_identical("kitty", ""));
@@ -608,9 +611,9 @@ mod tests {
         let merged = merge_atspi_records(
             vec![(
                 u64::from(EXT_ID_NAMESPACE_START),
-                record("a", "Untitled", "org.gnome.Terminal"),
+                record("a", "Untitled", "org.example.terminal"),
             )],
-            vec![atspi(11, 101, "Untitled", "Firefox", 10)],
+            vec![atspi(11, 101, "Untitled", "Browser", 10)],
         );
         assert_eq!(merged[0].pid, None);
         // A second window with the title, from an unrelated app, still makes
@@ -622,7 +625,7 @@ mod tests {
             )],
             vec![
                 atspi(11, 101, "Doc", "ed", 10),
-                atspi(12, 202, "Doc", "Firefox", 30),
+                atspi(12, 202, "Doc", "Browser", 30),
             ],
         );
         assert_eq!(merged[0].pid, None);

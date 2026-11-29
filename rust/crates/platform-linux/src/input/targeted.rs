@@ -421,23 +421,26 @@ fn settle(id: usize) -> Vec<crate::input::held_journal::XtestRelease> {
     lock_unsettled().remove(&id).unwrap_or_default()
 }
 
-/// Record an XTest key (`key`) or button edge sent on `conn`: a press goes
-/// to the journal now, a release waits for [`sync`].
-fn note_edge(conn: &RustConnection, press: bool, key: bool, code: u8) {
-    if queue_edge(connection_key(conn), press, key, code) {
-        crate::input::held_journal::note_xtest_press(key, code);
+/// Record an XTest key (`key`) or button edge sent on `conn`: a press
+/// (`release` is `None`) goes to the journal now; a release, with the
+/// ticket taken before it was sent, waits for [`sync`].
+fn note_edge(
+    conn: &RustConnection,
+    release: Option<crate::input::held_journal::XtestRelease>,
+    key: bool,
+    code: u8,
+) {
+    match release {
+        Some(ticket) => queue_release(connection_key(conn), ticket),
+        None => {
+            crate::input::held_journal::note_xtest_press(key, code);
+        }
     }
 }
 
-/// [`note_edge`]'s bookkeeping on connection `id`; true for a press, which
-/// the caller journals. A release carries its press generation, so a later
-/// press of the same code on any route keeps its hold.
-fn queue_edge(id: usize, press: bool, key: bool, code: u8) -> bool {
-    if !press {
-        let ticket = crate::input::held_journal::release_ticket(key, code);
-        lock_unsettled().entry(id).or_default().push(ticket);
-    }
-    press
+/// Hold `ticket` unsettled on connection `id` until its next [`sync`].
+fn queue_release(id: usize, ticket: crate::input::held_journal::XtestRelease) {
+    lock_unsettled().entry(id).or_default().push(ticket);
 }
 
 fn to_local(
@@ -618,13 +621,14 @@ pub(crate) fn fake_button(
         BUTTON_RELEASE_EVENT
     };
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
+    let ticket = (!press).then(|| crate::input::held_journal::release_ticket(false, button));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    note_edge(conn, press, false, button);
+    note_edge(conn, ticket, false, button);
     Ok(())
 }
 
@@ -640,13 +644,14 @@ pub(crate) fn fake_key(
         KEY_RELEASE_EVENT
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
+    let ticket = (!press).then(|| crate::input::held_journal::release_ticket(true, keycode));
     if press {
         crate::input::action::admit(send).map_err(failed)?
     } else {
         send()
     }
     .map_err(failed)?;
-    note_edge(conn, press, true, keycode);
+    note_edge(conn, ticket, true, keycode);
     Ok(())
 }
 
@@ -1145,9 +1150,8 @@ mod tests {
         let (one, other) = (1_usize, 2_usize);
         settle(one);
         settle(other);
-        assert!(queue_edge(one, true, true, 210));
-        assert!(!queue_edge(one, false, true, 210));
-        assert!(!queue_edge(other, false, true, 211));
+        queue_release(one, (true, 210, 0));
+        queue_release(other, (true, 211, 0));
         let codes = |releases: Vec<crate::input::held_journal::XtestRelease>| {
             releases
                 .into_iter()

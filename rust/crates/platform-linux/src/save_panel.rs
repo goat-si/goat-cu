@@ -1851,8 +1851,8 @@ mod review_round_four_tests {
             window(3, None, "org.other"),
             window(4, Some(8), "org.editor"),
             // The owned record is an accessible window named for the app.
-            window(5, Some(9), "Firefox"),
-            window(6, None, "org.mozilla.firefox"),
+            window(5, Some(9), "Browser"),
+            window(6, None, "org.example.browser"),
         ];
         let ids: Vec<u64> = chooser_windows(all.clone(), 7)
             .iter()

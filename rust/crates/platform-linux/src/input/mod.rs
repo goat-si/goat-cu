@@ -3662,15 +3662,17 @@ impl Delivered {
         send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
     ) -> Result<C> {
         let sent = admitted(send)?;
-        self.0.push((kind + 1, detail, true, 0));
-        held_journal::note_xtest_press(kind == KEY_PRESS_EVENT, detail);
+        // The release ticket is this press's own generation: any later press
+        // of the code, wherever it comes from, keeps the journal entry.
+        let ticket = held_journal::note_xtest_press(kind == KEY_PRESS_EVENT, detail);
+        self.0.push((kind + 1, detail, true, ticket));
         Ok(sent)
     }
 
     /// The release of the latest held `detail` pressed by `kind + 1` went
     /// out. It leaves the held-input journal at [`Delivered::confirmed`],
-    /// once a round trip shows the server processed it, unless the code is
-    /// pressed again in between.
+    /// once a round trip shows the server processed it, unless the code was
+    /// pressed again since this call pressed it.
     fn released(&mut self, release: u8, detail: u8) {
         if let Some(press) = self
             .0
@@ -3679,7 +3681,6 @@ impl Delivered {
             .find(|press| (press.0, press.1, press.2) == (release, detail, true))
         {
             press.2 = false;
-            press.3 = held_journal::release_ticket(release == KEY_RELEASE_EVENT, detail).2;
         }
     }
 
@@ -3688,13 +3689,9 @@ impl Delivered {
     fn release_held(&mut self, conn: &RustConnection) -> Result<()> {
         use x11rb::protocol::xtest::ConnectionExt as _;
         let mut result = Ok(());
-        for (release, detail, held, ticket) in self.0.iter_mut().rev().filter(|press| press.2) {
+        for (release, detail, held, _) in self.0.iter_mut().rev().filter(|press| press.2) {
             match conn.xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0) {
-                Ok(_) => {
-                    *held = false;
-                    *ticket =
-                        held_journal::release_ticket(*release == KEY_RELEASE_EVENT, *detail).2;
-                }
+                Ok(_) => *held = false,
                 Err(error) => result = result.and(Err(error.into())),
             }
         }
@@ -4831,7 +4828,11 @@ mod admission_tests {
         assert_eq!(left[0].keys, vec![64], "leaked into the journal: {left:?}");
         assert!(left[0].buttons.is_empty(), "{left:?}");
         assert!(delivered.take_released().is_empty());
-        assert_eq!(delivered.0, vec![(KEY_RELEASE_EVENT, 64, true, 0)]);
+        assert_eq!(delivered.0.len(), 1);
+        assert_eq!(
+            (delivered.0[0].0, delivered.0[0].1, delivered.0[0].2),
+            (KEY_RELEASE_EVENT, 64, true)
+        );
         delivered.0.clear();
     }
 
