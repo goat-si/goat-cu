@@ -170,6 +170,11 @@ impl IdRegistry {
         self.by_id.insert(id, identifier.to_owned());
         Ok(u64::from(id))
     }
+
+    fn identifier_for(&self, window_id: u64) -> Option<String> {
+        let id = u32::try_from(window_id).ok()?;
+        self.by_id.get(&id).cloned()
+    }
 }
 
 fn id_registry() -> &'static Mutex<IdRegistry> {
@@ -182,6 +187,28 @@ fn stable_id(identifier: &str) -> anyhow::Result<u64> {
         .lock()
         .map_err(|_| anyhow::anyhow!("ext toplevel id registry lock poisoned"))?
         .id_for(identifier)
+}
+
+/// Whether `window_id` is in the synthetic id range this module assigns.
+pub(crate) fn is_ext_window_id(window_id: u64) -> bool {
+    u32::try_from(window_id)
+        .is_ok_and(|id| (EXT_ID_NAMESPACE_START..=EXT_ID_NAMESPACE_END).contains(&id))
+}
+
+/// The compositor identifier behind a window id that [`list_windows`]
+/// returned in this process, or `None` for ids it never assigned.
+pub fn identifier_for_window_id(window_id: u64) -> Option<String> {
+    id_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .identifier_for(window_id)
+}
+
+/// Whether the compositor can capture a listed toplevel by itself: the
+/// toplevel list, its image capture-source manager, the copy-capture
+/// manager, and `wl_shm` are all advertised.
+pub fn supports_ext_toplevel_capture() -> bool {
+    super::probe_ext_interfaces().is_ok_and(|probe| probe.toplevel_capture())
 }
 
 /// Enumerate ext toplevels and enrich them with AT-SPI pid and geometry data.
@@ -335,6 +362,19 @@ mod tests {
                 .map(String::as_str),
             Some("opaque-b")
         );
+    }
+
+    #[test]
+    fn assigned_ids_map_back_to_their_identifier_and_others_do_not() {
+        let mut registry = IdRegistry::default();
+        let id = registry.id_for("opaque-a").unwrap();
+        assert!(is_ext_window_id(id));
+        assert_eq!(registry.identifier_for(id).as_deref(), Some("opaque-a"));
+        assert_eq!(registry.identifier_for(id + 1), None);
+        assert_eq!(registry.identifier_for(u64::from(u32::MAX) + 1), None);
+        // X11 / wlroots handles live below the synthetic range.
+        assert!(!is_ext_window_id(0x0400_0001));
+        assert!(!is_ext_window_id(u64::from(u32::MAX)));
     }
 
     #[test]

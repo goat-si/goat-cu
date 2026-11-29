@@ -201,16 +201,24 @@ async fn check_screen_capture_capability() -> CheckEntry {
             Some(m) if m.screencopy && m.wl_shm => {
                 return CheckEntry::pass(
                     NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: zwlr_screencopy_manager_v1 + wl_shm advertised; \
-                     native output capture is functional.",
+                    with_window_capture_line(
+                        "Wayland session: zwlr_screencopy_manager_v1 + wl_shm advertised; \
+                         native output capture is functional.",
+                        m,
+                        kwin_may_be_session(),
+                    ),
                 );
             }
             Some(m) if m.ext_image_copy_capture && m.ext_output_image_capture_source => {
                 return CheckEntry::pass(
                     NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: ext-image-copy-capture-v1 + \
-                     ext-output-image-capture-source-v1 advertised; cross-DE \
-                     native output capture is functional.",
+                    with_window_capture_line(
+                        "Wayland session: ext-image-copy-capture-v1 + \
+                         ext-output-image-capture-source-v1 advertised; cross-DE \
+                         native output capture is functional.",
+                        m,
+                        kwin_may_be_session(),
+                    ),
                 );
             }
             _ => {}
@@ -450,11 +458,14 @@ fn classify_wayland_backend(
 ) -> CheckEntry {
     let msg = format!(
         "foreign-toplevel={ftl}, screencopy={cap}, ext-image-copy={ext_cap}, \
-         ext-output-source={ext_src}, virtual-pointer={vp}, wl_shm={shm}",
+         ext-output-source={ext_src}, ext-toplevel-list={ext_list}, \
+         ext-toplevel-source={ext_top}, virtual-pointer={vp}, wl_shm={shm}",
         ftl = snap.foreign_toplevel,
         cap = snap.screencopy,
         ext_cap = snap.ext_image_copy_capture,
         ext_src = snap.ext_output_image_capture_source,
+        ext_list = snap.ext_foreign_toplevel_list,
+        ext_top = snap.ext_toplevel_image_capture_source,
         vp = snap.virtual_pointer,
         shm = snap.wl_shm,
     );
@@ -549,6 +560,40 @@ fn classify_wayland_backend(
 }
 
 // ── Probes ───────────────────────────────────────────────────────────────────
+
+/// `message` plus how per-window capture works on this compositor.
+fn with_window_capture_line(message: &str, m: &WaylandManagers, kwin_session: bool) -> String {
+    let toplevel_capture = m.ext_foreign_toplevel_list
+        && m.ext_toplevel_image_capture_source
+        && m.ext_image_copy_capture
+        && m.wl_shm;
+    let line = match (toplevel_capture, kwin_session) {
+        (true, false) => {
+            "Per-window capture: ext toplevel capture source advertised; windows \
+             listed through ext-foreign-toplevel-list are captured by themselves."
+        }
+        (true, true) => {
+            "Per-window capture: KWin windows keep the KWin route; ext toplevel \
+             capture is not used, so a window KWin cannot capture is refused."
+        }
+        (false, _) if m.ext_foreign_toplevel_list => {
+            "Per-window capture: ext-foreign-toplevel-list without a toplevel capture \
+             source; windows need compositor-attested geometry or are refused."
+        }
+        (false, _) => return message.to_owned(),
+    };
+    format!("{message} {line}")
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_may_be_session() -> bool {
+    crate::wayland::kwin_capture::may_be_session()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kwin_may_be_session() -> bool {
+    false
+}
 
 #[cfg(target_os = "linux")]
 fn probe_x11_connect() -> bool {
@@ -845,6 +890,8 @@ struct WaylandManagers {
     screencopy: bool,
     ext_image_copy_capture: bool,
     ext_output_image_capture_source: bool,
+    ext_foreign_toplevel_list: bool,
+    ext_toplevel_image_capture_source: bool,
     virtual_pointer: bool,
     wl_shm: bool,
 }
@@ -944,6 +991,36 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("up. The AT-SPI bus answers"));
+    }
+
+    fn managers(list: bool, toplevel_source: bool) -> WaylandManagers {
+        WaylandManagers {
+            foreign_toplevel: false,
+            screencopy: false,
+            ext_image_copy_capture: true,
+            ext_output_image_capture_source: true,
+            ext_foreign_toplevel_list: list,
+            ext_toplevel_image_capture_source: toplevel_source,
+            virtual_pointer: false,
+            wl_shm: true,
+        }
+    }
+
+    #[test]
+    fn window_capture_line_reports_the_route_each_compositor_gets() {
+        let generic = with_window_capture_line("Base.", &managers(true, true), false);
+        assert!(generic.contains("captured by themselves"), "{generic}");
+        let kwin = with_window_capture_line("Base.", &managers(true, true), true);
+        assert!(kwin.contains("KWin windows keep the KWin route"), "{kwin}");
+        let list_only = with_window_capture_line("Base.", &managers(true, false), false);
+        assert!(
+            list_only.contains("compositor-attested geometry"),
+            "{list_only}"
+        );
+        assert_eq!(
+            with_window_capture_line("Base.", &managers(false, false), false),
+            "Base."
+        );
     }
     use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
     use cua_driver_core::tool::Tool;
@@ -1054,6 +1131,8 @@ mod tests {
             screencopy: false,
             ext_image_copy_capture: false,
             ext_output_image_capture_source: false,
+            ext_foreign_toplevel_list: false,
+            ext_toplevel_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
         };
@@ -1072,6 +1151,8 @@ mod tests {
             screencopy: false,
             ext_image_copy_capture: false,
             ext_output_image_capture_source: false,
+            ext_foreign_toplevel_list: false,
+            ext_toplevel_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
         };
@@ -1094,6 +1175,8 @@ mod tests {
             screencopy: false,
             ext_image_copy_capture: false,
             ext_output_image_capture_source: false,
+            ext_foreign_toplevel_list: false,
+            ext_toplevel_image_capture_source: false,
             virtual_pointer: false,
             wl_shm: true,
         };
