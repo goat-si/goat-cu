@@ -38,13 +38,18 @@ fn assert_refused(tool: &str, result: &ToolResult) {
     assert_eq!(structured["nothing_sent"], true, "{tool}");
 }
 
+/// The element token of the snapshot row for the fixture's edit box: rows
+/// read `- [N] Edit ...` and tokens are `<snapshot_id>:<N>`.
 fn edit_token(state: &Value) -> Option<String> {
-    state["elements"].as_array()?.iter().find_map(|element| {
-        element["role"]
-            .as_str()
-            .is_some_and(|role| role.to_ascii_lowercase().contains("edit"))
-            .then(|| element["element_token"].as_str().map(str::to_owned))
-            .flatten()
+    let snapshot = state["snapshot_id"].as_str()?;
+    state["tree_markdown"].as_str()?.lines().find_map(|line| {
+        let row = line.trim_start().strip_prefix("- [")?;
+        let (index, rest) = row.split_once("] ")?;
+        if rest != "Edit" && !rest.starts_with("Edit ") {
+            return None;
+        }
+        let index: usize = index.parse().ok()?;
+        Some(format!("{snapshot}:{index}"))
     })
 }
 
