@@ -1682,6 +1682,9 @@ impl Tool for InvokeMenuTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         // The menu bar belongs to the app: with only a pid, use its focused
         // window.
         let mut args = args;
@@ -2728,5 +2731,21 @@ mod tests {
         assert_eq!(calls["invoke_menu"].load(Ordering::SeqCst), 1);
         assert_eq!(calls["press_key"].load(Ordering::SeqCst), 1);
         assert_eq!(calls["type_text"].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_menu_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let result = InvokeMenuTool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 1,
+                "path": ["File", "Save"]
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
     }
 }

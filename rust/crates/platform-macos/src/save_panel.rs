@@ -39,6 +39,8 @@ pub enum SavePanelAction<'a> {
         ax_identifier: Option<&'a str>,
         is_double_click: bool,
     },
+    RightClick,
+    Drag,
     PressKey {
         key: &'a str,
         modifiers: &'a [&'a str],
@@ -187,6 +189,22 @@ pub fn evaluate_save_panel_guard(
                 category: "panel_double_click",
                 reason: "Double-clicking inside an Open/Save panel can immediately overwrite or \
                          open files; nothing was sent."
+                    .into(),
+            };
+        }
+        SavePanelAction::RightClick => {
+            return SavePanelDecision::Refuse {
+                category: "panel_right_click",
+                reason: "Right-clicking inside an Open/Save panel can open file-management \
+                         context menus; nothing was sent."
+                    .into(),
+            };
+        }
+        SavePanelAction::Drag => {
+            return SavePanelDecision::Refuse {
+                category: "panel_drag",
+                reason: "Dragging inside an Open/Save panel can move files or retarget the \
+                         panel directory; nothing was sent."
                     .into(),
             };
         }
@@ -726,6 +744,123 @@ fn probe_ax_panel(
     }
 }
 
+/// Select on-screen out-of-process `openAndSavePanelService` windows that may
+/// be attached to or covering `(target_pid, target_window_id)`.
+///
+/// Sandboxed macOS host apps (e.g. TextEdit, Preview, Safari) host their
+/// Open/Save sheets and panels in `com.apple.appkit.xpc.openAndSavePanelService`,
+/// leaving `frontmost_pid()` pointing at the host app and `probe_ax_panel(host_pid)`
+/// blind to the XPC sheet. We associate an XPC panel window with the target when:
+/// 1. `target_pid` is currently frontmost (covers both attached sheets and
+///    standalone XPC dialogs hosted by the active app), OR
+/// 2. the XPC panel overlaps a targeted on-screen window of `target_pid` and is
+///    stacked at or above it in WindowServer order (covers backgrounded host
+///    windows with an attached XPC sheet).
+fn associated_xpc_panel_windows<FIsXpc>(
+    windows: &[crate::windows::WindowInfo],
+    target_pid: i32,
+    target_window_id: Option<u32>,
+    frontmost_pid: Option<i32>,
+    is_xpc_panel: FIsXpc,
+) -> Vec<&crate::windows::WindowInfo>
+where
+    FIsXpc: Fn(&crate::windows::WindowInfo) -> bool,
+{
+    let host_windows: Vec<&crate::windows::WindowInfo> = windows
+        .iter()
+        .filter(|w| {
+            w.is_on_screen
+                && w.pid == target_pid
+                && target_window_id.is_none_or(|wid| w.window_id == wid)
+        })
+        .collect();
+    let target_is_frontmost = frontmost_pid == Some(target_pid);
+
+    windows
+        .iter()
+        .filter(|panel| panel.is_on_screen && panel.pid != target_pid && is_xpc_panel(panel))
+        .filter(|panel| {
+            if target_is_frontmost {
+                return true;
+            }
+            host_windows.iter().any(|host| {
+                let overlaps = crate::windows::overlap_area(&panel.bounds, &host.bounds) > 0.0;
+                let stacked_above_or_equal = panel.layer > host.layer
+                    || (panel.layer == host.layer
+                        && panel
+                            .z_index
+                            .zip(host.z_index)
+                            .is_none_or(|(panel_z, host_z)| panel_z >= host_z));
+                overlaps && stacked_above_or_equal
+            })
+        })
+        .collect()
+}
+
+/// Guard an input action addressed to `(pid, window_id)` using injectable
+/// window/panel probes (production uses live WindowServer + AX probes).
+#[allow(clippy::too_many_arguments)]
+fn guard_target_action_with<FDirect, FWindows, FFront, FIsXpc, FXpcProbe>(
+    pid: i32,
+    window_id: Option<u32>,
+    action: SavePanelAction<'_>,
+    home: &Path,
+    direct_probe: FDirect,
+    on_screen_windows: FWindows,
+    frontmost_pid: FFront,
+    is_xpc_panel: FIsXpc,
+    xpc_probe: FXpcProbe,
+) -> Result<(), ToolResult>
+where
+    FDirect: FnOnce(i32, Option<u32>) -> Option<LivePanelContext>,
+    FWindows: FnOnce() -> Vec<crate::windows::WindowInfo>,
+    FFront: FnOnce() -> Option<i32>,
+    FIsXpc: Fn(&crate::windows::WindowInfo) -> bool,
+    FXpcProbe: Fn(i32, u32) -> LivePanelContext,
+{
+    if let Some(ctx) = direct_probe(pid, window_id) {
+        enforce_context(
+            ctx.panel_dir.as_deref(),
+            ctx.proposed_filename.as_deref(),
+            home,
+            action.clone(),
+        )?;
+        return Ok(());
+    }
+    let windows = on_screen_windows();
+    let frontmost = frontmost_pid();
+    for panel in associated_xpc_panel_windows(&windows, pid, window_id, frontmost, is_xpc_panel) {
+        let ctx = xpc_probe(panel.pid, panel.window_id);
+        enforce_context(
+            ctx.panel_dir.as_deref(),
+            ctx.proposed_filename.as_deref(),
+            home,
+            action.clone(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Guard a single `(pid, window_id)` directly without cross-scanning other
+/// processes' XPC panel windows (used internally by `guard_frontmost_action`
+/// after it has already enumerated XPC panels).
+fn guard_direct_target_action(
+    pid: i32,
+    window_id: Option<u32>,
+    action: SavePanelAction<'_>,
+    home: &Path,
+) -> Result<(), ToolResult> {
+    let Some(ctx) = detect_live_panel(pid, window_id) else {
+        return Ok(());
+    };
+    enforce_context(
+        ctx.panel_dir.as_deref(),
+        ctx.proposed_filename.as_deref(),
+        home,
+        action,
+    )
+}
+
 /// Guard an input action addressed to `(pid, window_id)`.
 pub fn guard_target_action(
     pid: i32,
@@ -743,15 +878,22 @@ pub fn guard_target_action(
             );
         }
     }
-    let Some(ctx) = detect_live_panel(pid, window_id) else {
-        return Ok(());
-    };
     let home = current_home_dir();
-    enforce_context(
-        ctx.panel_dir.as_deref(),
-        ctx.proposed_filename.as_deref(),
-        &home,
+    guard_target_action_with(
+        pid,
+        window_id,
         action,
+        &home,
+        detect_live_panel,
+        crate::windows::on_screen_windows_any_layer,
+        crate::apps::frontmost_pid,
+        crate::windows::is_open_or_save_panel_window,
+        |xpc_pid, xpc_wid| {
+            probe_ax_panel(xpc_pid, Some(xpc_wid), true).unwrap_or(LivePanelContext {
+                panel_dir: None,
+                proposed_filename: None,
+            })
+        },
     )
 }
 
@@ -825,15 +967,66 @@ pub fn guard_frontmost_action(action: SavePanelAction<'_>) -> Result<(), ToolRes
         }
     }
     // Check any active on-screen XPC Open/Save panel service window first.
+    let home = current_home_dir();
     for window in crate::windows::on_screen_windows_any_layer() {
         if crate::windows::is_open_or_save_panel_window(&window) {
-            guard_target_action(window.pid, Some(window.window_id), action.clone())?;
+            guard_direct_target_action(
+                window.pid,
+                Some(window.window_id),
+                action.clone(),
+                &home,
+            )?;
         }
     }
     let Some(pid) = crate::apps::frontmost_pid() else {
         return Ok(());
     };
-    guard_target_action(pid, None, action)
+    guard_direct_target_action(pid, None, action, &home)
+}
+
+/// Guard a desktop-scope drag across `points` (start, intermediate, and end).
+///
+/// Refuses fail-closed if any point along the drag covers an Open/Save panel
+/// window, preventing drag-and-drop file moves or directory retargeting.
+pub fn guard_desktop_points_drag(points: &[(f64, f64)]) -> Result<(), ToolResult> {
+    #[cfg(test)]
+    if let Some(shown) = fixture::shown() {
+        if points.iter().any(|&(x, y)| shown.covers_point(x, y)) {
+            return enforce_context(
+                shown.panel_dir.as_deref(),
+                shown.proposed_filename.as_deref(),
+                &shown.home_dir,
+                SavePanelAction::Drag,
+            );
+        }
+    }
+    if points.is_empty() {
+        return Ok(());
+    }
+    let own_pid = std::process::id() as i32;
+    let home = current_home_dir();
+    let covering = crate::windows::on_screen_windows_any_layer()
+        .into_iter()
+        .filter(|w| {
+            w.pid != own_pid
+                && points.iter().any(|&(x, y)| {
+                    x >= w.bounds.x
+                        && x < w.bounds.x + w.bounds.width
+                        && y >= w.bounds.y
+                        && y < w.bounds.y + w.bounds.height
+                })
+        });
+    for window in covering {
+        if let Some(ctx) = detect_live_panel(window.pid, Some(window.window_id)) {
+            enforce_context(
+                ctx.panel_dir.as_deref(),
+                ctx.proposed_filename.as_deref(),
+                &home,
+                SavePanelAction::Drag,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn enforce_context(
@@ -1270,5 +1463,184 @@ mod tests {
             Some(PathBuf::from("/Users/alice/Documents"))
         );
         assert_eq!(parse_file_url_to_path("https://example.com/a"), None);
+    }
+
+    fn test_window(
+        window_id: u32,
+        pid: i32,
+        app_name: &str,
+        bounds: (f64, f64, f64, f64),
+        layer: i32,
+        z_index: usize,
+    ) -> crate::windows::WindowInfo {
+        let (x, y, width, height) = bounds;
+        crate::windows::WindowInfo {
+            window_id,
+            pid,
+            app_name: app_name.into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer,
+            z_index: Some(z_index),
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        }
+    }
+
+    #[test]
+    fn guard_target_action_cross_scans_xpc_save_panel_attached_to_host_app() {
+        let host_pid = 500;
+        let host_wid = 10;
+        let xpc_pid = 900;
+        let xpc_wid = 20;
+        let other_pid = 600;
+        let other_wid = 30;
+        let home = home();
+
+        let windows = vec![
+            // XPC sheet sitting over the host document window (higher z_index = in front).
+            test_window(
+                xpc_wid,
+                xpc_pid,
+                "Open and Save Panel Service",
+                (120.0, 100.0, 500.0, 350.0),
+                0,
+                10,
+            ),
+            // Sandboxed host document window behind its sheet.
+            test_window(
+                host_wid,
+                host_pid,
+                "TextEdit",
+                (100.0, 80.0, 700.0, 500.0),
+                0,
+                9,
+            ),
+            // Unrelated background app far away on screen.
+            test_window(
+                other_wid,
+                other_pid,
+                "Calculator",
+                (950.0, 600.0, 250.0, 300.0),
+                0,
+                5,
+            ),
+        ];
+
+        // Even when probe_ax_panel(host_pid) misses the out-of-process XPC sheet
+        // (direct_probe returns None), targeting (host_pid, host_wid) must cross-scan
+        // the XPC panel window and fail closed.
+        let err = guard_target_action_with(
+            host_pid,
+            Some(host_wid),
+            SavePanelAction::Click {
+                ax_identifier: Some("OKButton"),
+                is_double_click: false,
+            },
+            &home,
+            |_, _| None,
+            || windows.clone(),
+            || Some(other_pid),
+            crate::windows::is_open_or_save_panel_window,
+            |_, _| LivePanelContext {
+                panel_dir: None,
+                proposed_filename: None,
+            },
+        )
+        .expect_err("attached XPC save panel sheet must refuse fail-closed");
+        assert_eq!(err.is_error, Some(true));
+        let structured = err.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], SAVE_PANEL_RESTRICTED);
+        assert_eq!(structured["refusal"]["category"], "unreadable_panel_folder");
+        assert_eq!(structured["effect_started"], false);
+
+        // Standalone non-overlapping XPC save panel while host_pid is frontmost must
+        // also refuse fail-closed when targeting host_pid.
+        let standalone_windows = vec![
+            test_window(
+                xpc_wid,
+                xpc_pid,
+                "Open and Save Panel Service",
+                (850.0, 100.0, 500.0, 350.0),
+                0,
+                10,
+            ),
+            test_window(
+                host_wid,
+                host_pid,
+                "TextEdit",
+                (50.0, 80.0, 400.0, 300.0),
+                0,
+                9,
+            ),
+        ];
+        let front_err = guard_target_action_with(
+            host_pid,
+            Some(host_wid),
+            SavePanelAction::PressKey {
+                key: "Return",
+                modifiers: &[],
+            },
+            &home,
+            |_, _| None,
+            || standalone_windows,
+            || Some(host_pid),
+            crate::windows::is_open_or_save_panel_window,
+            |_, _| LivePanelContext {
+                panel_dir: Some(PathBuf::from("/Users/alice/.ssh")),
+                proposed_filename: Some("id_rsa".into()),
+            },
+        )
+        .expect_err("frontmost host app with XPC save panel must refuse");
+        let front_structured = front_err.structured_content.expect("structured refusal");
+        assert_eq!(front_structured["code"], SAVE_PANEL_RESTRICTED);
+        assert_eq!(front_structured["refusal"]["category"], "protected_folder");
+
+        // Unrelated non-frontmost, non-overlapping background app is not falsely refused.
+        let unrelated = guard_target_action_with(
+            other_pid,
+            Some(other_wid),
+            SavePanelAction::Click {
+                ax_identifier: None,
+                is_double_click: false,
+            },
+            &home,
+            |_, _| None,
+            || windows,
+            || Some(host_pid),
+            crate::windows::is_open_or_save_panel_window,
+            |_, _| LivePanelContext {
+                panel_dir: None,
+                proposed_filename: None,
+            },
+        );
+        assert!(unrelated.is_ok(), "unrelated background app must stay allowed");
+    }
+
+    #[test]
+    fn right_click_and_drag_inside_save_panel_are_always_refused() {
+        let home = home();
+        let safe_dir = Some(Path::new("/Users/alice/Documents"));
+        assert!(matches!(
+            evaluate_save_panel_guard(safe_dir, Some("notes.txt"), &home, SavePanelAction::RightClick),
+            SavePanelDecision::Refuse {
+                category: "panel_right_click",
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_save_panel_guard(safe_dir, Some("notes.txt"), &home, SavePanelAction::Drag),
+            SavePanelDecision::Refuse {
+                category: "panel_drag",
+                ..
+            }
+        ));
     }
 }

@@ -190,6 +190,9 @@ impl Tool for DragTool {
 impl DragTool {
     async fn invoke_in(&self, args: Value, space: super::window_points::PointSpace) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
@@ -211,13 +214,11 @@ impl DragTool {
                     let duration_ms = input.duration_ms.unwrap_or(500).min(10_000);
                     let steps = input.steps.unwrap_or(20).clamp(1, 200) as usize;
                     // Every point the gesture is delivered at, not only its ends.
-                    if let Some(refusal) = super::desktop_pointer_guard::protected_refusal(
-                        "drag",
-                        &crate::input::mouse::foreground_drag_points(
-                            from_x, from_y, to_x, to_y, steps,
-                        ),
-                    )
-                    .await
+                    let drag_points = crate::input::mouse::foreground_drag_points(
+                        from_x, from_y, to_x, to_y, steps,
+                    );
+                    if let Some(refusal) =
+                        super::desktop_pointer_guard::protected_refusal("drag", &drag_points).await
                     {
                         return refusal;
                     }
@@ -227,6 +228,10 @@ impl DragTool {
                         vec![(from_x, from_y), (to_x, to_y)],
                     )
                     .await
+                    {
+                        return refusal;
+                    }
+                    if let Err(refusal) = crate::save_panel::guard_desktop_points_drag(&drag_points)
                     {
                         return refusal;
                     }
@@ -344,6 +349,13 @@ impl DragTool {
             if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
                 return refusal;
             }
+        }
+        if let Err(refusal) = crate::save_panel::guard_target_action(
+            pid,
+            window_id,
+            crate::save_panel::SavePanelAction::Drag,
+        ) {
+            return refusal;
         }
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);
@@ -1575,5 +1587,67 @@ mod tests {
             &rungs,
         );
         assert_eq!(structured["escalation"]["recommended"], "foreground");
+    }
+
+    #[tokio::test]
+    async fn drag_refuses_when_screen_is_locked() {
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = DragTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 1,
+                "from_x": 10,
+                "from_y": 10,
+                "to_x": 50,
+                "to_y": 50
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[tokio::test]
+    async fn drag_refuses_inside_save_panel_window_and_desktop_scope() {
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel =
+            crate::save_panel::fixture::PanelShown::in_dir("/Users/testuser/Documents", Some("notes.txt"))
+                .install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = DragTool::new(state);
+
+        let win_res = tool
+            .invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "from_x": 10,
+                "from_y": 10,
+                "to_x": 50,
+                "to_y": 50
+            }))
+            .await;
+        assert_eq!(win_res.is_error, Some(true));
+        let win_structured = win_res.structured_content.expect("structured refusal");
+        assert_eq!(
+            win_structured["code"],
+            crate::save_panel::SAVE_PANEL_RESTRICTED
+        );
+        assert_eq!(win_structured["refusal"]["category"], "panel_drag");
+        assert_eq!(win_structured["effect_started"], false);
+
+        // Direct desktop-scope drag guard also refuses when points cover the panel.
+        let desk_err = crate::save_panel::guard_desktop_points_drag(&[(10.0, 10.0), (50.0, 50.0)])
+            .expect_err("desktop drag over save panel must refuse");
+        assert_eq!(desk_err.is_error, Some(true));
+        let desk_structured = desk_err.structured_content.expect("structured refusal");
+        assert_eq!(
+            desk_structured["code"],
+            crate::save_panel::SAVE_PANEL_RESTRICTED
+        );
+        assert_eq!(desk_structured["refusal"]["category"], "panel_drag");
+        assert_eq!(desk_structured["effect_started"], false);
     }
 }

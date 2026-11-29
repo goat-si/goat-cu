@@ -138,11 +138,16 @@ fn popup_window_ids(pid: i32) -> Vec<u32> {
         .collect()
 }
 
+/// Bounded AX IPC timeout for closing stray menus so a hung background app
+/// cannot block input dispatch for macOS's default 6-second AX timeout.
+const CANCEL_MENU_AX_TIMEOUT_SECS: f32 = 0.5;
+
 /// Send `AXCancel` to each open menu that is a direct child of `pid`'s
 /// application element. Returns how many menus accepted it.
 fn cancel_app_menus(pid: i32) -> usize {
     use crate::ax::bindings::{
         copy_children_checked, copy_string_attr, perform_action, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout,
     };
     use core_foundation::base::{CFRelease, CFTypeRef};
     // SAFETY: every element created or copied here is released before return.
@@ -151,8 +156,10 @@ fn cancel_app_menus(pid: i32) -> usize {
         if app.is_null() {
             return 0;
         }
+        AXUIElementSetMessagingTimeout(app, CANCEL_MENU_AX_TIMEOUT_SECS);
         let mut cancelled = 0;
         for child in copy_children_checked(app).unwrap_or_default() {
+            AXUIElementSetMessagingTimeout(child, CANCEL_MENU_AX_TIMEOUT_SECS);
             if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu")
                 && perform_action(child, "AXCancel") == 0
             {

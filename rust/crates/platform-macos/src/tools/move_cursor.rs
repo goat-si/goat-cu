@@ -81,6 +81,9 @@ impl Tool for MoveCursorTool {
 impl MoveCursorTool {
     async fn invoke_in(&self, args: Value, space: super::window_points::PointSpace) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
+            return refusal;
+        }
         if args.opt_str("scope").as_deref() == Some("desktop") {
             let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
                 Ok(input) => input,
@@ -516,5 +519,26 @@ mod tests {
         assert!(hover.load(Ordering::SeqCst));
         assert!(!overlay_only.load(Ordering::SeqCst));
         assert!(result.structured_content.is_none());
+    }
+
+    #[tokio::test]
+    async fn move_cursor_refuses_when_screen_is_locked() {
+        use super::{MoveCursorTool, ToolState};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _locked = crate::lockscreen::fixture::ScreenLocked::start();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = MoveCursorTool::new(state);
+        let result = tool
+            .invoke(serde_json::json!({
+                "x": 100,
+                "y": 100
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
+        assert_eq!(structured["effect_started"], false);
     }
 }
