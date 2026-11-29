@@ -552,12 +552,10 @@ fn current_releases(
     released
         .into_iter()
         .filter(|&(key, code, ticket)| {
-            table
-                .get(&(key, code))
-                .copied()
-                .unwrap_or_default()
-                .generation
-                == ticket
+            // Not pressed since the ticket, and no press begun but unsent,
+            // which may yet reach the server after this release.
+            let state = table.get(&(key, code)).copied().unwrap_or_default();
+            state.generation == ticket && state.unsent == 0
         })
         .filter_map(|(key, code, _)| xtest_held(key, code))
         .collect()
@@ -926,6 +924,17 @@ mod system_releaser_tests {
             current_releases(&table, [after_failure]),
             vec![Held::Key(209)]
         );
+        drop(table);
+
+        // Press A begins and stalls unsent; press B of the same key goes out
+        // and is released with its own ticket. B's confirmation must not
+        // clear the key while A may still reach the server.
+        let stalled = begin_xtest_press(true, 214);
+        let pressed = begin_xtest_press(true, 214);
+        let own = (true, 214, pressed.generation());
+        pressed.sent();
+        assert!(current_releases(&presses(), [own]).is_empty());
+        stalled.sent();
     }
 }
 
