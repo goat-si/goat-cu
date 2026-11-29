@@ -89,7 +89,8 @@ impl Fixture {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class.lpszClassName,
-                w!(""),
+                // Titled: window lookups by pid list only titled windows.
+                w!("Input fixture"),
                 WS_OVERLAPPEDWINDOW,
                 // On screen: the shell treats a window parked at -32000 like a
                 // minimized one and may not place it on the current desktop.
