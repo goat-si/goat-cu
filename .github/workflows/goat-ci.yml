@@ -702,6 +702,12 @@ jobs:
             ~/.cargo/git
             rust/target
           key: goat-test-macos-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+      - name: platform-macos unit tests
+        working-directory: rust
+        run: cargo test --locked -p platform-macos --lib
+      - name: macOS FG+BG bench regression gate (unit)
+        working-directory: rust
+        run: cargo test --locked -p cua-driver-e2e --test macos_fg_bg_bench_test
       - name: Protocol schema contract
         working-directory: rust
         env:

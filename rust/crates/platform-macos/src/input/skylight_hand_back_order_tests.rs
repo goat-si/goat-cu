@@ -190,6 +190,55 @@ fn hand_back_waits_for_drain_probe_after_last_key_post() {
 }
 
 #[test]
+fn drain_probe_still_runs_when_settle_exceeds_ax_echo_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let _serial = key_scope_tests_serial();
+    static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    PROBE_CALLS.store(0, Ordering::SeqCst);
+
+    fn count_probe(_pid: pid_t, budget: Duration) -> KeyFocus {
+        assert!(
+            budget >= Duration::from_millis(10),
+            "drain probe timeout must keep 10ms floor, got {budget:?}"
+        );
+        PROBE_CALLS.fetch_add(1, Ordering::SeqCst);
+        KeyFocus {
+            window: Some(2),
+            element_window: Some(2),
+        }
+    }
+
+    let env = FakeEnv::new(true, 1, false);
+    let ops = ScopeOps {
+        window_order: |_| vec![1, 2],
+        hand_back: |_, _, _, _| HandBack::Restored,
+    };
+    let mut scope = enter_scope_with(&env, ops, -99_135, 2, FastPathEligibility::Ineligible)
+        .expect("enter scope");
+    scope.set_drain_probe(count_probe);
+    // Simulate scheduler oversleep past ax_echo_budget during min_settle_after_key_up.
+    scope.set_drain_policy(HandBackDrainPolicy {
+        ax_echo_budget: Duration::from_millis(5),
+        min_settle_after_key_up: Duration::from_millis(15),
+        keep_for_batch_window: None,
+    });
+    scope.note_key_post_at(Instant::now());
+    let outcome = scope.finish();
+    assert!(await_key_restores_for_pid(
+        Some(-99_135),
+        Duration::from_secs(2)
+    ));
+    assert!(matches!(outcome, HandBack::DeferredAfterDrain { .. }));
+    assert_eq!(
+        PROBE_CALLS.load(Ordering::SeqCst),
+        1,
+        "oversleeping settle must not skip the main-thread AX drain fence"
+    );
+}
+
+#[test]
 fn already_key_skips_records_for_non_vcl_when_element_window_absent() {
     let _serial = key_scope_tests_serial();
     let focus = KeyFocus {
