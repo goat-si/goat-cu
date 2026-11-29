@@ -375,6 +375,12 @@ pub fn decide(
     if is_plain_escape(input.input) {
         return Ok(());
     }
+    // The first click of a double click on a dialog button can close the
+    // dialog; the next lands on whatever window is exposed, which nothing
+    // has checked.
+    if matches!(input.input, DialogInput::Click { double: true, .. }) && input.cancel_hit {
+        return Err(refusal("multi_click_on_button"));
+    }
     if matches!(input.input, DialogInput::Click { double: true, .. }) && input.item_list_hit {
         return Err(refusal("item_list_double_click"));
     }
@@ -580,12 +586,15 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         }
         let mut cancel_hit = false;
         let mut item_list_hit = false;
+        // Unknown until a hit test finds the point inside the dialog.
+        let mut button_hit = true;
         if let DialogInput::Click {
             screen_point: Some((x, y)),
             ..
         } = input
         {
             if let Some(first) = hit_in(root, *x, *y) {
+                button_hit = class(first) == "Button";
                 let mut hit = first;
                 while !hit.0.is_null() && hit != root {
                     item_list_hit |= GetDlgCtrlID(hit) == 1120 || class(hit) == "SHELLDLL_DefView";
@@ -607,6 +616,12 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         // Check unconditional exits before querying any dialog text.
         if (cancel_hit && is_single_click(input)) || is_plain_escape(input) {
             return Ok(());
+        }
+        // The first click of a double click on a dialog button (Save, Open,
+        // Cancel) can close the dialog; the next lands on whatever window is
+        // exposed, which nothing has checked.
+        if matches!(input, DialogInput::Click { double: true, .. }) && button_hit {
+            return Err(refusal("multi_click_on_button"));
         }
         if matches!(input, DialogInput::Click { double: true, .. }) && item_list_hit {
             return Err(refusal("item_list_double_click"));
@@ -857,19 +872,15 @@ mod tests {
             cancel_hit: true,
             item_list_hit: false,
         };
-        assert_eq!(
-            decide(&on_cancel, None, None).unwrap_err().reason,
-            "folder_unreadable"
-        );
-        assert!(decide(
-            &on_cancel,
-            Some(&DialogState {
-                folder: r"C:\Windows".into(),
-                filename: "bad.exe".into()
-            }),
-            Some(&folders())
-        )
-        .is_err());
+        // Refused even when the destination itself is fine.
+        for state in [None, Some(state("good.txt"))] {
+            assert_eq!(
+                decide(&on_cancel, state.as_ref(), Some(&folders()))
+                    .unwrap_err()
+                    .reason,
+                "multi_click_on_button"
+            );
+        }
     }
 
     #[test]
