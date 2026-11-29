@@ -55,13 +55,13 @@ fn identity_change(previous: &(u32, String), current: &(u32, String)) -> Option<
     }
 }
 
-/// The verdict to report and whether to cache it, given whether Windows
-/// would drop the Driver's input to the foreground window around the probe.
-/// A probe key sent to an elevated foreground window is dropped by the
+/// The verdict to report and whether to cache it, given whether the
+/// foreground window around the probe was one the Driver may not send input
+/// to. A probe key sent to an elevated foreground window is dropped by the
 /// system, which looks exactly like swallowed input; caching that would
 /// refuse input to every other window for the cache's lifetime.
-pub fn settle(probed: Verdict, foreground_blocked: bool) -> (Verdict, bool) {
-    if foreground_blocked && probed == Verdict::Swallowed {
+pub fn settle(probed: Verdict, foreground_refused: bool) -> (Verdict, bool) {
+    if foreground_refused && probed == Verdict::Swallowed {
         (Verdict::Unknown, false)
     } else {
         (probed, true)
@@ -151,24 +151,37 @@ mod platform {
             }
             cache.last_invalidation_reason = Some("expired".into());
         }
-        if foreground_blocked() {
-            // A probe would only measure the integrity boundary.
+        if foreground_refused() {
+            // The probe key goes to the foreground window, so it is held to
+            // the same checks as any other input; against an elevated window
+            // it would also only measure the integrity boundary.
             return Verdict::Unknown;
         }
-        let (value, cacheable) = super::settle(probe(), foreground_blocked());
+        let (value, cacheable) = super::settle(probe(), foreground_refused());
         if cacheable {
             cache.value = Some((value, Instant::now()));
         }
         value
     }
 
-    /// Whether Windows would drop the Driver's input to the current
-    /// foreground window: a higher-integrity or elevated process, or one
-    /// whose level cannot be read.
-    fn foreground_blocked() -> bool {
+    /// Whether the input preflight refuses the current foreground window: a
+    /// security prompt or secure desktop, a higher-integrity or elevated
+    /// process (or one whose level cannot be read), or a file dialog that
+    /// cannot be safely used.
+    fn foreground_refused() -> bool {
         let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        !foreground.0.is_null()
-            && crate::input::uipi::preflight_target(foreground.0 as u64).is_err()
+        if foreground.0.is_null() {
+            return false;
+        }
+        let hwnd = foreground.0 as u64;
+        crate::security_prompt::refuse_target(
+            cua_driver_core::security_prompt::PromptInput::Refuse,
+            hwnd,
+        )
+        .is_err()
+            || crate::input::uipi::preflight_target(hwnd).is_err()
+            || crate::save_panel::refuse_input(hwnd, &crate::save_panel::DialogInput::Generic)
+                .is_err()
     }
 
     fn override_verdict() -> Option<Verdict> {

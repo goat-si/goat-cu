@@ -105,7 +105,16 @@ impl Tool for TypeTextTool {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            // Follow the user's foreground after the cursor wait.
+            // Check the current foreground before the cursor moves, then
+            // follow the user's foreground after the cursor wait and check
+            // that window again below.
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::TypeText { text: &text },
+            ) {
+                return refusal;
+            }
             let hwnd = match crate::desktop_target::after_cursor(
                 position_keyboard_cursor(&self.state, &args, hwnd, None),
                 crate::input::mouse::foreground_window,

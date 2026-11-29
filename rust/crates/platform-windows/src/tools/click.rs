@@ -819,12 +819,6 @@ impl Tool for ClickTool {
                 }
             }
         };
-        // The no-activate guard below changes the target's window style, so
-        // the target checks run first; the file-dialog check runs once the
-        // click point is known.
-        if let Err(refusal) = crate::input_preflight::check_target(&args, hwnd) {
-            return refusal;
-        }
         let capture_point = if args.get("capture_id").is_some() {
             if elem_idx.is_some()
                 || x.is_none()
@@ -858,18 +852,18 @@ impl Tool for ClickTool {
             None
         };
 
-        // Arm this only after capture admission so stale or mismatched IDs have
-        // no native side effect before the click is refused.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => {
-                match crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(
-                    h as *mut _,
-                )) {
-                    Ok(guard) => Some(guard),
-                    Err(error) => return ToolResult::error(error.to_string()),
-                }
+        // The no-activate guard changes the target's window style, so each
+        // branch arms it only after capture admission and its full input
+        // preflight: a refused click leaves the window untouched.
+        let arm_noact = || -> Result<Option<crate::input::NoActivateGuard>, ToolResult> {
+            match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+                (true, Some(h)) => crate::input::NoActivateGuard::arm(
+                    windows::Win32::Foundation::HWND(h as *mut _),
+                )
+                .map(Some)
+                .map_err(|error| ToolResult::error(error.to_string())),
+                _ => Ok(None),
             }
-            _ => None,
         };
 
         if let Some(idx) = elem_idx {
@@ -886,6 +880,10 @@ impl Tool for ClickTool {
             ) {
                 return refusal;
             }
+            let _noact = match arm_noact() {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
             // For MSAA elements, route by role:
             //   - `action:"expand"` on BUTTONDROPDOWN → SendInput at the
@@ -1558,6 +1556,10 @@ impl Tool for ClickTool {
             ) {
                 return refusal;
             }
+            let _noact = match arm_noact() {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
             crate::overlay::send_command(

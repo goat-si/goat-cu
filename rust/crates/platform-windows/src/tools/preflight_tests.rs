@@ -83,7 +83,7 @@ async fn every_mutating_tool_refuses_before_any_input() {
                 state: state.clone(),
             }),
             with(json!({"x": 15, "y": 15, "_native_coordinates": true})),
-            "target",
+            "click",
         ),
         (
             "double_click",

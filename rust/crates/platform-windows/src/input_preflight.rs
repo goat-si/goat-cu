@@ -27,13 +27,8 @@ pub fn check(args: &Value, hwnd: u64, input: &DialogInput<'_>) -> Result<(), Too
 }
 
 /// The checks that need only the target window: a security prompt, then an
-/// integrity or elevation block. Tools that change the window before they
-/// know the exact input (a no-activate style, say) run this first.
-pub fn check_target(args: &Value, hwnd: u64) -> Result<(), ToolResult> {
-    #[cfg(test)]
-    if let Some(refusal) = forced::refusal(&DialogInput::Generic) {
-        return Err(refusal);
-    }
+/// integrity or elevation block.
+fn check_target(args: &Value, hwnd: u64) -> Result<(), ToolResult> {
     let prompt = PromptInput::from_args(args);
     crate::security_prompt::refuse_target(prompt, hwnd).map_err(|r| r.tool_result())?;
     crate::input::uipi::preflight_target(hwnd).map_err(|r| r.tool_result())?;

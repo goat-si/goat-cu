@@ -100,6 +100,16 @@ fn chord_pastes(input: &DialogInput<'_>) -> bool {
     }
 }
 
+/// Whether typed text can commit the dialog itself: Enter commits, and Tab
+/// moves focus to a button that a later character can press. The name the
+/// box would hold at that moment depends on the caret, the selection and
+/// autocomplete, none of which can be checked first, so such text is
+/// refused. Typing the name and then pressing Enter works: the key press is
+/// checked against the name actually in the box.
+fn text_commits(input: &DialogInput<'_>) -> bool {
+    matches!(input, DialogInput::TypeText { text } if text.contains(['\r', '\n', '\t']))
+}
+
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
     match input {
         DialogInput::Key { key, modifiers } => {
@@ -364,6 +374,9 @@ pub fn decide(
     if chord_pastes(input.input) {
         return Err(refusal("paste_unverified"));
     }
+    if text_commits(input.input) {
+        return Err(refusal("text_commits"));
+    }
     let state = state.ok_or_else(|| refusal("folder_unreadable"))?;
     if state.folder.trim().is_empty() {
         return Err(refusal("folder_unreadable"));
@@ -593,6 +606,9 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         }
         if chord_pastes(input) {
             return Err(refusal("paste_unverified"));
+        }
+        if text_commits(input) {
+            return Err(refusal("text_commits"));
         }
         let folder = children
             .iter()
@@ -974,11 +990,34 @@ mod tests {
         // Appended to the name already in the box.
         let input = DialogInput::TypeText { text: ".exe" };
         assert!(decide(&facts(&input), Some(&state("report")), Some(&folders())).is_err());
-        let input = DialogInput::TypeText {
-            text: "report.txt\n",
-        };
+        let input = DialogInput::TypeText { text: "report.txt" };
         assert!(decide(&facts(&input), Some(&state("")), Some(&folders())).is_ok());
         assert!(decide(&facts(&input), None, Some(&folders())).is_err());
+    }
+
+    #[test]
+    fn typed_text_that_can_commit_is_refused() {
+        // With "evil.psx" in the box and "x" selected, "1\n" would commit
+        // "evil.ps1"; the caret, selection and autocomplete cannot be read
+        // first, so any Enter or Tab in typed text is refused.
+        for text in ["1\n", "report.txt\n", "report.txt\r", "a\t ", "\t"] {
+            let input = DialogInput::TypeText { text };
+            assert_eq!(
+                decide(&facts(&input), Some(&state("evil.psx")), Some(&folders()))
+                    .unwrap_err()
+                    .reason,
+                "text_commits",
+                "{text:?}"
+            );
+        }
+        // Without a commit, the later Enter is checked against the real name.
+        let input = DialogInput::TypeText { text: "1" };
+        assert!(decide(&facts(&input), Some(&state("evil.psx")), Some(&folders())).is_ok());
+        let enter = DialogInput::Key {
+            key: "enter",
+            modifiers: &[],
+        };
+        assert!(decide(&facts(&enter), Some(&state("evil.ps1")), Some(&folders())).is_err());
     }
 
     #[test]
