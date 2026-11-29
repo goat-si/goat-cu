@@ -21,6 +21,88 @@
 #[cfg(any(target_os = "windows", test))]
 use anyhow::bail;
 use anyhow::Result;
+
+#[cfg(any(target_os = "windows", test))]
+fn affinity_refusal_reason(affinity: u32) -> Option<&'static str> {
+    match affinity {
+        0 => None,
+        1 => Some("display_affinity_monitor"),
+        0x11 => Some("display_affinity_exclude_from_capture"),
+        _ => Some("display_affinity_unknown"),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn check_capture_affinity(window_id: u64) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsWindow};
+    let hwnd = HWND(window_id as *mut _);
+    let mut affinity = 0;
+    let reason = match unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } {
+        Ok(()) => affinity_refusal_reason(affinity),
+        Err(error) => {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Err(error.into());
+            }
+            // A failed query is no evidence of protection, and capturing a
+            // protected window yields only black pixels, so capture proceeds.
+            tracing::warn!(target: "cua-driver", "GetWindowDisplayAffinity failed for hwnd 0x{window_id:x}: {error}; capturing without the affinity check");
+            None
+        }
+    };
+    if let Some(reason) = reason {
+        return Err(anyhow::Error::new(crate::input_refusal::InputRefused::new(
+            crate::input_refusal::CAPTURE_EXCLUDED, reason,
+            "This window protects its contents from capture, so a screenshot would be black. Use the accessibility tree instead.",
+        ).with("window_id", window_id)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::affinity_refusal_reason;
+    #[test]
+    fn affinity_values_fail_closed() {
+        assert_eq!(affinity_refusal_reason(0), None);
+        assert_eq!(affinity_refusal_reason(1), Some("display_affinity_monitor"));
+        assert_eq!(
+            affinity_refusal_reason(0x11),
+            Some("display_affinity_exclude_from_capture")
+        );
+        for value in [2, 0x10, u32::MAX] {
+            assert_eq!(
+                affinity_refusal_reason(value),
+                Some("display_affinity_unknown")
+            );
+        }
+    }
+
+    #[test]
+    fn capture_refusal_never_enters_fallback() {
+        use std::cell::Cell;
+        let called = Cell::new(false);
+        let error = anyhow::Error::new(
+            crate::input_refusal::InputRefused::new(
+                crate::input_refusal::CAPTURE_EXCLUDED,
+                "display_affinity_monitor",
+                "protected",
+            )
+            .with("window_id", 42_u64),
+        );
+        let result: anyhow::Result<()> = super::resolve_window_capture_fallback(Err(error), || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(!called.get());
+        let refusal = crate::input_refusal::refusal_from_error(&result.unwrap_err())
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(refusal["code"], "capture_excluded");
+        assert_eq!(refusal["refusal"]["reason"], "display_affinity_monitor");
+        assert_eq!(refusal["refusal"]["window_id"], 42);
+    }
+}
 #[cfg(target_os = "windows")]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 #[cfg(target_os = "windows")]
@@ -277,11 +359,20 @@ fn screenshot_window_via_wgc_checked(hwnd: u64) -> Result<(Vec<u8>, u32, u32, Fr
     match hardware {
         Ok(frame) => Ok(frame),
         Err(error) => {
+            if crate::input_refusal::refusal_from_error(&error).is_some() {
+                return Err(error);
+            }
             tracing::warn!(target: "cua-driver", "screenshot: hardware WGC unusable for hwnd 0x{hwnd:x}: {error}; retrying with software WARP.");
             crate::wgc::screenshot_window_via_wgc_software(hwnd)
                 .and_then(validate)
                 .map_err(|software| {
-                    anyhow::anyhow!("hardware WGC failed: {error}; software WGC failed: {software}")
+                    if crate::input_refusal::refusal_from_error(&software).is_some() {
+                        software
+                    } else {
+                        anyhow::anyhow!(
+                            "hardware WGC failed: {error}; software WGC failed: {software}"
+                        )
+                    }
                 })
         }
     }
@@ -290,6 +381,7 @@ fn screenshot_window_via_wgc_checked(hwnd: u64) -> Result<(Vec<u8>, u32, u32, Fr
 /// Resolve a window capture attempt with fail-closed Windows.Graphics.Capture
 /// fallback, never falling back to a desktop/screen-region BitBlt that could
 /// leak pixels from an occluding foreground window.
+#[cfg(any(target_os = "windows", test))]
 fn resolve_window_capture_fallback<T, F>(primary: Result<T>, wgc_fallback: F) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
@@ -297,10 +389,16 @@ where
     match primary {
         Ok(capture) => Ok(capture),
         Err(primary_error) => {
+            if crate::input_refusal::refusal_from_error(&primary_error).is_some() {
+                return Err(primary_error);
+            }
             if primary_error.to_string().contains("minimized window") {
                 return Err(primary_error);
             }
             wgc_fallback().map_err(|wgc_error| {
+                if crate::input_refusal::refusal_from_error(&wgc_error).is_some() {
+                    return wgc_error;
+                }
                 anyhow::anyhow!(
                     "{primary_error:#}; Windows.Graphics.Capture fallback failed: {wgc_error:#}"
                 )
@@ -407,6 +505,7 @@ pub(crate) fn screenshot_window_click_target(
 
 #[cfg(target_os = "windows")]
 fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
+    check_capture_affinity(hwnd)?;
     resolve_window_capture_fallback(
         unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) },
         || {
@@ -487,6 +586,9 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
                 ));
             }
             Err(e) => {
+                if crate::input_refusal::refusal_from_error(&e).is_some() {
+                    return Err(e);
+                }
                 tracing::warn!(
                     target: "cua-driver",
                     "screenshot: WGC failed for XAML target hwnd 0x{hwnd_raw:x}: {e}; \
@@ -644,7 +746,10 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
                 ));
             }
             // The caller retries WGC and reports its error alongside this cause.
-            Err(_) => {
+            Err(e) => {
+                if crate::input_refusal::refusal_from_error(&e).is_some() {
+                    return Err(e);
+                }
                 bail!("PrintWindow returned a mostly-black bitmap for hwnd 0x{hwnd_raw:x}");
             }
         }

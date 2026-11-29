@@ -69,6 +69,7 @@ unsafe fn wgc_capture_impl(
     hwnd: HWND,
     driver_type: D3D_DRIVER_TYPE,
 ) -> Result<(Vec<u8>, u32, u32)> {
+    crate::capture::check_capture_affinity(hwnd.0 as u64)?;
     if IsIconic(hwnd).as_bool() {
         bail!(
             "WGC cannot capture a minimized window (no rendered content). \

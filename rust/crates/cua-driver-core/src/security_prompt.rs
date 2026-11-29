@@ -25,9 +25,10 @@
 //!   UserNotificationCenter also draws daemon alerts that grant nothing
 //!   ("… quit unexpectedly"), so its windows count only when
 //!   [`is_consent_alert`] says so.
-//! - Windows: UAC (`consent.exe`) runs on the secure desktop, which no input
-//!   from the user's desktop reaches. Windows Security credential prompts
-//!   (`CredentialUIBroker.exe`) are not checked yet.
+//! - Windows: input is refused while the input desktop is not the user's
+//!   `Default` desktop (the UAC secure desktop, the lock screen), and when the
+//!   target or the foreground window belongs to the UAC consent, credential or
+//!   lock-screen process ([`WINDOWS_PROMPT_OWNERS`]).
 //! - Linux: the executables in [`LINUX_PROMPT_OWNERS`]: polkit
 //!   authentication agents of each desktop, the GCR system prompter, GnuPG
 //!   pinentry dialogs and the KDE wallet daemon. Every window they draw is a
@@ -87,6 +88,24 @@ impl PromptInput {
             object.insert(ALLOW_ARG.to_owned(), Value::Bool(true));
         }
     }
+}
+
+/// Process images that own Windows security prompts.
+pub const WINDOWS_PROMPT_OWNERS: &[&str] =
+    &["consent.exe", "CredentialUIBroker.exe", "LockApp.exe"];
+
+/// Return the canonical prompt owner for an image path or name.
+pub fn windows_prompt_owner(image: &str) -> Option<&'static str> {
+    let basename = image.rsplit(['\\', '/']).next().unwrap_or(image);
+    WINDOWS_PROMPT_OWNERS
+        .iter()
+        .copied()
+        .find(|owner| owner.eq_ignore_ascii_case(basename))
+}
+
+/// An unreadable or non-default input desktop is treated as secure.
+pub fn windows_input_desktop_is_secure(name: Option<&str>) -> bool {
+    !name.is_some_and(|name| name.eq_ignore_ascii_case("Default"))
 }
 
 /// The macOS processes that draw security and consent prompts: bundle id and
@@ -285,6 +304,23 @@ pub fn refusal(owner: &str) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_owners_and_desktop_fail_closed() {
+        assert_eq!(
+            windows_prompt_owner(r"C:\Windows\CONSENT.EXE"),
+            Some("consent.exe")
+        );
+        assert_eq!(
+            windows_prompt_owner("credentialuibroker.exe"),
+            Some("CredentialUIBroker.exe")
+        );
+        assert_eq!(windows_prompt_owner("LockApp.exe"), Some("LockApp.exe"));
+        assert_eq!(windows_prompt_owner("notconsent.exe"), None);
+        assert!(windows_input_desktop_is_secure(None));
+        assert!(windows_input_desktop_is_secure(Some("Winlogon")));
+        assert!(!windows_input_desktop_is_secure(Some("dEFAULT")));
+    }
 
     #[test]
     fn system_settings_is_a_conditionally_protected_owner() {

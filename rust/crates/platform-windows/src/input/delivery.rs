@@ -382,6 +382,9 @@ pub fn background_injection_error(
     kind: EventKind,
     error: &anyhow::Error,
 ) -> cua_driver_core::protocol::ToolResult {
+    if let Some(refusal) = crate::input_refusal::refusal_from_error(error) {
+        return refusal;
+    }
     let effect = if error.is::<crate::input::inject::StrokeInterrupted>() {
         "unverifiable"
     } else {

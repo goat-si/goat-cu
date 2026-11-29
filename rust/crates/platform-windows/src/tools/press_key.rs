@@ -93,6 +93,16 @@ impl Tool for PressKeyTool {
                 Err(error) => return ToolResult::error(error.to_string()),
             };
             let key_display = key.clone();
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Key {
+                    key: &key,
+                    modifiers: &mods,
+                },
+            ) {
+                return refusal;
+            }
             return match tokio::task::spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
@@ -135,46 +145,6 @@ impl Tool for PressKeyTool {
         // Swift requires window_id when element_index is supplied — ports the
         // same validation.
 
-        // px form: pixel-click to focus, then the key goes to the focused element.
-        // Reuses click's translation + delivery_mode; after it, deliver via the
-        // plain background post path (the focus-click already handled fronting if
-        // foreground), so skip the background_unavailable check + foreground swap
-        // below. Mirrors macOS press_key.
-        let px_focus = {
-            let px = args.get("x").and_then(|v| v.as_f64());
-            let py = args.get("y").and_then(|v| v.as_f64());
-            if let (Some(cx), Some(cy)) = (px, py) {
-                if elem_idx.is_some() {
-                    return ToolResult::error(
-                        "Pass either element_token (ax) or x,y (px) to press_key, not both.",
-                    );
-                }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Err(e) = focus_by_pixel(
-                    &self.state,
-                    pid,
-                    hwnd_opt,
-                    cx,
-                    cy,
-                    delivery.is_foreground(),
-                    args.opt_str("session"),
-                    args.opt_str("_session_id"),
-                    from_zoom,
-                    false,
-                )
-                .await
-                {
-                    return e;
-                }
-                true
-            } else {
-                false
-            }
-        };
-
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -196,6 +166,78 @@ impl Tool for PressKeyTool {
                     }
                 }
             }
+        };
+
+        // Before any focus click or key: the target must be reachable and not
+        // a security prompt, and a file dialog's destination must be allowed.
+        let px_point = match (
+            args.get("x").and_then(|v| v.as_f64()),
+            args.get("y").and_then(|v| v.as_f64()),
+        ) {
+            (Some(cx), Some(cy)) => Some((cx, cy)),
+            _ => None,
+        };
+        if px_point.is_some() && elem_idx.is_some() {
+            return ToolResult::error(
+                "Pass either element_token (ax) or x,y (px) to press_key, not both.",
+            );
+        }
+        if px_point.is_some() {
+            // The focus click's final point is computed later; without it the
+            // dialog guard treats the click as one that may commit.
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                hwnd,
+                &crate::save_panel::DialogInput::Click {
+                    screen_point: None,
+                    automation_id: None,
+                    double: false,
+                },
+            ) {
+                return refusal;
+            }
+        }
+        if let Err(refusal) = crate::input_preflight::check(
+            &args,
+            hwnd,
+            &crate::save_panel::DialogInput::Key {
+                key: &key,
+                modifiers: &mods,
+            },
+        ) {
+            return refusal;
+        }
+
+        // px form: pixel-click to focus, then the key goes to the focused element.
+        // Reuses click's translation + delivery_mode; after it, deliver via the
+        // plain background post path (the focus-click already handled fronting if
+        // foreground), so skip the background_unavailable check + foreground swap
+        // below. Mirrors macOS press_key.
+        let px_focus = match px_point {
+            Some((cx, cy)) => {
+                let from_zoom = args
+                    .get("from_zoom")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Err(e) = focus_by_pixel(
+                    &self.state,
+                    pid,
+                    hwnd_opt,
+                    cx,
+                    cy,
+                    delivery.is_foreground(),
+                    args.opt_str("session"),
+                    args.opt_str("_session_id"),
+                    from_zoom,
+                    false,
+                )
+                .await
+                {
+                    return e;
+                }
+                true
+            }
+            None => false,
         };
 
         // Classify known background drops before touching UIA focus. Focusing

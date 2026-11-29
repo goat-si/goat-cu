@@ -1077,6 +1077,9 @@ fn wait_for_cached_element_keyboard_focus(
 }
 
 pub(crate) fn keyboard_dispatch_error(e: anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::input_refusal::refusal_from_error(&e) {
+        return refusal;
+    }
     let dispatch = e
         .downcast_ref::<crate::keyboard_dispatch::InputDispatchFailure>()
         .map(|failure| failure.inserted_any);

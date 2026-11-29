@@ -430,9 +430,7 @@ fn dispatch_state(error: &anyhow::Error) -> Option<bool> {
 
 /// Post a Unicode character as WM_CHAR.
 pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        anyhow::bail!(msg);
-    }
+    crate::input::uipi::preflight_target(hwnd)?;
     // Retarget to the focused child if any — top-level WindowProcs typically
     // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
     let h_parent = HWND(hwnd as *mut _);
@@ -507,9 +505,7 @@ pub fn post_type_text(hwnd: u64, text: &str) -> Result<()> {
 /// (see [`post_enter_keystroke`]) — see the LibreOffice screenshot in
 /// the PR description for the bug this fixes.
 pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        anyhow::bail!(msg);
-    }
+    crate::input::uipi::preflight_target(hwnd)?;
     let h_parent = HWND(hwnd as *mut _);
     // Resolve focused-child once at entry — re-querying per-character would
     // race with text-insertion side effects on the focus.
@@ -626,9 +622,7 @@ fn wait_for_target_pump(h: HWND) {
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
 pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        anyhow::bail!(msg);
-    }
+    crate::input::uipi::preflight_target(hwnd)?;
     let hwnd_win = HWND(hwnd as *mut _);
     // WebView2/Tauri keeps the editable renderer in a focused child HWND.
     // Posting only to the top-level frame reports success but never reaches
@@ -736,14 +730,7 @@ pub fn send_key_synthesized_after_focus(
     if target.0.is_null() {
         bail!("invalid target hwnd");
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        // Same UIPI defense as the PostMessage path. SendInput from UIAccess
-        // _is_ allowed cross-integrity, but if our daemon is somehow at a
-        // lower integrity than target, SendInput would land in the wrong
-        // window (we couldn't set foreground). Better to surface the
-        // diagnostic early than silently no-op.
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(hwnd)?;
     let (key_vk, key_scan) = match resolve_press(target, key, modifiers)? {
         Press::Key { vk, scan } => (vk, scan),
         Press::Text(ch) => return send_text_synthesized_after_focus(hwnd, &ch.to_string(), focus),
@@ -832,9 +819,7 @@ pub fn send_text_synthesized_paced_after_focus(
     if target.0.is_null() {
         bail!("invalid target hwnd");
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        bail!(msg);
-    }
+    crate::input::uipi::preflight_target(hwnd)?;
     // Build the key-event sequence. Printable codepoints go through as Unicode
     // packets (KEYEVENTF_UNICODE, wVk=0, wScan=code unit), but line breaks are
     // mapped to a real VK_RETURN keystroke — mirroring the background path

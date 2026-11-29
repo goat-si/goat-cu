@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Structured refusals for Windows input that is stopped before any event is
+//! sent.
+//!
+//! Windows drops some input without telling the sender: a message posted to
+//! a higher-integrity window returns success and never arrives, and a
+//! synthesized click lands on whatever window covers the point. The checks
+//! that catch these cases, and the ones that keep input away from security
+//! prompts and restricted file-dialog destinations, return an
+//! [`InputRefused`]. It travels through `anyhow` from the input layer, and
+//! [`refusal_from_error`] turns it back into the tool result, so an agent
+//! always sees a typed refusal with `effect_started: false` instead of an
+//! untyped error string or a silent no-op.
+
+use cua_driver_core::protocol::ToolResult;
+use serde_json::{json, Map, Value};
+
+/// The target window's process runs at a higher integrity level, or is
+/// elevated, and the Driver cannot reach it.
+pub const TARGET_ELEVATED: &str = "target_elevated";
+/// The integrity preflight could not read a token, so it refused.
+pub const INPUT_PREFLIGHT_FAILED: &str = "input_preflight_failed";
+/// Another window covers the point a synthesized pointer event would hit.
+pub const WINDOW_OCCLUDED: &str = "window_occluded";
+/// A synthesized pointer event would land outside every monitor.
+pub const POINT_OUTSIDE_DESKTOP: &str = "point_outside_desktop";
+/// The target window asks Windows to keep it out of screen captures.
+pub const CAPTURE_EXCLUDED: &str = "capture_excluded";
+/// A file dialog's destination is one the Driver does not save to or open
+/// from.
+pub const SAVE_DESTINATION_RESTRICTED: &str = "save_destination_restricted";
+
+/// Input refused before anything was sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputRefused {
+    /// Stable refusal code (one of the constants above, or a shared code
+    /// such as `security_prompt_protected`).
+    pub code: &'static str,
+    /// Machine-readable cause within the code, such as `integrity_higher`.
+    pub reason: &'static str,
+    /// Sentence for the agent.
+    pub message: String,
+    /// Extra fields merged into the `refusal` object.
+    pub detail: Map<String, Value>,
+}
+
+impl InputRefused {
+    pub fn new(code: &'static str, reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason,
+            message: message.into(),
+            detail: Map::new(),
+        }
+    }
+
+    /// Add one field to the `refusal` object.
+    pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.detail.insert(key.to_owned(), value.into());
+        self
+    }
+
+    /// The tool result: an error whose structured content says nothing was
+    /// sent, in the shape shared with the other refusals.
+    pub fn tool_result(&self) -> ToolResult {
+        let mut refusal = self.detail.clone();
+        refusal.insert("code".into(), json!(self.code));
+        refusal.insert("reason".into(), json!(self.reason));
+        refusal.insert("message".into(), json!(self.message));
+        // Activation can emit assist input before a late check refuses: the
+        // action never started, but something was sent.
+        let assist_sent = self
+            .detail
+            .get("prepared_side_effects")
+            .and_then(Value::as_array)
+            .is_some_and(|effects| {
+                effects
+                    .iter()
+                    .any(|effect| effect == "activation_input_assist")
+            });
+        ToolResult::error(self.message.clone()).with_structured(json!({
+            "status": "refused",
+            "code": self.code,
+            "effect": "refused",
+            "effect_started": false,
+            "nothing_sent": !assist_sent,
+            "refusal": Value::Object(refusal),
+        }))
+    }
+}
+
+impl std::fmt::Display for InputRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InputRefused {}
+
+/// The refusal carried anywhere in `error`'s chain, as a tool result.
+pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<InputRefused>())
+        .map(InputRefused::tool_result)
+}
+
+/// The tool result for a failed input call: the typed refusal when the
+/// error carries one, else the plain error text.
+pub fn error_result(error: &anyhow::Error) -> ToolResult {
+    refusal_from_error(error).unwrap_or_else(|| ToolResult::error(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_nothing_was_sent() {
+        let refused = InputRefused::new(TARGET_ELEVATED, "integrity_higher", "blocked")
+            .with("target_integrity", "High");
+        let result = refused.tool_result();
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["status"], "refused");
+        assert_eq!(structured["code"], TARGET_ELEVATED);
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(structured["nothing_sent"], true);
+        assert_eq!(structured["refusal"]["code"], TARGET_ELEVATED);
+        assert_eq!(structured["refusal"]["reason"], "integrity_higher");
+        assert_eq!(structured["refusal"]["target_integrity"], "High");
+    }
+
+    #[test]
+    fn the_refusal_survives_anyhow_context() {
+        let error = anyhow::Error::new(InputRefused::new(WINDOW_OCCLUDED, "covered", "covered"))
+            .context("click failed");
+        let structured = refusal_from_error(&error)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["code"], WINDOW_OCCLUDED);
+        assert!(refusal_from_error(&anyhow::anyhow!("plain")).is_none());
+    }
+
+    #[test]
+    fn assist_input_before_a_refusal_is_reported() {
+        let refused = InputRefused::new(WINDOW_OCCLUDED, "covered", "covered").with(
+            "prepared_side_effects",
+            json!(["activation_input_assist", "activation"]),
+        );
+        let structured = refused.tool_result().structured_content.unwrap();
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(structured["nothing_sent"], false);
+        let activation_only = InputRefused::new(WINDOW_OCCLUDED, "covered", "covered")
+            .with("prepared_side_effects", json!(["activation"]));
+        let structured = activation_only.tool_result().structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], true);
+    }
+}

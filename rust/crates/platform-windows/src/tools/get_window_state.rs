@@ -707,7 +707,14 @@ impl Tool for GetWindowStateTool {
                             )
                         }
                     }
-                    Err(e) => (None, Some(format!("{e}"))),
+                    Err(e) => (
+                        None,
+                        Some((
+                            format!("{e}"),
+                            crate::input_refusal::refusal_from_error(&e)
+                                .and_then(|r| r.structured_content),
+                        )),
+                    ),
                 }
             } else {
                 (None, None)
@@ -721,9 +728,12 @@ impl Tool for GetWindowStateTool {
                     .and_then(|r| r),
                 Err(_elapsed) => Ok((
                     None,
-                    Some(format!(
-                        "window capture did not finish within {}s",
-                        UIA_SCREENSHOT_TIMEOUT.as_secs()
+                    Some((
+                        format!(
+                            "window capture did not finish within {}s",
+                            UIA_SCREENSHOT_TIMEOUT.as_secs()
+                        ),
+                        None,
                     )),
                     None,
                     None,
@@ -1043,7 +1053,7 @@ impl Tool for GetWindowStateTool {
                     if let Some(fp) = file_path {
                         structured["screenshot_file_path"] = json!(fp);
                     }
-                } else if let Some(err) = screenshot_err {
+                } else if let Some((err, refusal)) = screenshot_err {
                     // Capture failed (most commonly because the target is
                     // minimized — see #1973). Surface the reason in BOTH the
                     // human-readable content stream (so the model sees it
@@ -1055,6 +1065,11 @@ impl Tool for GetWindowStateTool {
                         "screenshot unavailable: {err}"
                     )));
                     structured["screenshot_error"] = json!(err);
+                    if let Some(refusal) = refusal {
+                        structured["screenshot_status"] = json!("excluded");
+                        structured["screenshot_code"] = refusal["code"].clone();
+                        structured["screenshot_refusal"] = refusal["refusal"].clone();
+                    }
                 }
 
                 // Window identity metadata (additive): title + on-screen
