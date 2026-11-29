@@ -110,6 +110,13 @@ fn text_commits(input: &DialogInput<'_>) -> bool {
     matches!(input, DialogInput::TypeText { text } if text.contains(['\r', '\n', '\t']))
 }
 
+/// A single click. Only one can be exempt as Cancel: after the first click
+/// of a double click closes the dialog, the next lands on whatever window
+/// is exposed, which nothing has checked.
+fn is_single_click(input: &DialogInput<'_>) -> bool {
+    matches!(input, DialogInput::Click { double: false, .. })
+}
+
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
     match input {
         DialogInput::Key { key, modifiers } => {
@@ -362,7 +369,7 @@ pub fn decide(
 ) -> Result<(), InputRefused> {
     // Only a hit test that found the dialog's own Cancel button exempts a
     // click; an element's AutomationId alone is not proof.
-    if matches!(input.input, DialogInput::Click { .. }) && input.cancel_hit {
+    if is_single_click(input.input) && input.cancel_hit {
         return Ok(());
     }
     if is_plain_escape(input.input) {
@@ -598,7 +605,7 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             item_list_hit,
         };
         // Check unconditional exits before querying any dialog text.
-        if (cancel_hit && matches!(input, DialogInput::Click { .. })) || is_plain_escape(input) {
+        if (cancel_hit && is_single_click(input)) || is_plain_escape(input) {
             return Ok(());
         }
         if matches!(input, DialogInput::Click { double: true, .. }) && item_list_hit {
@@ -839,6 +846,32 @@ mod tests {
             "folder_unreadable"
         );
     }
+    #[test]
+    fn a_double_click_on_cancel_is_not_exempt() {
+        let double = DialogInput::Click {
+            screen_point: Some((10, 10)),
+            double: true,
+        };
+        let on_cancel = DialogFacts {
+            input: &double,
+            cancel_hit: true,
+            item_list_hit: false,
+        };
+        assert_eq!(
+            decide(&on_cancel, None, None).unwrap_err().reason,
+            "folder_unreadable"
+        );
+        assert!(decide(
+            &on_cancel,
+            Some(&DialogState {
+                folder: r"C:\Windows".into(),
+                filename: "bad.exe".into()
+            }),
+            Some(&folders())
+        )
+        .is_err());
+    }
+
     #[test]
     fn item_double_click_and_unreadable_state_refuse() {
         let click = DialogInput::Click {
