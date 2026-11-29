@@ -151,15 +151,27 @@ pub struct SckitVideoBackend {
     // the encode mid-file and unregisters the delegate.
     _recording: SCRecordingOutput,
     // The agent cursor overlay is left out of screen captures except while a
-    // recording holds this guard, so recordings show the cursor.
-    _overlay_share: crate::cursor::overlay::RecordingShareGuard,
+    // recording holds this guard (and did not explicitly exclude the overlay).
+    _overlay_share: Option<crate::cursor::overlay::RecordingShareGuard>,
     finish: Arc<RecordingFinishSignal>,
     output_path: std::path::PathBuf,
     started_at: Instant,
 }
 
+fn should_share_overlay_for_recording(policy: &crate::capture::DisplayMaskPolicy) -> bool {
+    policy.overlay_window_ids.is_empty()
+}
+
 impl SckitVideoBackend {
     fn start(output_path: &Path) -> anyhow::Result<Self> {
+        let policy = crate::capture::DisplayMaskPolicy::default_security();
+        Self::start_with_policy(output_path, &policy)
+    }
+
+    pub fn start_with_policy(
+        output_path: &Path,
+        policy: &crate::capture::DisplayMaskPolicy,
+    ) -> anyhow::Result<Self> {
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 anyhow::anyhow!(
@@ -181,6 +193,13 @@ impl SckitVideoBackend {
             }
         }
 
+        // Apply overlay sharing BEFORE listing shareable content so that:
+        // - recordings wanting the overlay visible see it in capture;
+        // - recordings explicitly excluding overlay windows never flip the
+        //   overlay to ReadOnly after `SCShareableContent::get()` omitted it.
+        let overlay_share = should_share_overlay_for_recording(policy)
+            .then(crate::cursor::overlay::share_for_recording);
+
         let content = SCShareableContent::get()
             .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
         let displays = content.displays();
@@ -189,9 +208,47 @@ impl SckitVideoBackend {
             .next()
             .ok_or_else(|| anyhow::anyhow!("no displays available for ScreenCaptureKit"))?;
 
+        let windows = content.windows();
+        let window_meta: Vec<(u32, i32, Option<String>)> = windows
+            .iter()
+            .map(|window| {
+                let app = window.owning_application();
+                let pid = app.as_ref().map(|a| a.process_id()).unwrap_or(0);
+                let bundle = app.map(|a| a.bundle_identifier()).filter(|b| !b.is_empty());
+                (window.window_id(), pid, bundle)
+            })
+            .collect();
+
+        for &overlay_wid in &policy.overlay_window_ids {
+            let listed = window_meta.iter().any(|(wid, _, _)| *wid == overlay_wid);
+            if !listed
+                && !crate::capture::unlisted_overlay_is_excluded(
+                    crate::cursor::overlay::sharing_mode(),
+                )
+            {
+                anyhow::bail!(
+                    "ScreenCaptureKit does not list the excluded overlay window {overlay_wid}"
+                );
+            }
+        }
+
+        let excluded_ids: std::collections::HashSet<u32> =
+            crate::capture::select_compositor_excluded_window_ids(
+                window_meta
+                    .iter()
+                    .map(|(wid, pid, bundle)| (*wid, *pid, bundle.as_deref())),
+                policy,
+            )
+            .into_iter()
+            .collect();
+        let excluded: Vec<_> = windows
+            .iter()
+            .filter(|window| excluded_ids.contains(&window.window_id()))
+            .collect();
+
         let filter = SCContentFilter::create()
             .with_display(&display)
-            .with_excluding_windows(&[])
+            .with_excluding_windows(&excluded)
             .build();
 
         // Match the Swift recorder's pixel resolution + 30fps target. The
@@ -223,8 +280,6 @@ impl SckitVideoBackend {
             )
                 })?;
 
-        // Share the overlay before frames flow; a failed start drops it.
-        let overlay_share = crate::cursor::overlay::share_for_recording();
         let stream = SCStream::new(&filter, &config);
         stream
             .add_recording_output(&recording)
@@ -343,6 +398,31 @@ mod tests {
         assert!(started.elapsed() >= timeout);
         assert_eq!(error, FinishWaitError::TimedOut(timeout));
         assert!(error.to_string().contains("did not finish writing"));
+    }
+
+    #[test]
+    fn recording_mask_policy_excludes_security_vaults_while_keeping_overlay_visible() {
+        let policy = crate::capture::DisplayMaskPolicy::default_security();
+        assert!(
+            should_share_overlay_for_recording(&policy),
+            "default recordings keep the agent overlay visible unless explicitly excluded"
+        );
+        let excluded_overlay_policy = policy.clone().with_overlay_window_id(99);
+        assert!(
+            !should_share_overlay_for_recording(&excluded_overlay_policy),
+            "explicitly excluding an overlay window must not flip it to ReadOnly"
+        );
+        let windows = [
+            (1, 10, Some("com.apple.TextEdit")),
+            (2, 11, Some("com.apple.Passwords")),
+            (3, 12, Some("com.apple.keychainaccess")),
+            (4, 13, Some("com.apple.SecurityAgent")),
+            (5, 14, Some("com.1password.1password")),
+        ];
+        assert_eq!(
+            crate::capture::select_compositor_excluded_window_ids(windows, &policy),
+            vec![2, 3, 4, 5]
+        );
     }
 
     /// Live regression for D-MAC-10: a sub-second recording must be
