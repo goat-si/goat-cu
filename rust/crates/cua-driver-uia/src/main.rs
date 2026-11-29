@@ -129,6 +129,7 @@ unsafe fn security_attrs_from_sddl(
     ))
 }
 
+/// Read a token's user SID as a string. Borrows `token`; the caller closes it.
 #[cfg(target_os = "windows")]
 unsafe fn token_user_sid(token: *mut std::ffi::c_void) -> Option<String> {
     #[repr(C)]
@@ -142,7 +143,6 @@ unsafe fn token_user_sid(token: *mut std::ffi::c_void) -> Option<String> {
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
     #[link(name = "advapi32")]
@@ -167,7 +167,6 @@ unsafe fn token_user_sid(token: *mut std::ffi::c_void) -> Option<String> {
         &mut required,
     );
     if required == 0 {
-        let _ = CloseHandle(token);
         return None;
     }
     let mut buffer = vec![0_u8; required as usize];
@@ -178,7 +177,6 @@ unsafe fn token_user_sid(token: *mut std::ffi::c_void) -> Option<String> {
         required,
         &mut required,
     );
-    let _ = CloseHandle(token);
     if ok == 0 {
         return None;
     }
@@ -200,6 +198,7 @@ unsafe fn current_user_sid_string() -> Option<String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -215,11 +214,150 @@ unsafe fn current_user_sid_string() -> Option<String> {
     if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
         return None;
     }
-    token_user_sid(token)
+    let sid = token_user_sid(token);
+    let _ = CloseHandle(token);
+    sid
 }
 
+/// Read a token's mandatory integrity RID. Borrows `token`.
 #[cfg(target_os = "windows")]
-unsafe fn named_pipe_client_identity(pipe: *mut std::ffi::c_void) -> Option<(u32, String)> {
+unsafe fn token_integrity_rid(token: *mut std::ffi::c_void) -> Option<u32> {
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut std::ffi::c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetTokenInformation(
+            token: *mut std::ffi::c_void,
+            information_class: u32,
+            information: *mut std::ffi::c_void,
+            information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn IsValidSid(sid: *mut std::ffi::c_void) -> i32;
+        fn GetSidSubAuthorityCount(sid: *mut std::ffi::c_void) -> *mut u8;
+        fn GetSidSubAuthority(sid: *mut std::ffi::c_void, index: u32) -> *mut u32;
+    }
+
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+    let mut required = 0_u32;
+    let _ = GetTokenInformation(
+        token,
+        TOKEN_INTEGRITY_LEVEL_CLASS,
+        std::ptr::null_mut(),
+        0,
+        &mut required,
+    );
+    if (required as usize) < std::mem::size_of::<TokenMandatoryLabel>() {
+        return None;
+    }
+    // usize storage keeps the SID pointer inside the buffer aligned.
+    let mut buffer = vec![0_usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+    if GetTokenInformation(
+        token,
+        TOKEN_INTEGRITY_LEVEL_CLASS,
+        buffer.as_mut_ptr().cast(),
+        required,
+        &mut required,
+    ) == 0
+    {
+        return None;
+    }
+    let label = &*buffer.as_ptr().cast::<TokenMandatoryLabel>();
+    let sid = label.label.sid;
+    if sid.is_null() || IsValidSid(sid) == 0 {
+        return None;
+    }
+    let count = *GetSidSubAuthorityCount(sid);
+    if count == 0 {
+        return None;
+    }
+    Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
+}
+
+/// Identify the process behind `process` (opened with at least
+/// `PROCESS_QUERY_LIMITED_INFORMATION`). Borrows the handle.
+#[cfg(target_os = "windows")]
+unsafe fn process_proof(
+    process: *mut std::ffi::c_void,
+    pid: u32,
+) -> Option<cua_driver_uia::AuthorizedParentProof> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: *mut std::ffi::c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut std::ffi::c_void,
+            desired_access: u32,
+            token: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+    if GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+        return None;
+    }
+    let creation_time = (u64::from(creation.high) << 32) | u64::from(creation.low);
+    if creation_time == 0 {
+        return None;
+    }
+
+    let mut path = vec![0_u16; 32_768];
+    let mut length = path.len() as u32;
+    if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) == 0 || length == 0 {
+        return None;
+    }
+    let image_path = String::from_utf16(&path[..length as usize]).ok()?;
+
+    let mut token = std::ptr::null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+        return None;
+    }
+    let user_sid = token_user_sid(token);
+    let integrity_rid = token_integrity_rid(token);
+    let _ = CloseHandle(token);
+    Some(cua_driver_uia::AuthorizedParentProof {
+        pid,
+        creation_time,
+        image_path,
+        user_sid: user_sid?,
+        integrity_rid: integrity_rid?,
+    })
+}
+
+/// Identify the process at the other end of a connected pipe instance.
+#[cfg(target_os = "windows")]
+unsafe fn named_pipe_client_proof(
+    pipe: *mut std::ffi::c_void,
+) -> Option<cua_driver_uia::AuthorizedParentProof> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetNamedPipeClientProcessId(
@@ -233,17 +371,8 @@ unsafe fn named_pipe_client_identity(pipe: *mut std::ffi::c_void) -> Option<(u32
         ) -> *mut std::ffi::c_void;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-    }
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const TOKEN_QUERY: u32 = 0x0008;
     let mut client_process_id = 0_u32;
     if GetNamedPipeClientProcessId(pipe, &mut client_process_id) == 0 || client_process_id == 0 {
         return None;
@@ -252,27 +381,21 @@ unsafe fn named_pipe_client_identity(pipe: *mut std::ffi::c_void) -> Option<(u32
     if process.is_null() {
         return None;
     }
-    let mut token = std::ptr::null_mut();
-    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+    let proof = process_proof(process, client_process_id);
     let _ = CloseHandle(process);
-    if opened == 0 || token.is_null() {
-        return None;
-    }
-    token_user_sid(token).map(|sid| (client_process_id, sid))
+    proof
 }
 
+/// Open the authorized parent, prove its identity, and exit when it exits.
+///
+/// The handle stays open for the worker's lifetime: while any handle to a
+/// process is open Windows does not reuse its id, so the id in the proof
+/// keeps naming this parent for as long as the worker serves it.
 #[cfg(target_os = "windows")]
-fn current_user_pipe_sddl(sid: &str) -> String {
-    format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)")
-}
-
-#[cfg(target_os = "windows")]
-fn authorized_parent_pid_from_args() -> anyhow::Result<u32> {
-    cua_driver_uia::authorized_parent_pid_from(std::env::args().skip(1))
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn exit_when_authorized_parent_exits(parent_pid: u32) -> anyhow::Result<()> {
+unsafe fn bind_authorized_parent(
+    launch: &cua_driver_uia::AuthorizedParentArgs,
+    worker_user_sid: &str,
+) -> anyhow::Result<cua_driver_uia::AuthorizedParentProof> {
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(
@@ -283,23 +406,39 @@ unsafe fn exit_when_authorized_parent_exits(parent_pid: u32) -> anyhow::Result<(
         fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const INFINITE: u32 = 0xffff_ffff;
     const WAIT_OBJECT_0: u32 = 0;
-    let parent = OpenProcess(SYNCHRONIZE, 0, parent_pid);
+    let parent_pid = launch.pid;
+    let parent = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        0,
+        parent_pid,
+    );
     if parent.is_null() {
         anyhow::bail!("open authorized parent process {parent_pid}");
+    }
+    let proof = match process_proof(parent, parent_pid) {
+        Some(proof) => proof,
+        None => {
+            let _ = CloseHandle(parent);
+            anyhow::bail!("identify authorized parent process {parent_pid}");
+        }
+    };
+    if let Err(mismatch) = cua_driver_uia::verify_startup_parent(&proof, launch, worker_user_sid) {
+        let _ = CloseHandle(parent);
+        anyhow::bail!("refuse authorized parent process {parent_pid}: {mismatch}");
     }
     let parent_handle = parent as usize;
     std::thread::spawn(move || {
         let parent = parent_handle as *mut std::ffi::c_void;
         let wait = unsafe { WaitForSingleObject(parent, INFINITE) };
-        let _ = unsafe { CloseHandle(parent) };
-        if wait == WAIT_OBJECT_0 {
-            std::process::exit(0);
-        }
+        // A failed wait would leave the worker serving a parent whose id may
+        // be reused once this handle closes, so it exits either way.
+        std::process::exit(if wait == WAIT_OBJECT_0 { 0 } else { 1 });
     });
-    Ok(())
+    Ok(proof)
 }
 
 #[cfg(target_os = "windows")]
@@ -312,16 +451,22 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let authorized_parent_pid = authorized_parent_pid_from_args()?;
-    unsafe { exit_when_authorized_parent_exits(authorized_parent_pid)? };
+    let launch = cua_driver_uia::parse_authorized_parent(std::env::args().skip(1))
+        .map_err(|message| anyhow::anyhow!(message))?;
+    let owner_sid = unsafe { current_user_sid_string() }
+        .ok_or_else(|| anyhow::anyhow!("resolve current Windows user SID"))?;
+    let authorized_parent = unsafe { bind_authorized_parent(&launch, &owner_sid)? };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async_main(authorized_parent_pid))
+    rt.block_on(async_main(authorized_parent, owner_sid))
 }
 
 #[cfg(target_os = "windows")]
-async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
+async fn async_main(
+    authorized_parent: cua_driver_uia::AuthorizedParentProof,
+    owner_sid: String,
+) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -331,9 +476,8 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
     let pipe_path = pipe_path();
     eprintln!("cua-driver-uia: {tool_count} tools registered; listening on {pipe_path}");
 
-    let owner_sid = unsafe { current_user_sid_string() }
-        .ok_or_else(|| anyhow::anyhow!("resolve current Windows user SID"))?;
-    let pipe_security = unsafe { security_attrs_from_sddl(&current_user_pipe_sddl(&owner_sid)) }
+    let pipe_sddl = cua_driver_uia::current_user_pipe_sddl(&owner_sid)?;
+    let pipe_security = unsafe { security_attrs_from_sddl(&pipe_sddl) }
         .ok_or_else(|| anyhow::anyhow!("build current-user UIAccess pipe security descriptor"))?;
     // Hold the descriptor for the worker lifetime. Windows reclaims it at
     // process exit; every pipe instance receives the same current-user ACL.
@@ -352,18 +496,14 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("named pipe connect: {e}"))?;
 
-        let client_identity = unsafe {
-            named_pipe_client_identity(server.as_raw_handle().cast::<std::ffi::c_void>())
-        };
-        if !cua_driver_uia::client_identity_is_authorized(
-            client_identity
-                .as_ref()
-                .map(|(pid, sid)| (*pid, sid.as_str())),
-            authorized_parent_pid,
-            &owner_sid,
-        ) {
+        let client_proof =
+            unsafe { named_pipe_client_proof(server.as_raw_handle().cast::<std::ffi::c_void>()) };
+        if let Err(mismatch) =
+            cua_driver_uia::verify_parent_proof(&authorized_parent, client_proof.as_ref())
+        {
             tracing::warn!(
-                expected_parent_pid = authorized_parent_pid,
+                expected_parent_pid = authorized_parent.pid,
+                reason = %mismatch,
                 "UIAccess named-pipe connection rejected before request parsing"
             );
             let _ = server.disconnect();

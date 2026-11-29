@@ -185,6 +185,8 @@ pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;
 pub mod window_target;
+/// Reusable AppContainer sandbox primitives for Windows worker processes.
+pub mod windows_sandbox;
 
 pub use cua_driver_contract::{CaptureScope, TOOL_INVOCATION_FAILED_CODE};
 pub use recording::RecordingSession;

@@ -654,6 +654,16 @@ jobs:
           # The hosted runner's clipboard is disposable (as in test-windows).
           CUA_TEST_ALLOW_CLIPBOARD: "1"
         run: cargo test --locked -p platform-windows --lib
+      # The UIAccess worker's pipe authorization policy and the reusable
+      # AppContainer sandbox helper, on the platform they protect.
+      - name: UIAccess worker policy and sandbox helper unit tests
+        working-directory: rust
+        # bash -e fails the step on the first failing command; pwsh would only
+        # check the last one.
+        shell: bash
+        run: |
+          cargo test --locked -p cua-driver-uia --lib
+          cargo test --locked -p cua-driver-core --lib windows_sandbox
       # Same gate as test-windows: the contract needs an interactive session.
       - name: Protocol schema contract
         if: steps.runner-session.outputs.session_id != '0'
