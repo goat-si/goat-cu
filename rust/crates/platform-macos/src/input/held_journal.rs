@@ -106,23 +106,39 @@ impl Journal {
     pub(crate) fn held(&self) -> Vec<HeldInput> {
         self.counts.keys().copied().collect()
     }
+
+    /// Replace `path` with a journal holding exactly `inputs`, in one write.
+    fn replace_with(path: PathBuf, owner: Owner, inputs: &[HeldInput]) -> io::Result<()> {
+        let mut journal = Self::new(path, owner);
+        for &input in inputs {
+            journal.counts.insert(input, 1);
+        }
+        journal.persist()
+    }
+}
+
+/// What a sweep did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepOutcome {
+    pub(crate) released: usize,
+    /// Inputs whose release could not be posted; they stay journaled.
+    pub(crate) unreleased: usize,
 }
 
 /// Release what dead processes left journaled in `dir` and remove their
 /// journals. A live owner's journal is left alone; an unreadable one is
 /// removed. Only inputs `still_down` reports as held are released, so a key
 /// that came up since is not released again. An input whose release could
-/// not be posted stays in the journal for the next sweep. Returns how many
-/// were released.
+/// not be posted stays in the journal for the next sweep.
 pub(crate) fn sweep_orphans(
     dir: &Path,
     is_live: &dyn Fn(&Owner) -> bool,
     still_down: &dyn Fn(HeldInput) -> bool,
     release: &mut dyn FnMut(HeldInput) -> bool,
-) -> usize {
-    let mut count = 0;
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default();
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return outcome;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -143,26 +159,23 @@ pub(crate) fn sweep_orphans(
             for input in record.held {
                 if still_down(input) {
                     if release(input) {
-                        count += 1;
+                        outcome.released += 1;
                     } else {
                         unreleased.push(input);
                     }
                 }
             }
         }
+        outcome.unreleased += unreleased.len();
         if let (Some(owner), false) = (owner, unreleased.is_empty()) {
-            let mut journal = Journal::new(path, owner);
-            let kept = unreleased
-                .into_iter()
-                .try_for_each(|input| journal.note_down(input));
-            if let Err(e) = kept {
+            if let Err(e) = Journal::replace_with(path, owner, &unreleased) {
                 tracing::warn!(%e, "failed to keep an unreleased held input journal");
             }
         } else if let Err(e) = fs::remove_file(path) {
             tracing::debug!(%e, "failed to remove held input journal");
         }
     }
-    count
+    outcome
 }
 /// Unit tests never write the per-user journal.
 #[cfg(not(test))]
@@ -182,7 +195,11 @@ static JOURNAL: LazyLock<Mutex<Option<Journal>>> = LazyLock::new(|| {
         start_time: crate::process_identity::process_fingerprint(i64::from(pid))
             .and_then(|f| f.start_time),
     };
-    Mutex::new(directory().map(|dir| Journal::new(dir.join(format!("held-{pid}.json")), owner)))
+    // The start time keeps a reused pid from writing over a dead owner's file.
+    let start = owner.start_time.unwrap_or_default();
+    Mutex::new(
+        directory().map(|dir| Journal::new(dir.join(format!("held-{pid}-{start}.json")), owner)),
+    )
 });
 fn with_journal(f: impl FnOnce(&mut Journal) -> io::Result<()>) {
     let mut guard = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,14 +310,14 @@ pub(crate) fn sweep_if_pending() {
         tracing::debug!("held input sweep deferred: physical input is recent");
         return;
     }
-    state.done = true;
     {
-        sweep_orphans(
+        let outcome = sweep_orphans(
             &dir,
+            // A reused pid, this process's included, is live only with the
+            // recorded start time.
             &|owner| {
-                owner.pid == std::process::id() as i32
-                    || crate::process_identity::process_fingerprint(i64::from(owner.pid))
-                        .is_some_and(|f| f.start_time == owner.start_time)
+                crate::process_identity::process_fingerprint(i64::from(owner.pid))
+                    .is_some_and(|f| f.start_time == owner.start_time)
             },
             &|input| unsafe {
                 match input {
@@ -317,6 +334,8 @@ pub(crate) fn sweep_if_pending() {
             },
             &mut release,
         );
+        // Inputs whose release could not be posted are tried again later.
+        state.done = outcome.unreleased == 0;
     }
 }
 #[cfg(test)]
@@ -392,7 +411,10 @@ mod tests {
                 released.push(i);
                 true
             }),
-            1
+            SweepOutcome {
+                released: 1,
+                unreleased: 0
+            }
         );
         assert_eq!(released, vec![key(1)]);
         assert!(!dead.exists());
@@ -410,13 +432,17 @@ mod tests {
         let mut j = Journal::new(dead.clone(), owner);
         j.note_down(key(1)).unwrap();
         j.note_down(key(2)).unwrap();
+        j.note_down(key(3)).unwrap();
         assert_eq!(
             sweep_orphans(&dir, &|_| false, &|_| true, &mut |i| i == key(1)),
-            1
+            SweepOutcome {
+                released: 1,
+                unreleased: 2
+            }
         );
         let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
         assert_eq!(record.owner, owner);
-        assert_eq!(record.held, vec![key(2)]);
+        assert_eq!(record.held, vec![key(2), key(3)]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

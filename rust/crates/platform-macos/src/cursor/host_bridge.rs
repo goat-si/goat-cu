@@ -45,13 +45,24 @@ impl MonotonicCursorGate {
     /// a later epoch, or the same epoch and a later generation. A frame that
     /// is not newer is dropped and counted.
     pub fn admit(&mut self, frame: &HostCursorFrame) -> bool {
-        let next = (frame.epoch, frame.generation);
-        if self.last.get(&frame.key).is_some_and(|last| next <= *last) {
+        if !self.is_newer(frame) {
             self.dropped += 1;
             return false;
         }
-        self.last.insert(frame.key.clone(), next);
+        self.commit(frame);
         true
+    }
+
+    /// Whether `frame` is newer than the last committed frame for its cursor.
+    pub fn is_newer(&self, frame: &HostCursorFrame) -> bool {
+        let next = (frame.epoch, frame.generation);
+        self.last.get(&frame.key).is_none_or(|last| next > *last)
+    }
+
+    /// Remember `frame` as the last one applied for its cursor.
+    pub fn commit(&mut self, frame: &HostCursorFrame) {
+        self.last
+            .insert(frame.key.clone(), (frame.epoch, frame.generation));
     }
 
     /// Frames dropped as stale or repeated.
@@ -88,6 +99,18 @@ struct BridgeState {
     applied: HashMap<String, (Option<bool>, Option<bool>)>,
 }
 
+/// What [`HostCursorBridge::apply`] did with a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// The overlay has the frame.
+    Applied,
+    /// Not newer than the last applied frame; nothing was sent.
+    Stale,
+    /// The overlay queue dropped the position. The frame is not counted as
+    /// applied, so the host may send it again.
+    NotDelivered,
+}
+
 /// Applies admitted host frames to the overlay.
 pub struct HostCursorBridge<S> {
     state: Mutex<BridgeState>,
@@ -109,13 +132,15 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
     /// Apply `frame` if it is the newest for its cursor. The cursor snaps to
     /// the frame's position; visibility and the held button are sent when
     /// they differ from what was last delivered, so a dropped command is sent
-    /// again with the next frame. Returns whether the frame was admitted.
-    pub fn apply(&self, frame: HostCursorFrame) -> bool {
+    /// again with the next frame. A frame whose position was dropped is not
+    /// committed, so the same frame can be sent again.
+    pub fn apply(&self, frame: HostCursorFrame) -> FrameOutcome {
         // One lock across admission and sending keeps frames of one cursor
         // in order even when two threads apply at once.
         let mut state = self.state();
-        if !state.gate.admit(&frame) {
-            return false;
+        if !state.gate.is_newer(&frame) {
+            state.gate.dropped += 1;
+            return FrameOutcome::Stale;
         }
         let (mut visible, mut pressed) = state
             .applied
@@ -129,8 +154,8 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
         {
             visible = Some(frame.visible);
         }
-        if frame.visible {
-            self.sink.send(
+        let placed = !frame.visible
+            || self.sink.send(
                 &frame.key,
                 OverlayCommand::SnapTo {
                     x: frame.x,
@@ -138,7 +163,6 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
                     heading_radians: None,
                 },
             );
-        }
         if pressed != Some(frame.pressed)
             && self
                 .sink
@@ -147,7 +171,11 @@ impl<S: CursorCommandSink> HostCursorBridge<S> {
             pressed = Some(frame.pressed);
         }
         state.applied.insert(frame.key.clone(), (visible, pressed));
-        true
+        if !placed {
+            return FrameOutcome::NotDelivered;
+        }
+        state.gate.commit(&frame);
+        FrameOutcome::Applied
     }
 
     /// Whether the host drives this cursor.
@@ -239,7 +267,10 @@ mod tests {
     #[test]
     fn frames_snap_and_change_only_what_changed() {
         let bridge = HostCursorBridge::new(Recorded::default());
-        assert!(bridge.apply(frame(1, 1, true, false)));
+        assert_eq!(
+            bridge.apply(frame(1, 1, true, false)),
+            FrameOutcome::Applied
+        );
         assert!(bridge.is_host_driven("a"));
         let first = take(&bridge);
         assert!(matches!(
@@ -251,13 +282,16 @@ mod tests {
             ] if *x == 1.0 && *y == 2.0
         ));
 
-        assert!(bridge.apply(frame(1, 2, true, false)));
+        assert_eq!(
+            bridge.apply(frame(1, 2, true, false)),
+            FrameOutcome::Applied
+        );
         assert!(matches!(
             take(&bridge).as_slice(),
             [OverlayCommand::SnapTo { .. }]
         ));
 
-        assert!(bridge.apply(frame(1, 3, true, true)));
+        assert_eq!(bridge.apply(frame(1, 3, true, true)), FrameOutcome::Applied);
         assert!(matches!(
             take(&bridge).as_slice(),
             [
@@ -266,19 +300,79 @@ mod tests {
             ]
         ));
 
-        assert!(bridge.apply(frame(1, 4, false, true)));
+        assert_eq!(
+            bridge.apply(frame(1, 4, false, true)),
+            FrameOutcome::Applied
+        );
         assert!(matches!(
             take(&bridge).as_slice(),
             [OverlayCommand::SetEnabled(false)]
         ));
 
         // A stale frame changes nothing.
-        assert!(!bridge.apply(frame(1, 2, true, false)));
+        assert_eq!(bridge.apply(frame(1, 2, true, false)), FrameOutcome::Stale);
         assert!(take(&bridge).is_empty());
         assert_eq!(bridge.dropped(), 1);
 
         bridge.release("a");
         assert!(!bridge.is_host_driven("a"));
+    }
+
+    /// A dropped show command is sent again with the next frame instead of
+    /// leaving the cursor hidden.
+    #[test]
+    fn a_dropped_command_is_sent_again_with_the_next_frame() {
+        let bridge = HostCursorBridge::new(Recorded::default());
+        *bridge.sink.drop_next.lock().unwrap() = 1;
+        assert_eq!(
+            bridge.apply(frame(1, 1, true, false)),
+            FrameOutcome::Applied
+        );
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [
+                OverlayCommand::SnapTo { .. },
+                OverlayCommand::SetPressed(false)
+            ]
+        ));
+        assert_eq!(
+            bridge.apply(frame(1, 2, true, false)),
+            FrameOutcome::Applied
+        );
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [
+                OverlayCommand::SetEnabled(true),
+                OverlayCommand::SnapTo { .. }
+            ]
+        ));
+    }
+
+    /// A frame whose position the queue dropped is not counted, so the host
+    /// can send the same frame again and the cursor still reaches it.
+    #[test]
+    fn a_frame_whose_position_was_dropped_can_be_sent_again() {
+        let bridge = HostCursorBridge::new(Recorded::default());
+        assert_eq!(
+            bridge.apply(frame(1, 1, true, false)),
+            FrameOutcome::Applied
+        );
+        take(&bridge);
+        *bridge.sink.drop_next.lock().unwrap() = 1;
+        assert_eq!(
+            bridge.apply(frame(1, 2, true, false)),
+            FrameOutcome::NotDelivered
+        );
+        assert!(take(&bridge).is_empty());
+        assert_eq!(
+            bridge.apply(frame(1, 2, true, false)),
+            FrameOutcome::Applied
+        );
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [OverlayCommand::SnapTo { .. }]
+        ));
+        assert_eq!(bridge.apply(frame(1, 2, true, false)), FrameOutcome::Stale);
     }
 
     #[test]

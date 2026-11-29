@@ -140,6 +140,12 @@ pid (or no pid). The next action on P keeps it (a dropdown the agent is about to
 - One tracked button hid a second held button: fixed, every held button is tracked to its own up.
 - abort() reported success when a release failed: fixed, it returns true only when the worker
   acknowledged and every release posted.
+- A reused pid could treat a dead owner's journal as live and later overwrite it: fixed, journal
+  files are named by pid and start time and liveness always compares the start time.
+- Kept unreleased inputs were not retried in-process, and a multi-entry rewrite could be partial:
+  fixed, the sweep stays pending while any remain and the kept record is written once.
+- A dropped position advanced the frame gate: fixed, a frame counts as applied only once its
+  position is delivered (`FrameOutcome::NotDelivered` lets the host resend it).
 
 - cargo test -p platform-macos and clippy --tests/--all-targets with CARGO_INCREMENTAL=0
   CARGO_PROFILE_DEV_DEBUG=0, no .dSYM under target/debug/deps.
