@@ -281,13 +281,20 @@ fn merge_atspi_records(
 ) -> Vec<WindowInfo> {
     let mut claimed = vec![false; atspi.len()];
     let mut out = Vec::with_capacity(native.len() + atspi.len());
-    let native_titles: HashMap<String, usize> =
-        native
-            .iter()
-            .fold(HashMap::new(), |mut counts, (_, record)| {
-                *counts.entry(record.title.clone()).or_default() += 1;
-                counts
-            });
+    let mut native_titles: HashMap<&str, usize> = HashMap::new();
+    let mut native_app_ids: HashMap<&str, usize> = HashMap::new();
+    for (_, record) in &native {
+        *native_titles.entry(record.title.as_str()).or_default() += 1;
+        *native_app_ids.entry(record.app_id.as_str()).or_default() += 1;
+    }
+    let native_titles: HashMap<String, usize> = native_titles
+        .into_iter()
+        .map(|(title, n)| (title.to_owned(), n))
+        .collect();
+    let native_app_ids: HashMap<String, usize> = native_app_ids
+        .into_iter()
+        .map(|(app_id, n)| (app_id.to_owned(), n))
+        .collect();
 
     for (id, record) in native {
         // A title names one window only when no other toplevel and no other
@@ -298,6 +305,11 @@ fn merge_atspi_records(
         .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
         .flatten();
         let matching_atspi = exact_title.or_else(|| {
+            // The same holds for an app id: only one toplevel and one
+            // accessible window may carry it.
+            if native_app_ids.get(&record.app_id) != Some(&1) {
+                return None;
+            }
             unique_match(&atspi, &claimed, |window| {
                 !record.app_id.is_empty() && window.app_name == record.app_id
             })
@@ -528,6 +540,28 @@ mod tests {
             ],
         );
         assert_eq!(merged[0].pid, None);
+    }
+
+    #[test]
+    fn merge_does_not_guess_between_toplevels_sharing_an_app_id() {
+        // Two toplevels of one app, only one with an accessible window, and
+        // no title to tell them apart by.
+        let merged = merge_atspi_records(
+            vec![
+                (
+                    u64::from(EXT_ID_NAMESPACE_START),
+                    record("a", "Inbox", "org.mail"),
+                ),
+                (
+                    u64::from(EXT_ID_NAMESPACE_START + 1),
+                    record("b", "Compose", "org.mail"),
+                ),
+            ],
+            vec![atspi(11, 101, "Mail", "org.mail", 10)],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!((merged[0].pid, merged[1].pid), (None, None));
+        assert_eq!((merged[2].xid, merged[2].pid), (11, Some(101)));
     }
 
     #[test]
