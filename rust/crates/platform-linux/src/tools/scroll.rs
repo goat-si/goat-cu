@@ -299,6 +299,15 @@ impl Tool for ScrollTool {
                 Ok(space) => space,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            let (layout_x, layout_y) = space.to_layout(x, y);
+            if let Err(refusal) = crate::security_prompt::guard_points(
+                &args,
+                vec![(f64::from(layout_x), f64::from(layout_y))],
+            )
+            .await
+            {
+                return refusal;
+            }
             if named_session_cursor_key(&args).is_some() {
                 let (overlay_x, overlay_y) = space.to_layout(x, y);
                 reveal_pointer_action_for(
@@ -350,6 +359,11 @@ impl Tool for ScrollTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), false).await
+        {
+            return refusal;
+        }
         let direction = match args.require_str("direction") {
             Ok(v) => v,
             Err(e) => return e,

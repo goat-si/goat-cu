@@ -153,6 +153,7 @@ impl Tool for InvokeMenuTool {
         // under the focus guard). `delivery_mode:"foreground"` is the explicit
         // escalation that activates the window first, as every other tool.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        let prompt_args = args.clone();
         let input: InvokeMenuInput = match parse_typed_input("invoke_menu", args) {
             Ok(input) => input,
             Err(result) => return result,
@@ -168,6 +169,11 @@ impl Tool for InvokeMenuTool {
             .any(|window| window.xid == window_id && window.pid == Some(pid))
         {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+        }
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&prompt_args, pid, Some(window_id), false).await
+        {
+            return refusal;
         }
 
         if !crate::wayland::is_wayland() && !delivery.is_foreground() {

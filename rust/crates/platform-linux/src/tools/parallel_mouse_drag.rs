@@ -35,6 +35,9 @@ async fn parallel_drag_inject(args: &Value) -> ToolResult {
         let Some(xid) = item.get("window_id").and_then(|v| v.as_u64()) else {
             return ToolResult::error("each drag item requires window_id.");
         };
+        if let Err(refusal) = crate::security_prompt::guard_window(args, xid).await {
+            return refusal;
+        }
         let local: Vec<(f64, f64)> = if let Some(pts) = item.get("path").and_then(|v| v.as_array())
         {
             pts.iter()
@@ -164,6 +167,9 @@ impl Tool for ParallelMouseDragTool {
             let Some(xid) = item.get("window_id").and_then(|v| v.as_u64()) else {
                 return ToolResult::error("each drag item requires window_id.");
             };
+            if let Err(refusal) = crate::security_prompt::guard_window(&args, xid).await {
+                return refusal;
+            }
 
             // Build the window-local waypoint path from one of: an explicit
             // `path` of [x,y] points, a function `fn` (y = f(x) sampled over

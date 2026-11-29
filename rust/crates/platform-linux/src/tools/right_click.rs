@@ -69,6 +69,11 @@ impl Tool for RightClickTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), false).await
+        {
+            return refusal;
+        }
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

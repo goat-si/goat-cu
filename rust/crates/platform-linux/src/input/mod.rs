@@ -19,8 +19,8 @@ pub mod action;
 /// `tools::DeliveryMode` and Windows `input::delivery`.
 pub mod delivery;
 pub mod focus_guard;
-pub mod held_journal;
 pub mod foreground;
+pub mod held_journal;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
 mod mpx_keyboard;

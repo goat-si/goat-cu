@@ -70,6 +70,11 @@ impl Tool for MouseButtonDownTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, args.opt_u64("window_id"), false).await
+        {
+            return refusal;
+        }
         let xid = match args.opt_u64("window_id") {
             Some(v) => v,
             None => return ToolResult::error("window_id is required on Linux."),

@@ -67,6 +67,9 @@ mod browser_consent_presence;
 #[cfg(any(target_os = "linux", test))]
 mod browser_setup_guard;
 
+#[cfg(any(target_os = "linux", test))]
+pub mod security_prompt;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 

@@ -82,6 +82,9 @@ impl Tool for HotkeyTool {
                 return ToolResult::error("keys must include at least one non-modifier key.");
             };
             let display = keys.join("+");
+            if let Err(refusal) = crate::security_prompt::guard_focused_keys(&args).await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -177,6 +180,20 @@ impl Tool for HotkeyTool {
                 }
             }
         };
+
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, Some(xid), true).await
+        {
+            return refusal;
+        }
+        // The pixel form clicks the field before its keys.
+        if args.get("x").is_some() {
+            if let Err(refusal) =
+                crate::security_prompt::guard_target(&args, pid, Some(xid), false).await
+            {
+                return refusal;
+            }
+        }
 
         // Parse keys array (preferred) or fall back to legacy key+modifiers.
         let (key, mods) = if let Some(arr) = args.get("keys").and_then(|v| v.as_array()) {

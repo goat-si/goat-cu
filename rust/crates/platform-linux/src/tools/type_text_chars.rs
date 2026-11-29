@@ -94,6 +94,11 @@ impl Tool for TypeTextCharsTool {
             }
         };
         let text_len = text.chars().count();
+        if let Err(refusal) =
+            crate::security_prompt::guard_target(&args, pid, Some(xid), true).await
+        {
+            return refusal;
+        }
         let result = spawn_blocking_bounded(
             "type_text_chars",
             paced_typing_budget(text_len, delay_ms),
