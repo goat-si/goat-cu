@@ -3727,28 +3727,32 @@ impl Drop for Delivered {
         if self.0.is_empty() {
             return;
         }
-        let presses = self
-            .0
-            .drain(..)
-            .map(|(release, detail, _, _)| (release, detail));
-        if let Err(error) = release_abandoned(action, presses.collect()) {
+        let presses: Vec<_> = self.0.drain(..).collect();
+        if let Err(error) = release_abandoned(action, presses) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
     }
 }
 
-fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
-    let tickets: Vec<_> = presses
+/// The journal tickets for releasing `presses` (release kind, code, held,
+/// ticket): each press's own generation, so a press of the code from
+/// anywhere since keeps its journal entry.
+fn abandoned_tickets(presses: &[(u8, u8, bool, u64)]) -> Vec<held_journal::XtestRelease> {
+    presses
         .iter()
-        .map(|&(kind, detail)| held_journal::release_ticket(kind == KEY_RELEASE_EVENT, detail))
-        .collect();
+        .map(|&(kind, detail, _, ticket)| (kind == KEY_RELEASE_EVENT, detail, ticket))
+        .collect()
+}
+
+fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8, bool, u64)>) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let tickets = abandoned_tickets(&presses);
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _desktop = action;
         let released = (|| -> Result<()> {
             let (conn, _) = RustConnection::connect(None)?;
-            for &(kind, detail) in presses.iter().rev() {
+            for &(kind, detail, _, _) in presses.iter().rev() {
                 conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
             }
             conn.get_input_focus()?.reply()?;
@@ -4832,6 +4836,25 @@ mod admission_tests {
         assert_eq!(
             (delivered.0[0].0, delivered.0[0].1, delivered.0[0].2),
             (KEY_RELEASE_EVENT, 64, true)
+        );
+        delivered.0.clear();
+    }
+
+    #[test]
+    fn abandoned_cleanup_keeps_each_press_generation() {
+        let mut delivered = Delivered::default();
+        delivered
+            .press(KEY_PRESS_EVENT, 205, || {
+                Ok::<_, x11rb::errors::ConnectionError>(())
+            })
+            .unwrap();
+        let own = delivered.0[0].3;
+        // Another route presses the same key before cleanup runs.
+        held_journal::note_xtest_press(true, 205);
+        assert_eq!(
+            abandoned_tickets(&delivered.0),
+            vec![(true, 205, own)],
+            "cleanup must carry the press's own generation"
         );
         delivered.0.clear();
     }
