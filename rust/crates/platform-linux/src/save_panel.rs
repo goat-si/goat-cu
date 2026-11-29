@@ -20,9 +20,12 @@
 //!   a readable folder is refused as unknown, with advice to type the full
 //!   path. Typed paths are checked as they are typed.
 //!
-//! Limits: a Qt dialog in another language is recognized only through the
-//! portal or the accessible role; on Wayland, desktop-scope keys have no
-//! focused window to check, so only pid-addressed keys are gated there.
+//! A search that cannot finish, or a likely chooser (GTK's chooser window
+//! role, a portal window) whose tree cannot be read in full, refuses the
+//! commit as `chooser_unverified`.
+//!
+//! Limit: a Qt dialog in another language is recognized only through the
+//! portal or the accessible role.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -37,6 +40,9 @@ pub(crate) enum Restriction {
     ExecutableDestination(PathBuf),
     UnreadableDestination(PathBuf),
     DestinationUnknown,
+    /// A file dialog may be open but could not be read, so what a commit
+    /// would do is unknown.
+    ChooserUnverified,
 }
 
 impl Restriction {
@@ -46,6 +52,7 @@ impl Restriction {
             Self::ExecutableDestination(_) => "executable_destination",
             Self::UnreadableDestination(_) => "unreadable_destination",
             Self::DestinationUnknown => "destination_unknown",
+            Self::ChooserUnverified => "chooser_unverified",
         }
     }
 
@@ -54,7 +61,7 @@ impl Restriction {
             Self::RestrictedPath(p)
             | Self::ExecutableDestination(p)
             | Self::UnreadableDestination(p) => Some(p),
-            Self::DestinationUnknown => None,
+            Self::DestinationUnknown | Self::ChooserUnverified => None,
         }
     }
 }
@@ -282,6 +289,50 @@ pub(crate) enum Verdict {
     CheckTyped(String),
 }
 
+/// Roles a single click on only selects, navigates, focuses or toggles a view
+/// in a file dialog; it commits nothing.
+const NAVIGATION_ROLES: &[&str] = &[
+    "list item",
+    "table cell",
+    "tree item",
+    "table row",
+    "icon",
+    "toggle button",
+    "radio button",
+    "check box",
+    "page tab",
+    "page tab list",
+    "label",
+    "text",
+    "entry",
+    "combo box",
+    "list",
+    "list box",
+    "table",
+    "tree",
+    "tree table",
+    "column header",
+    "row header",
+    "table column header",
+    "table row header",
+    "scroll bar",
+    "scroll pane",
+    "viewport",
+    "split pane",
+    "panel",
+    "filler",
+    "separator",
+    "tool bar",
+    "status bar",
+    "image",
+    "heading",
+    "section",
+    "frame",
+    "dialog",
+    "window",
+    "file chooser",
+];
+
 pub(crate) fn classify(intent: &Intent) -> Verdict {
     match intent {
         Intent::CoordinateClick { .. } => Verdict::Commit,
@@ -338,8 +389,12 @@ pub(crate) fn classify(intent: &Intent) -> Verdict {
                     .contains(&role.as_str())
             {
                 Verdict::Commit
-            } else {
+            } else if NAVIGATION_ROLES.contains(&role.as_str()) {
                 Verdict::Allow
+            } else {
+                // A role this list does not know could be the dialog's
+                // commit control: check the destination.
+                Verdict::Commit
             }
         }
         Intent::Key { key, modifiers } => {
@@ -398,6 +453,10 @@ pub(crate) fn refusal(
         Restriction::UnreadableDestination(_) => "The destination cannot be accessed.",
         Restriction::DestinationUnknown => {
             "The destination is unknown. Type the full absolute path into the file name field."
+        }
+        Restriction::ChooserUnverified => {
+            "A file dialog may be open but could not be read in time, so this could save or \
+             open a file at an unknown place. Read the window again and retry."
         }
     };
     let message = format!("{reason} Nothing was sent and the dialog is still open. Cancel and Escape remain available.");
@@ -667,7 +726,9 @@ mod live {
             .is_some_and(|name| name.starts_with("xdg-desktop-portal-"))
     }
 
-    fn walk(pid: u32, xid: u64) -> Vec<ChooserNode> {
+    /// One window's walked nodes and whether the walk read the whole tree;
+    /// `None` when the accessibility tree could not be read at all.
+    fn walk(pid: u32, xid: u64) -> Option<(Vec<ChooserNode>, bool)> {
         let tree = crate::atspi::walk_tree_bounded_within(
             pid,
             xid,
@@ -677,14 +738,15 @@ mod live {
             WALK_BUDGET,
         );
         if !tree.trusted {
-            return Vec::new();
+            return None;
         }
-        let bounds: std::collections::HashMap<usize, (i32, i32, u32, u32)> = tree
+        let bounds: std::collections::HashMap<usize, Frame> = tree
             .bounds
             .iter()
             .map(|&(index, x, y, w, h)| (index, (x, y, w, h)))
             .collect();
-        tree.nodes
+        let nodes = tree
+            .nodes
             .into_iter()
             .map(|node| ChooserNode {
                 bounds: node
@@ -694,13 +756,23 @@ mod live {
                 name: node.name,
                 value: node.value,
             })
-            .collect()
+            .collect();
+        Some((nodes, !tree.truncated))
+    }
+
+    /// What a search for a file chooser found.
+    pub(super) enum Discovery {
+        Found(u64, ChooserState),
+        Absent,
+        /// A window that is very likely a chooser (GTK's chooser role, a
+        /// portal backend's window) could not be read in full.
+        Inconclusive(u64),
     }
 
     /// The file chooser among `pid`'s windows that input for `window_id`
     /// could reach: the window itself, or a dialog of the same process (a
     /// modal chooser takes foreground input meant for its parent).
-    pub(super) fn find_chooser(pid: u32, window_id: Option<u64>) -> Option<(u64, ChooserState)> {
+    pub(super) fn find_chooser(pid: u32, window_id: Option<u64>) -> Discovery {
         let windows: Vec<_> = crate::wayland::list_windows_dispatch(Some(pid))
             .into_iter()
             .filter(|window| window.is_on_screen)
@@ -719,29 +791,151 @@ mod live {
                 x11_window_facts(window.xid)
             };
             let (wm_role, dialog) = facts.clone().unwrap_or((None, false));
+            let strong = portal || wm_role.as_deref() == Some("GtkFileChooserDialog");
             // Main windows are skipped so ordinary clicks pay no tree walk;
             // without X11 facts, a process's largest window is its main one.
-            let worth_walking = portal
-                || wm_role.as_deref() == Some("GtkFileChooserDialog")
+            let worth_walking = strong
                 || dialog
                 || (facts.is_none() && windows.len() > 1 && Some(window.xid) != largest);
             if worth_walking {
-                candidates.push((
-                    window.xid,
-                    WindowSignals {
-                        wm_role,
-                        portal_owner: portal,
-                        title: window.title.clone(),
-                    },
-                ));
+                let signals = WindowSignals {
+                    wm_role,
+                    portal_owner: portal,
+                    title: window.title.clone(),
+                };
+                candidates.push((window.xid, signals, strong));
             }
         }
-        // The named window first.
-        candidates.sort_by_key(|(xid, _)| Some(*xid) != window_id);
-        candidates
+        // The named window first, then the likely choosers.
+        candidates.sort_by_key(|(xid, _, strong)| (Some(*xid) != window_id, !*strong));
+        let mut inconclusive = None;
+        for (xid, signals, strong) in candidates.into_iter().take(MAX_CANDIDATES) {
+            let walked = walk(pid, xid);
+            let complete = walked.as_ref().is_some_and(|(_, complete)| *complete);
+            let nodes = walked.map(|(nodes, _)| nodes).unwrap_or_default();
+            if let Some(state) = read_chooser(&nodes, &signals) {
+                return Discovery::Found(xid, state);
+            }
+            if strong && !complete {
+                inconclusive.get_or_insert(xid);
+            }
+        }
+        inconclusive.map_or(Discovery::Absent, Discovery::Inconclusive)
+    }
+
+    /// The processes whose windows could be a chooser that has the keyboard
+    /// when the focused window is unknown: portal backends and processes with
+    /// a secondary window, at most [`MAX_SCANNED`].
+    fn scan_candidates() -> Vec<u32> {
+        let mut counts: std::collections::BTreeMap<u32, usize> = Default::default();
+        for window in crate::wayland::list_windows_dispatch(None) {
+            if let (true, Some(pid)) = (window.is_on_screen, window.pid) {
+                *counts.entry(pid).or_default() += 1;
+            }
+        }
+        let mut pids: Vec<u32> = counts
             .into_iter()
-            .take(MAX_CANDIDATES)
-            .find_map(|(xid, signals)| Some((xid, read_chooser(&walk(pid, xid), &signals)?)))
+            .filter(|(pid, count)| *count > 1 || portal_owner(*pid))
+            .map(|(pid, _)| pid)
+            .collect();
+        pids.sort_by_key(|pid| !portal_owner(*pid));
+        pids.truncate(MAX_SCANNED);
+        pids
+    }
+
+    const MAX_SCANNED: usize = 4;
+
+    /// The focused window, when the session can say: X11, sway, or the
+    /// verified GNOME Shell helper.
+    fn focused_window() -> Option<(u32, u64)> {
+        if !crate::wayland::is_wayland() {
+            let xid = crate::x11::active_window()?;
+            let pid = crate::x11::list_windows(None)
+                .into_iter()
+                .find(|w| w.xid == xid)
+                .and_then(|w| w.pid)?;
+            return Some((pid, xid));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        if std::env::var_os("SWAYSOCK").is_some() {
+            if let Ok(Some(focused)) = crate::wayland::sway_ipc::focused(deadline) {
+                return Some(focused);
+            }
+        }
+        if crate::wayland::shell_helper::available() {
+            if let Ok(Some((pid, id))) = crate::wayland::shell_helper::trusted_focus(deadline) {
+                let pid = pid.or_else(|| {
+                    crate::wayland::list_windows_dispatch(None)
+                        .into_iter()
+                        .find(|w| w.xid == id)
+                        .and_then(|w| w.pid)
+                })?;
+                return Some((pid, id));
+            }
+        }
+        None
+    }
+
+    /// Where keyboard input to the focused window would go: the focused
+    /// window's process, or, when no focus can be read, a chooser found among
+    /// the likely owners.
+    pub(super) fn focused_discovery() -> Option<(u32, Discovery)> {
+        if let Some((pid, xid)) = focused_window() {
+            return Some((pid, find_chooser(pid, Some(xid))));
+        }
+        let mut inconclusive = None;
+        for pid in scan_candidates() {
+            match find_chooser(pid, None) {
+                Discovery::Found(xid, state) => return Some((pid, Discovery::Found(xid, state))),
+                Discovery::Inconclusive(xid) => {
+                    inconclusive.get_or_insert((pid, Discovery::Inconclusive(xid)));
+                }
+                Discovery::Absent => {}
+            }
+        }
+        inconclusive
+    }
+
+    /// The whole search's budget: every candidate walk, plus listing.
+    const SEARCH_BUDGET: Duration = Duration::from_millis(400 * (MAX_CANDIDATES as u64 + 2));
+
+    /// Run a blocking search within [`SEARCH_BUDGET`]. A search that fails or
+    /// runs out of time is inconclusive.
+    pub(super) async fn search(
+        find: impl FnOnce() -> Option<(u32, Discovery)> + Send + 'static,
+    ) -> Result<Option<(u32, Discovery)>, ()> {
+        match tokio::time::timeout(SEARCH_BUDGET, tokio::task::spawn_blocking(find)).await {
+            Ok(Ok(found)) => Ok(found),
+            _ => Err(()),
+        }
+    }
+
+    pub(super) fn conclude(
+        tool: &str,
+        intent: &Intent,
+        element_bounds: Option<Frame>,
+        searched: Result<Option<(u32, Discovery)>, ()>,
+        fallback_pid: u32,
+    ) -> Option<ToolResult> {
+        match searched {
+            Ok(None) | Ok(Some((_, Discovery::Absent))) => None,
+            Ok(Some((pid, Discovery::Found(xid, state)))) => {
+                decide(intent, element_bounds, &state, &PathContext::from_env())
+                    .map(|restriction| refusal(tool, pid, Some(xid), &restriction))
+            }
+            Ok(Some((pid, Discovery::Inconclusive(xid)))) => Some(refusal(
+                tool,
+                pid,
+                Some(xid),
+                &Restriction::ChooserUnverified,
+            )),
+            Err(()) => Some(refusal(
+                tool,
+                fallback_pid,
+                None,
+                &Restriction::ChooserUnverified,
+            )),
+        }
     }
 
     pub(super) async fn gate(
@@ -754,20 +948,8 @@ mod live {
         if classify(&intent) == Verdict::Allow {
             return None;
         }
-        let found = tokio::time::timeout(
-            WALK_BUDGET * (MAX_CANDIDATES as u32 + 1),
-            tokio::task::spawn_blocking(move || find_chooser(pid, window_id)),
-        )
-        .await;
-        let (xid, state) = match found {
-            Ok(Ok(Some(found))) => found,
-            // No chooser, or it could not be looked for in time: a chooser
-            // that cannot be found is not acted on by this gate.
-            _ => return None,
-        };
-        let ctx = PathContext::from_env();
-        decide(&intent, element_bounds, &state, &ctx)
-            .map(|restriction| refusal(tool, pid, Some(xid), &restriction))
+        let searched = search(move || Some((pid, find_chooser(pid, window_id)))).await;
+        conclude(tool, &intent, element_bounds, searched, pid)
     }
 }
 
@@ -828,8 +1010,10 @@ pub(crate) async fn refuse_if_save_panel_at_point(
     refuse_if_save_panel(tool, pid, Some(xid), intent, None).await
 }
 
-/// [`refuse_if_save_panel`] for keyboard input to the focused window. Only
-/// X11 reports the focused window; elsewhere this gate does not apply.
+/// [`refuse_if_save_panel`] for keyboard input to the focused window, read
+/// from X11, sway or the verified GNOME Shell helper. Where no focus can be
+/// read, portal backends and processes with a secondary window are searched
+/// for a chooser instead; a search that cannot finish refuses the commit.
 #[cfg(target_os = "linux")]
 pub(crate) async fn refuse_if_save_panel_focused(
     tool: &str,
@@ -842,22 +1026,8 @@ pub(crate) async fn refuse_if_save_panel_focused(
     if fixture::shown().is_some() {
         return refuse_if_save_panel(tool, 0, None, intent, None).await;
     }
-    let focused = tokio::task::spawn_blocking(|| {
-        if crate::wayland::is_wayland() {
-            return None;
-        }
-        let xid = crate::x11::active_window()?;
-        let pid = crate::x11::list_windows(None)
-            .into_iter()
-            .find(|w| w.xid == xid)
-            .and_then(|w| w.pid)?;
-        Some((pid, xid))
-    })
-    .await
-    .ok()
-    .flatten();
-    let (pid, xid) = focused?;
-    refuse_if_save_panel(tool, pid, Some(xid), intent, None).await
+    let searched = live::search(live::focused_discovery).await;
+    live::conclude(tool, &intent, None, searched, 0)
 }
 
 /// A chooser shown to the gate in tests, on the test's own thread.
@@ -1366,5 +1536,73 @@ mod tool_tests {
         }
         target.kill().unwrap();
         target.wait().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_on_an_unknown_role_is_checked_as_a_commit() {
+        let click = |role: &str| Intent::Click {
+            role: role.to_owned(),
+            name: Some("Save".to_owned()),
+            count: 1,
+        };
+        assert_eq!(classify(&click("menu item")), Verdict::Commit);
+        assert_eq!(classify(&click("link")), Verdict::Commit);
+        assert_eq!(classify(&click("toggle button")), Verdict::Allow);
+        assert_eq!(classify(&click("list item")), Verdict::Allow);
+    }
+
+    #[test]
+    fn an_unverified_chooser_refuses_with_its_own_reason() {
+        let result = refusal("press_key", 7, None, &Restriction::ChooserUnverified);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["refusal"]["reason"], "chooser_unverified");
+        assert_eq!(structured["refusal"]["path"], serde_json::Value::Null);
+        assert_eq!(structured["effect_started"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_that_fails_or_finds_a_likely_chooser_unread_refuses_a_commit() {
+        use live::{conclude, Discovery};
+        let commit = Intent::Key {
+            key: "Return".to_owned(),
+            modifiers: Vec::new(),
+        };
+        let reason = |result: Option<cua_driver_core::protocol::ToolResult>| {
+            result.map(|r| r.structured_content.unwrap()["refusal"]["reason"].clone())
+        };
+        assert_eq!(
+            reason(conclude("press_key", &commit, None, Err(()), 7)),
+            Some(serde_json::json!("chooser_unverified"))
+        );
+        assert_eq!(
+            reason(conclude(
+                "press_key",
+                &commit,
+                None,
+                Ok(Some((7, Discovery::Inconclusive(3)))),
+                7
+            )),
+            Some(serde_json::json!("chooser_unverified"))
+        );
+        assert_eq!(
+            reason(conclude(
+                "press_key",
+                &commit,
+                None,
+                Ok(Some((7, Discovery::Absent))),
+                7
+            )),
+            None
+        );
+        assert_eq!(
+            reason(conclude("press_key", &commit, None, Ok(None), 7)),
+            None
+        );
     }
 }
