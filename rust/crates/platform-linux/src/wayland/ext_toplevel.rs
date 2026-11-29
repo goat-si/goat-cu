@@ -302,7 +302,11 @@ fn merge_atspi_records(
         // process's pid and geometry.
         let exact_title = (!record.title.is_empty()
             && native_titles.get(&record.title) == Some(&1))
-        .then(|| unique_match(&atspi, &claimed, |window| window.title == record.title))
+        .then(|| {
+            unique_match(&atspi, &claimed, |window| {
+                window.title == record.title && apps_compatible(&record.app_id, &window.app_name)
+            })
+        })
         .flatten();
         let matching_atspi = exact_title.or_else(|| {
             // The same holds for an app id: only one toplevel and one
@@ -354,6 +358,25 @@ fn merge_atspi_records(
             .filter_map(|(index, window)| (!claimed[index]).then_some(window)),
     );
     out
+}
+
+/// Whether a Wayland app id (`org.mozilla.firefox`) and an accessible
+/// application name (`Firefox`) could name one app: their letters and digits,
+/// lowercased, one containing the other, or the app id's last dotted part.
+/// Either one missing is no evidence against.
+fn apps_compatible(app_id: &str, app_name: &str) -> bool {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let (id, name) = (squash(app_id), squash(app_name));
+    if id.is_empty() || name.is_empty() {
+        return true;
+    }
+    let last = squash(app_id.rsplit('.').next().unwrap_or(app_id));
+    id.contains(&name) || name.contains(&id) || (!last.is_empty() && name.contains(&last))
 }
 
 /// The one window `predicate` picks out of all `windows`, claimed or not,
@@ -472,7 +495,7 @@ mod tests {
         let merged = merge_atspi_records(
             native,
             vec![
-                atspi(11, 101, "Editor", "unrelated-name", 10),
+                atspi(11, 101, "Editor", "editor", 10),
                 atspi(12, 202, "Different title", "org.viewer", 30),
                 atspi(13, 303, "AT-SPI only", "org.extra", 50),
             ],
@@ -541,6 +564,22 @@ mod tests {
                 atspi(11, 101, "Document", "first", 10),
                 atspi(12, 202, "Document", "second", 30),
             ],
+        );
+        assert_eq!(merged[0].pid, None);
+    }
+
+    #[test]
+    fn a_unique_title_of_an_unrelated_app_is_not_a_match() {
+        assert!(apps_compatible("org.mozilla.firefox", "Firefox"));
+        assert!(apps_compatible("org.gnome.TextEditor", "gnome-text-editor"));
+        assert!(apps_compatible("kitty", ""));
+        assert!(!apps_compatible("org.gnome.Terminal", "Firefox"));
+        let merged = merge_atspi_records(
+            vec![(
+                u64::from(EXT_ID_NAMESPACE_START),
+                record("a", "Untitled", "org.gnome.Terminal"),
+            )],
+            vec![atspi(11, 101, "Untitled", "Firefox", 10)],
         );
         assert_eq!(merged[0].pid, None);
     }

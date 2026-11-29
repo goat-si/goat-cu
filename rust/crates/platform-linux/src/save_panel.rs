@@ -631,6 +631,26 @@ pub(crate) fn main_window(sizes: &[(u64, u32, u32)]) -> Option<u64> {
         .map(|&(id, _, _)| id)
 }
 
+/// The windows input for `pid` could reach a chooser in, from every listed
+/// window: `pid`'s own, plus any window no owner is known for that carries
+/// the app id of one of them (a dialog whose owner could not be matched is
+/// still that app's window).
+pub(crate) fn chooser_windows(
+    all: Vec<crate::x11::WindowInfo>,
+    pid: u32,
+) -> Vec<crate::x11::WindowInfo> {
+    let apps: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|window| window.pid == Some(pid) && !window.app_name.is_empty())
+        .map(|window| window.app_name.clone())
+        .collect();
+    all.into_iter()
+        .filter(|window| {
+            window.pid == Some(pid) || (window.pid.is_none() && apps.contains(&window.app_name))
+        })
+        .collect()
+}
+
 /// The name of the chooser button at `bounds` (an element-token click knows
 /// its frame but not its label).
 fn button_named_at(state: &ChooserState, bounds: Frame) -> Option<String> {
@@ -821,11 +841,23 @@ mod live {
     /// could reach: the window itself, or a dialog of the same process (a
     /// modal chooser takes foreground input meant for its parent).
     pub(super) fn find_chooser(pid: u32, window_id: Option<u64>) -> Discovery {
-        let windows: Vec<_> = crate::wayland::list_windows_dispatch(Some(pid))
+        let wayland = crate::wayland::is_wayland();
+        // On Wayland a pid-scoped list keeps only windows matched to an
+        // owner; a dialog left unmatched would vanish from the search.
+        let listed = if wayland {
+            let owned = chooser_windows(crate::wayland::list_windows_dispatch(None), pid);
+            if owned.is_empty() {
+                crate::wayland::list_windows_dispatch(Some(pid))
+            } else {
+                owned
+            }
+        } else {
+            crate::wayland::list_windows_dispatch(Some(pid))
+        };
+        let windows: Vec<_> = listed
             .into_iter()
             .filter(|window| window.is_on_screen)
             .collect();
-        let wayland = crate::wayland::is_wayland();
         let portal = portal_owner(pid);
         let largest = main_window(
             &windows
@@ -1789,6 +1821,30 @@ mod review_round_four_tests {
         // X11 facts that name neither a chooser nor a dialog rule it out.
         assert!(!unfinished_walk_counts(false, true));
         assert!(unfinished_walk_counts(true, true));
+    }
+
+    #[test]
+    fn an_unowned_window_of_the_same_app_stays_in_the_search() {
+        let window = |xid: u64, pid: Option<u32>, app: &str| crate::x11::WindowInfo {
+            xid,
+            pid,
+            app_name: app.to_owned(),
+            title: String::new(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let all = vec![
+            window(1, Some(7), "org.editor"),
+            window(2, None, "org.editor"),
+            window(3, None, "org.other"),
+            window(4, Some(8), "org.editor"),
+        ];
+        let ids: Vec<u64> = chooser_windows(all, 7).iter().map(|w| w.xid).collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]
