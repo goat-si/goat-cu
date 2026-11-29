@@ -1,13 +1,27 @@
 #[cfg(test)]
 use super::batch_attrs::BatchRead;
-use super::batch_attrs::BatchSlots;
-use super::batch_attrs::{batch_failure_action, BatchFailureAction};
+use super::batch_attrs::{
+    batch_failure_action, BatchFailureAction, BatchSlots, ClassificationBatchNames,
+};
 use super::bindings::*;
 use super::tree_source::{AxTreeSource, TreeBatch};
 use cua_driver_core::snapshot_compaction::{
     is_secure_text_field, FieldSecurityMeta, REDACTED_VALUE,
 };
 use cua_driver_core::walk_budget::WalkBudget;
+
+/// Maximum number of characters returned from a single long-text AX node
+/// (`AXTextArea`, `AXStaticText`, `AXDocument`) before viewport/head clipping.
+pub const VISIBLE_TEXT_CHAR_CAP: usize = 4_096;
+
+/// Clipped value read from a long-text AX element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClippedValue {
+    pub text: String,
+    pub total_chars: Option<usize>,
+    pub visible_range: Option<(usize, usize)>,
+    pub clipped: bool,
+}
 
 const CONTENT_ATTRIBUTES: [&str; 7] = [
     "AXTitle",
@@ -28,6 +42,12 @@ pub(crate) const CLASSIFICATION_ATTRIBUTES: [&str; 8] = [
     "AXSubrole",
     "AXRoleDescription",
 ];
+
+// Compile-time proof that first-pass classification batches never request AXValue.
+const CONTENT_BATCH_GUARD: ClassificationBatchNames =
+    ClassificationBatchNames::new(&CONTENT_ATTRIBUTES);
+pub(crate) const CLASSIFICATION_BATCH_GUARD: ClassificationBatchNames =
+    ClassificationBatchNames::new(&CLASSIFICATION_ATTRIBUTES);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttrStatus {
@@ -146,9 +166,10 @@ pub(crate) fn classify_value_read<R: super::label_reader::LabelReader>(
     element: R::Element,
 ) -> bool {
     let [role, title, placeholder, description, identifier, help, subrole, role_description] =
-        reader
-            .security_batch(element)
-            .unwrap_or_else(|| CLASSIFICATION_ATTRIBUTES.map(|name| reader.status(element, name)));
+        reader.security_batch(element).unwrap_or_else(|| {
+            let names = CLASSIFICATION_BATCH_GUARD.as_slice();
+            std::array::from_fn(|i| reader.status(element, names[i]))
+        });
     value_read_allowed(&SecurityEvidence {
         role,
         attrs: [
@@ -167,6 +188,12 @@ pub(super) trait ContentReader {
     fn batch(&mut self) -> Result<[AttrStatus; 7], super::batch_attrs::BatchFailure>;
     fn string(&mut self, name: &str) -> AttrStatus;
     fn value(&mut self) -> Result<Option<StringishAttrValue>, AXError>;
+    /// Optional viewport-clipped slice (`(location, visible_len, text)`) for
+    /// long-text elements. Called only after security classification permits
+    /// value reads.
+    fn visible_range_value(&mut self) -> Option<(usize, usize, String)> {
+        None
+    }
     fn observed_value(
         &mut self,
     ) -> super::evidence::Observed<Result<Option<StringishAttrValue>, AXError>> {
@@ -176,6 +203,71 @@ pub(super) trait ContentReader {
     fn classified(&mut self) {}
     fn owner(&self) -> Option<usize> {
         None
+    }
+}
+
+fn is_long_text_role(role: Option<&str>) -> bool {
+    matches!(role, Some("AXTextArea" | "AXStaticText" | "AXDocument"))
+}
+
+fn clip_visible_slice(loc: usize, len: usize, slice: String) -> Option<ClippedValue> {
+    if slice.is_empty() {
+        return None;
+    }
+    let slice_chars = slice.chars().count();
+    let capped: String = if slice_chars > VISIBLE_TEXT_CHAR_CAP {
+        slice.chars().take(VISIBLE_TEXT_CHAR_CAP).collect()
+    } else {
+        slice
+    };
+    let clipped = len > VISIBLE_TEXT_CHAR_CAP || slice_chars > VISIBLE_TEXT_CHAR_CAP || loc > 0;
+    Some(ClippedValue {
+        text: capped,
+        total_chars: None,
+        visible_range: Some((loc, len)),
+        clipped,
+    })
+}
+
+/// Read a long-text AX element's value via `AXVisibleCharacterRange` +
+/// `AXStringForRange` first so massive documents do not copy their entire
+/// buffer over IPC. Falls back to `reader.value()` and caps at
+/// [`VISIBLE_TEXT_CHAR_CAP`] when the element does not expose a visible range.
+#[allow(dead_code)]
+pub(super) fn read_clipped_value<R: ContentReader>(
+    role: Option<&str>,
+    reader: &mut R,
+    visible_range_reader: impl FnOnce() -> Option<(usize, usize, String)>,
+) -> Result<Option<ClippedValue>, AXError> {
+    if is_long_text_role(role) {
+        if let Some((loc, len, slice)) = visible_range_reader() {
+            if let Some(clipped) = clip_visible_slice(loc, len, slice) {
+                return Ok(Some(clipped));
+            }
+        }
+    }
+    match reader.value()? {
+        None => Ok(None),
+        Some(raw) => {
+            let full = raw.string_value.unwrap_or_default();
+            let count = full.chars().count();
+            if count > VISIBLE_TEXT_CHAR_CAP {
+                let head: String = full.chars().take(VISIBLE_TEXT_CHAR_CAP).collect();
+                Ok(Some(ClippedValue {
+                    text: head,
+                    total_chars: Some(count),
+                    visible_range: Some((0, VISIBLE_TEXT_CHAR_CAP)),
+                    clipped: true,
+                }))
+            } else {
+                Ok(Some(ClippedValue {
+                    text: full,
+                    total_chars: Some(count),
+                    visible_range: None,
+                    clipped: false,
+                }))
+            }
+        }
     }
 }
 
@@ -259,6 +351,17 @@ impl<R: ContentReader> ContentReader for EvidenceContentReader<'_, R> {
         {
             let (status, listing) = super::evidence::attr_status(&result);
             self.record(super::evidence::ReadSite::Content(name), status, listing);
+        }
+        result
+    }
+    fn visible_range_value(&mut self) -> Option<(usize, usize, String)> {
+        let result = self.reader.visible_range_value();
+        if result.as_ref().is_some_and(|(_, _, s)| !s.is_empty()) {
+            self.record(
+                super::evidence::ReadSite::Content("AXValue"),
+                super::evidence::EvidenceStatus::Known,
+                None,
+            );
         }
         result
     }
@@ -348,7 +451,36 @@ pub(super) fn read_with<R: ContentReader>(
     if reader.expired() {
         return None;
     }
-    let read_value = if allowed { Some(reader.value()) } else { None };
+    let read_value = if allowed {
+        let clipped_visible = is_long_text_role(evidence.role.text())
+            .then(|| reader.visible_range_value())
+            .flatten()
+            .and_then(|(loc, len, slice)| clip_visible_slice(loc, len, slice));
+        if let Some(clipped) = clipped_visible {
+            Some(Ok(Some(StringishAttrValue {
+                state_value: clipped.text.clone(),
+                string_value: Some(clipped.text),
+            })))
+        } else {
+            Some(reader.value().map(|opt| {
+                opt.map(|mut raw| {
+                    if is_long_text_role(evidence.role.text()) {
+                        if let Some(full) = raw.string_value.as_ref() {
+                            if full.chars().count() > VISIBLE_TEXT_CHAR_CAP {
+                                let head: String =
+                                    full.chars().take(VISIBLE_TEXT_CHAR_CAP).collect();
+                                raw.state_value = head.clone();
+                                raw.string_value = Some(head);
+                            }
+                        }
+                    }
+                    raw
+                })
+            }))
+        }
+    } else {
+        None
+    };
     if reader.expired() {
         return None;
     }
@@ -702,7 +834,9 @@ impl<S: AxTreeSource> ContentReader for SourceContentReader<'_, S> {
         super::evidence::current_owner()
     }
     fn batch(&mut self) -> Result<[AttrStatus; 7], super::batch_attrs::BatchFailure> {
-        let slots = self.source.batch(self.element, &CONTENT_ATTRIBUTES)?;
+        let slots = self
+            .source
+            .batch(self.element, CONTENT_BATCH_GUARD.as_slice())?;
         Ok(std::array::from_fn(|index| slots.text(index)))
     }
 
@@ -712,6 +846,9 @@ impl<S: AxTreeSource> ContentReader for SourceContentReader<'_, S> {
 
     fn value(&mut self) -> Result<Option<StringishAttrValue>, AXError> {
         self.source.value(self.element)
+    }
+    fn visible_range_value(&mut self) -> Option<(usize, usize, String)> {
+        self.source.visible_range_value(self.element)
     }
     fn observed_value(
         &mut self,
@@ -1732,5 +1869,119 @@ mod source_adapter_tests {
                 .chain(["AXValue"])
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn classification_and_content_attributes_never_include_ax_value() {
+        assert!(!super::super::batch_attrs::contains_value_attribute(
+            &CLASSIFICATION_ATTRIBUTES
+        ));
+        assert!(!super::super::batch_attrs::contains_value_attribute(
+            &CONTENT_ATTRIBUTES
+        ));
+        assert!(super::super::batch_attrs::contains_value_attribute(&[
+            "AXRole", "AXValue"
+        ]));
+    }
+
+    #[test]
+    fn read_clipped_value_skips_full_value_copy_when_visible_range_present() {
+        struct CountingReader {
+            value_calls: usize,
+            full_text: String,
+        }
+        impl ContentReader for CountingReader {
+            fn batch(&mut self) -> Result<[AttrStatus; 7], BatchFailure> {
+                unreachable!()
+            }
+            fn string(&mut self, _: &str) -> AttrStatus {
+                unreachable!()
+            }
+            fn value(&mut self) -> Result<Option<StringishAttrValue>, AXError> {
+                self.value_calls += 1;
+                Ok(Some(StringishAttrValue {
+                    state_value: self.full_text.clone(),
+                    string_value: Some(self.full_text.clone()),
+                }))
+            }
+            fn expired(&self) -> bool {
+                false
+            }
+        }
+
+        let big_doc = "a".repeat(50_000);
+        let mut reader = CountingReader {
+            value_calls: 0,
+            full_text: big_doc.clone(),
+        };
+        let visible_slice = "v".repeat(VISIBLE_TEXT_CHAR_CAP + 500);
+        let clipped = read_clipped_value(Some("AXTextArea"), &mut reader, || {
+            Some((1_000, VISIBLE_TEXT_CHAR_CAP + 500, visible_slice))
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            reader.value_calls, 0,
+            "visible range path must never call full AXValue"
+        );
+        assert!(clipped.clipped);
+        assert_eq!(clipped.text.chars().count(), VISIBLE_TEXT_CHAR_CAP);
+        assert_eq!(
+            clipped.visible_range,
+            Some((1_000, VISIBLE_TEXT_CHAR_CAP + 500))
+        );
+
+        // When visible range is unavailable, fallback clips to VISIBLE_TEXT_CHAR_CAP.
+        let fallback = read_clipped_value(Some("AXTextArea"), &mut reader, || None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.value_calls, 1);
+        assert!(fallback.clipped);
+        assert_eq!(fallback.total_chars, Some(50_000));
+        assert_eq!(fallback.text.chars().count(), VISIBLE_TEXT_CHAR_CAP);
+        assert_eq!(fallback.visible_range, Some((0, VISIBLE_TEXT_CHAR_CAP)));
+    }
+
+    #[test]
+    fn read_with_never_reads_visible_range_on_secure_text_field() {
+        struct SecureProbeReader {
+            visible_calls: usize,
+            value_calls: usize,
+        }
+        impl ContentReader for SecureProbeReader {
+            fn batch(&mut self) -> Result<[AttrStatus; 7], BatchFailure> {
+                Ok(std::array::from_fn(|_| AttrStatus::Absent))
+            }
+            fn string(&mut self, _: &str) -> AttrStatus {
+                AttrStatus::Absent
+            }
+            fn value(&mut self) -> Result<Option<StringishAttrValue>, AXError> {
+                self.value_calls += 1;
+                Ok(None)
+            }
+            fn visible_range_value(&mut self) -> Option<(usize, usize, String)> {
+                self.visible_calls += 1;
+                Some((0, 8, "hunter2!".into()))
+            }
+            fn expired(&self) -> bool {
+                false
+            }
+        }
+
+        let mut reader = SecureProbeReader {
+            visible_calls: 0,
+            value_calls: 0,
+        };
+        let attrs = read_with(
+            AttrStatus::Known("AXSecureTextField".into()),
+            &mut reader,
+            &mut false,
+        )
+        .unwrap();
+        assert!(attrs.secure);
+        assert_eq!(attrs.value.as_deref(), Some(REDACTED_VALUE));
+        assert_eq!(reader.visible_calls, 0);
+        assert_eq!(reader.value_calls, 0);
     }
 }

@@ -72,7 +72,10 @@ fn check_reviewed_glob_targets(root: &Path) {
         // exports a worker launcher or mutating dispatch entry point.
         // S13 adds only a strict AXChildren reader for sheet admission;
         // it neither launches workers nor dispatches input.
-        (root.join("ax/bindings.rs"), 2932961717859938868_u64),
+        // Wave 2 re-audit: adds AXVisibleCharacterRange parameterized read,
+        // AXObserver FFI bindings, and AXManualAccessibility readback;
+        // neither launches workers nor exports mutating dispatch entry points.
+        (root.join("ax/bindings.rs"), 2898396086220064363_u64),
         (
             root.join("../../cua-driver-contract/src/vocabulary.rs"),
             7383688377390068226_u64,

@@ -157,6 +157,14 @@ impl AxTreeSource for NativeSource {
     fn value(&self, element: &NativeElement) -> Result<Option<StringishAttrValue>, AXError> {
         self.observed_value(element).legacy
     }
+    fn visible_range_value(&self, element: &NativeElement) -> Option<(usize, usize, String)> {
+        unsafe {
+            copy_visible_character_range_string(
+                element.raw(),
+                crate::ax::content_attrs::VISIBLE_TEXT_CHAR_CAP,
+            )
+        }
+    }
     fn observed_value(
         &self,
         element: &NativeElement,

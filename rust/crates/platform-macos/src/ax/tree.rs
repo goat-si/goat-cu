@@ -2047,6 +2047,26 @@ fn finalize_walk(
     }
 }
 
+/// Apply the deterministic compact AX pruning passes (`ax::prune`) to a node
+/// list in place, preserving all indexed elements and relative DFS order.
+pub fn compact_walk_nodes(nodes: &mut Vec<AXNode>) -> super::prune::PruneStats {
+    super::prune::prune_compact_nodes(nodes)
+}
+
+/// Compute an O(N log N) LIS structural diff (`ax::diff`) between two
+/// [`TreeWalkResult`] snapshots, returning `None` when changes exceed `budget`.
+pub fn diff_walk_results(
+    prev: &TreeWalkResult,
+    next: &TreeWalkResult,
+    budget: usize,
+) -> Option<super::diff::TreeDiff> {
+    let prev_rendered: Vec<String> = prev.nodes.iter().map(format_node_line).collect();
+    let next_rendered: Vec<String> = next.nodes.iter().map(format_node_line).collect();
+    let prev_lines = super::diff::diff_lines_from_nodes(&prev.nodes, &prev_rendered);
+    let next_lines = super::diff::diff_lines_from_nodes(&next.nodes, &next_rendered);
+    super::diff::diff_trees(&prev_lines, &next_lines, budget)
+}
+
 /// Resolve requested scope from environment observations using the shared
 /// production decisions. Values returned for walking are borrowed aliases;
 /// only the first vector owns retain credits.

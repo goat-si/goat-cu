@@ -453,6 +453,22 @@ impl WindowChangeDetector {
         Self::capture(prior_front, true, Some(allowed_pid))
     }
 
+    /// Select the [`crate::ax::settle::SettleConfig`] for a native vs. web-like
+    /// target application.
+    pub fn settle_config_for(web_like: bool) -> crate::ax::settle::SettleConfig {
+        if web_like {
+            crate::ax::settle::SettleConfig::web_like()
+        } else {
+            crate::ax::settle::SettleConfig::native()
+        }
+    }
+
+    /// Wait for `pid`'s accessibility tree to quiet down after an action using
+    /// an `AXObserver` on the calling thread's run loop.
+    pub fn settle_target_ax(pid: i32, web_like: bool) -> crate::ax::settle::SettleOutcome {
+        crate::ax::settle::wait_for_ax_settle(pid, Self::settle_config_for(web_like))
+    }
+
     fn capture(
         prior_front: Option<i32>,
         suppress_focus: bool,
@@ -546,6 +562,18 @@ impl Snapshot {
         self.detect_bounded(host_observation_bounds())
     }
 
+    /// Detect layer-0 window changes and then wait for the target process's
+    /// accessibility tree to reach a quiet window via `AXObserver`.
+    pub fn detect_and_settle_ax(
+        self,
+        target_pid: i32,
+        web_like: bool,
+    ) -> (Changes, crate::ax::settle::SettleOutcome) {
+        let changes = self.detect();
+        let outcome = WindowChangeDetector::settle_target_ax(target_pid, web_like);
+        (changes, outcome)
+    }
+
     /// `detect()` with explicit bounds. A zero timeout drops the snapshot
     /// (and its wildcard suppression lease) immediately without reading
     /// the window list again.
@@ -606,22 +634,22 @@ impl Snapshot {
         }
         let report = report_window.min(bounds.timeout);
         let mut observe = observe;
-        let changes = match self.poll_until(started + report, bounds.poll, &mut observe, &mut settled)
-        {
-            Ok(changes) => {
-                latency::detector_exit("change");
-                changes
-            }
-            Err(quiet) => {
-                latency::detector_exit(if report < bounds.timeout {
-                    "report_window"
-                } else {
-                    "timeout"
-                });
-                quiet.continue_detached(started + bounds.timeout, bounds.poll, observe);
-                Changes::no_change()
-            }
-        };
+        let changes =
+            match self.poll_until(started + report, bounds.poll, &mut observe, &mut settled) {
+                Ok(changes) => {
+                    latency::detector_exit("change");
+                    changes
+                }
+                Err(quiet) => {
+                    latency::detector_exit(if report < bounds.timeout {
+                        "report_window"
+                    } else {
+                        "timeout"
+                    });
+                    quiet.continue_detached(started + bounds.timeout, bounds.poll, observe);
+                    Changes::no_change()
+                }
+            };
         changes.with_earlier(earlier)
     }
 
@@ -805,7 +833,7 @@ impl Snapshot {
                         // never sees a stale record written after it.
                         let tail = lock(&TAIL);
                         // A later action ended this tail and owns the lease.
-                        if !tail.as_ref().is_some_and(|tail| tail.id == id) {
+                        if tail.as_ref().is_none_or(|tail| tail.id != id) {
                             return;
                         }
                         // A read that returned after the deadline may show a
@@ -976,7 +1004,10 @@ mod tests {
             ..Changes::no_change()
         };
         let (status, surfaces) = changes.opened_surfaces();
-        assert_eq!(status, Some(cua_driver_contract::OpenedSurfacesStatus::Partial));
+        assert_eq!(
+            status,
+            Some(cua_driver_contract::OpenedSurfacesStatus::Partial)
+        );
         assert_eq!(
             serde_json::to_value(surfaces).unwrap(),
             serde_json::json!([
@@ -1708,15 +1739,33 @@ mod tests {
                 (vec![win(1, 7, "App", "Main")], Some(7))
             },
         );
-        assert!(focus_arbiter::has_detached(), "the tail holds the lease until its deadline");
-        std::thread::sleep(
-            Duration::from_millis(400 + 60 + 200).saturating_sub(started.elapsed()),
+        assert!(
+            focus_arbiter::has_detached(),
+            "the tail holds the lease until its deadline"
         );
+        std::thread::sleep(Duration::from_millis(400 + 60 + 200).saturating_sub(started.elapsed()));
         assert!(
             !focus_arbiter::has_detached(),
             "a read that returns after the deadline still releases the lease"
         );
         assert!(lock(&TAIL).is_none());
-        assert!(lock(&LATE).is_none(), "a change read after the deadline is not the action's");
+        assert!(
+            lock(&LATE).is_none(),
+            "a change read after the deadline is not the action's"
+        );
+    }
+
+    #[test]
+    fn settle_config_selects_native_and_web_like_poll_intervals() {
+        let native = WindowChangeDetector::settle_config_for(false);
+        let web = WindowChangeDetector::settle_config_for(true);
+        assert_eq!(native.poll_interval, crate::ax::settle::SETTLE_POLL_NATIVE);
+        assert_eq!(web.poll_interval, crate::ax::settle::SETTLE_POLL_WEB_LIKE);
+        assert_eq!(native.quiet_window, crate::ax::settle::SETTLE_QUIET_WINDOW);
+        assert_eq!(web.hard_limit, crate::ax::settle::SETTLE_HARD_LIMIT);
+        assert_eq!(
+            WindowChangeDetector::settle_target_ax(0, false),
+            crate::ax::settle::SettleOutcome::Abandoned
+        );
     }
 }
