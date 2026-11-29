@@ -9,6 +9,7 @@
 //! - `overlay::send_command(cmd)` — called from tool implementations
 
 mod display_layout;
+pub mod host_bridge;
 pub mod overlay;
 /// System cursor shape reporting (what the OS draws, not what Cua draws).
 pub mod shape;
