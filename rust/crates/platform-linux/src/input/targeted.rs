@@ -388,10 +388,10 @@ pub(crate) fn sync(conn: &RustConnection) -> Result<(), TargetedInputError> {
     Ok(())
 }
 
-/// Key and button releases (key flag, code) queued on a connection that no
-/// round trip has yet shown the server processed, by connection. They leave
-/// the held-input journal at the next [`sync`] on that connection.
-type Unsettled = std::collections::HashMap<usize, Vec<(bool, u8)>>;
+/// Key and button releases queued on a connection that no round trip has
+/// yet shown the server processed, by connection. They leave the held-input
+/// journal at the next [`sync`] on that connection, unless pressed again.
+type Unsettled = std::collections::HashMap<usize, Vec<crate::input::held_journal::XtestRelease>>;
 
 fn lock_unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
     static UNSETTLED: std::sync::OnceLock<std::sync::Mutex<Unsettled>> = std::sync::OnceLock::new();
@@ -417,40 +417,27 @@ pub(crate) fn begin_unsettled(conn: &RustConnection) {
 }
 
 /// Take the releases unsettled on connection `id`.
-fn settle(id: usize) -> Vec<(bool, u8)> {
+fn settle(id: usize) -> Vec<crate::input::held_journal::XtestRelease> {
     lock_unsettled().remove(&id).unwrap_or_default()
 }
 
 /// Record an XTest key (`key`) or button edge sent on `conn`: a press goes
-/// to the journal now (and supersedes an unsettled release of the same
-/// code), a release waits for [`sync`].
+/// to the journal now, a release waits for [`sync`].
 fn note_edge(conn: &RustConnection, press: bool, key: bool, code: u8) {
     if queue_edge(connection_key(conn), press, key, code) {
-        crate::input::held_journal::note_xtest(true, key, code);
+        crate::input::held_journal::note_xtest_press(key, code);
     }
 }
 
 /// [`note_edge`]'s bookkeeping on connection `id`; true for a press, which
-/// the caller journals. The journal is the process's, so a press supersedes
-/// an unsettled release of the same code on every connection.
+/// the caller journals. A release carries its press generation, so a later
+/// press of the same code on any route keeps its hold.
 fn queue_edge(id: usize, press: bool, key: bool, code: u8) -> bool {
-    let mut unsettled = lock_unsettled();
-    if press {
-        for queued in unsettled.values_mut() {
-            queued.retain(|&edge| edge != (key, code));
-        }
-    } else {
-        unsettled.entry(id).or_default().push((key, code));
+    if !press {
+        let ticket = crate::input::held_journal::release_ticket(key, code);
+        lock_unsettled().entry(id).or_default().push(ticket);
     }
     press
-}
-
-/// A press of `code` went out on some route: no unsettled release of it may
-/// later clear it from the journal.
-pub(crate) fn supersede(key: bool, code: u8) {
-    for queued in lock_unsettled().values_mut() {
-        queued.retain(|&edge| edge != (key, code));
-    }
 }
 
 fn to_local(
@@ -1158,24 +1145,18 @@ mod tests {
         let (one, other) = (1_usize, 2_usize);
         settle(one);
         settle(other);
-        assert!(queue_edge(one, true, true, 50));
-        assert!(!queue_edge(one, false, true, 50));
-        assert!(!queue_edge(one, false, false, 1));
-        assert!(!queue_edge(other, false, true, 64));
-        // Shift pressed again before the round trip: held anew, so its
-        // earlier release must not clear it.
-        assert!(queue_edge(one, true, true, 50));
-        assert_eq!(settle(one), vec![(false, 1)]);
+        assert!(queue_edge(one, true, true, 210));
+        assert!(!queue_edge(one, false, true, 210));
+        assert!(!queue_edge(other, false, true, 211));
+        let codes = |releases: Vec<crate::input::held_journal::XtestRelease>| {
+            releases
+                .into_iter()
+                .map(|(key, code, _)| (key, code))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(settle(one)), vec![(true, 210)]);
         assert!(settle(one).is_empty());
-        assert_eq!(settle(other), vec![(true, 64)]);
-
-        // A press on one connection supersedes a release unsettled on another.
-        assert!(!queue_edge(other, false, true, 37));
-        assert!(queue_edge(one, true, true, 37));
-        assert!(settle(other).is_empty());
-        assert!(!queue_edge(other, false, true, 38));
-        supersede(true, 38);
-        assert!(settle(other).is_empty());
+        assert_eq!(codes(settle(other)), vec![(true, 211)]);
     }
 
     #[test]

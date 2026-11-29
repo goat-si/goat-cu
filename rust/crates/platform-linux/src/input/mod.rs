@@ -3652,7 +3652,7 @@ const ABANDONED_RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// [`ABANDONED_RELEASE_WAIT`]; past it the thread still holds the desktop.
 /// The server ignores a release for a key or button that is already up.
 #[derive(Default)]
-struct Delivered(Vec<(u8, u8, bool)>);
+struct Delivered(Vec<(u8, u8, bool, u64)>);
 
 impl Delivered {
     fn press<C>(
@@ -3662,22 +3662,24 @@ impl Delivered {
         send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
     ) -> Result<C> {
         let sent = admitted(send)?;
-        self.0.push((kind + 1, detail, true));
-        held_journal::note_xtest(true, kind == KEY_PRESS_EVENT, detail);
+        self.0.push((kind + 1, detail, true, 0));
+        held_journal::note_xtest_press(kind == KEY_PRESS_EVENT, detail);
         Ok(sent)
     }
 
     /// The release of the latest held `detail` pressed by `kind + 1` went
     /// out. It leaves the held-input journal at [`Delivered::confirmed`],
-    /// once a round trip shows the server processed it.
+    /// once a round trip shows the server processed it, unless the code is
+    /// pressed again in between.
     fn released(&mut self, release: u8, detail: u8) {
         if let Some(press) = self
             .0
             .iter_mut()
             .rev()
-            .find(|press| **press == (release, detail, true))
+            .find(|press| (press.0, press.1, press.2) == (release, detail, true))
         {
             press.2 = false;
+            press.3 = held_journal::release_ticket(release == KEY_RELEASE_EVENT, detail).2;
         }
     }
 
@@ -3686,24 +3688,28 @@ impl Delivered {
     fn release_held(&mut self, conn: &RustConnection) -> Result<()> {
         use x11rb::protocol::xtest::ConnectionExt as _;
         let mut result = Ok(());
-        for (release, detail, held) in self.0.iter_mut().rev().filter(|press| press.2) {
+        for (release, detail, held, ticket) in self.0.iter_mut().rev().filter(|press| press.2) {
             match conn.xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0) {
-                Ok(_) => *held = false,
+                Ok(_) => {
+                    *held = false;
+                    *ticket =
+                        held_journal::release_ticket(*release == KEY_RELEASE_EVENT, *detail).2;
+                }
                 Err(error) => result = result.and(Err(error.into())),
             }
         }
         result
     }
 
-    /// Forget every press whose release went out, returning each as (key,
-    /// code), latest first. Presses still held stay.
-    fn take_released(&mut self) -> Vec<(bool, u8)> {
+    /// Forget every press whose release went out, returning each, latest
+    /// first. Presses still held stay.
+    fn take_released(&mut self) -> Vec<held_journal::XtestRelease> {
         let released = self
             .0
             .iter()
             .rev()
             .filter(|press| !press.2)
-            .map(|&(release, detail, _)| (release == KEY_RELEASE_EVENT, detail))
+            .map(|&(release, detail, _, ticket)| (release == KEY_RELEASE_EVENT, detail, ticket))
             .collect();
         self.0.retain(|press| press.2);
         released
@@ -3727,7 +3733,7 @@ impl Drop for Delivered {
         let presses = self
             .0
             .drain(..)
-            .map(|(release, detail, _)| (release, detail));
+            .map(|(release, detail, _, _)| (release, detail));
         if let Err(error) = release_abandoned(action, presses.collect()) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
@@ -3736,6 +3742,10 @@ impl Drop for Delivered {
 
 fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
+    let tickets: Vec<_> = presses
+        .iter()
+        .map(|&(kind, detail)| held_journal::release_ticket(kind == KEY_RELEASE_EVENT, detail))
+        .collect();
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _desktop = action;
@@ -3745,9 +3755,7 @@ fn release_abandoned(action: Arc<action::Action>, presses: Vec<(u8, u8)>) -> Res
                 conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
             }
             conn.get_input_focus()?.reply()?;
-            for &(kind, detail) in &presses {
-                held_journal::note_xtest(false, kind == KEY_RELEASE_EVENT, detail);
-            }
+            held_journal::note_xtest_releases(tickets);
             Ok(())
         })();
         let _ = done.send(released);
@@ -4184,15 +4192,7 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
             client.borrow_mut().record_recipient(keycode);
             let pacing = client.borrow().pacing_for(keycode, pacing);
             let mut delivered = Delivered::default();
-            let pressing: Vec<u8> = needs_shift
-                .then_some(shift_kc)
-                .into_iter()
-                .chain([keycode])
-                .collect();
-            // A key pressed again is held again: its earlier release no
-            // longer clears it from the journal.
-            supersede_releases(&mut unsettled.borrow_mut(), &pressing);
-            for &kc in &pressing {
+            for kc in needs_shift.then_some(shift_kc).into_iter().chain([keycode]) {
                 delivered.press(KEY_PRESS_EVENT, kc, || {
                     conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
                 })?;
@@ -4231,13 +4231,6 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
     typed?;
     settled?;
     Ok(())
-}
-
-/// Drop from `unsettled` (released keys awaiting a round trip) every key in
-/// `pressing`, so the journal keeps a key pressed again until its own
-/// release is confirmed.
-fn supersede_releases(unsettled: &mut Vec<(bool, u8)>, pressing: &[u8]) {
-    unsettled.retain(|&(key, code)| !(key && pressing.contains(&code)));
 }
 
 /// Press a named key (with optional modifiers) into whatever window holds X
@@ -4827,7 +4820,7 @@ mod admission_tests {
         let released: Vec<_> = delivered
             .take_released()
             .into_iter()
-            .filter_map(|(key, code)| held_journal::xtest_held(key, code))
+            .filter_map(|(key, code, _)| held_journal::xtest_held(key, code))
             .collect();
         journal
             .record_releases(held_journal::Backend::Xtest, display, &released)
@@ -4838,17 +4831,8 @@ mod admission_tests {
         assert_eq!(left[0].keys, vec![64], "leaked into the journal: {left:?}");
         assert!(left[0].buttons.is_empty(), "{left:?}");
         assert!(delivered.take_released().is_empty());
-        assert_eq!(delivered.0, vec![(KEY_RELEASE_EVENT, 64, true)]);
+        assert_eq!(delivered.0, vec![(KEY_RELEASE_EVENT, 64, true, 0)]);
         delivered.0.clear();
-    }
-
-    #[test]
-    fn a_key_pressed_again_keeps_its_journal_entry_until_its_own_release() {
-        // Shift released by the last character, not yet confirmed, and
-        // pressed again for the next one.
-        let mut unsettled = vec![(true, 50), (true, 38), (false, 1)];
-        supersede_releases(&mut unsettled, &[50, 24]);
-        assert_eq!(unsettled, vec![(true, 38), (false, 1)]);
     }
 
     #[test]

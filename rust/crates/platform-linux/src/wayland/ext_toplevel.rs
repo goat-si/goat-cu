@@ -217,6 +217,11 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
     for record in records()? {
         native.push((stable_id(&record.identifier)?, record));
     }
+    // No toplevel listed: an empty result, so a caller tries the next
+    // provider instead of taking accessible windows alone for this list.
+    if native.is_empty() {
+        return Ok(Vec::new());
+    }
     native.sort_unstable_by_key(|(id, _)| *id);
     Ok(merge_atspi_records(
         native,

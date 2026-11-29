@@ -437,26 +437,62 @@ pub(crate) fn xtest_held(key: bool, code: u8) -> Option<Held> {
     }
 }
 
-/// An XTest key (`key`) or button press or release went to the X server.
-pub(crate) fn note_xtest(press: bool, key: bool, code: u8) {
-    if press {
-        // A release still waiting for its round trip on another connection
-        // must not clear this new hold.
-        crate::input::targeted::supersede(key, code);
-    }
+/// A released XTest key (`true`) or button, with the press generation of its
+/// code when the release went out (see [`release_ticket`]).
+pub(crate) type XtestRelease = (bool, u8, u64);
+
+/// How many times each XTest key (`true`) or button has been pressed in this
+/// process, on any route, connection or thread. Recording a press and
+/// confirming a release both happen under this lock, so a confirmation can
+/// tell that a newer press of the same code came after its release.
+fn generations() -> std::sync::MutexGuard<'static, std::collections::HashMap<(bool, u8), u64>> {
+    static GENERATIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(bool, u8), u64>>,
+    > = std::sync::OnceLock::new();
+    GENERATIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// An XTest key (`key`) or button press went to the X server.
+pub(crate) fn note_xtest_press(key: bool, code: u8) {
+    let mut generations = generations();
+    *generations.entry((key, code)).or_default() += 1;
     if let Some(held) = xtest_held(key, code) {
-        note(Backend::Xtest, press, &[held]);
+        note(Backend::Xtest, true, &[held]);
     }
 }
 
-/// The X server took the releases of these XTest keys (`true`) and buttons;
-/// they are forgotten in one journal write.
-pub(crate) fn note_xtest_releases(released: impl IntoIterator<Item = (bool, u8)>) {
-    let held: Vec<Held> = released
-        .into_iter()
-        .filter_map(|(key, code)| xtest_held(key, code))
-        .collect();
+/// The release of an XTest key (`key`) or button is going out now: it
+/// carries the code's current press generation until it is confirmed.
+pub(crate) fn release_ticket(key: bool, code: u8) -> XtestRelease {
+    let generation = generations().get(&(key, code)).copied().unwrap_or(0);
+    (key, code, generation)
+}
+
+/// A round trip showed the X server processed these releases: they leave
+/// the journal in one write, except a code pressed again since its release
+/// went out, which is held anew.
+pub(crate) fn note_xtest_releases(released: impl IntoIterator<Item = XtestRelease>) {
+    let generations = generations();
+    let held = current_releases(&generations, released);
     note(Backend::Xtest, false, &held);
+}
+
+/// What `released` still clears from the journal given the press
+/// `generations`.
+fn current_releases(
+    generations: &std::collections::HashMap<(bool, u8), u64>,
+    released: impl IntoIterator<Item = XtestRelease>,
+) -> Vec<Held> {
+    released
+        .into_iter()
+        .filter(|&(key, code, ticket)| {
+            generations.get(&(key, code)).copied().unwrap_or(0) == ticket
+        })
+        .filter_map(|(key, code, _)| xtest_held(key, code))
+        .collect()
 }
 
 /// A libei key or button press or release went to the EIS server.
@@ -776,7 +812,21 @@ mod system_releaser_tests {
     #[test]
     fn unit_tests_never_write_the_users_journal() {
         assert!(global().is_none());
-        note_xtest(true, true, 50);
+        note_xtest_press(true, 50);
+    }
+
+    #[test]
+    fn a_release_confirmed_after_a_newer_press_clears_nothing() {
+        // Codes no other test presses.
+        let key = release_ticket(true, 201);
+        let button = release_ticket(false, 3);
+        // The key is pressed again, on any route, before the round trip.
+        note_xtest_press(true, 201);
+        let generations = generations();
+        assert_eq!(
+            current_releases(&generations, [key, button]),
+            vec![Held::Button(3)]
+        );
     }
 }
 
