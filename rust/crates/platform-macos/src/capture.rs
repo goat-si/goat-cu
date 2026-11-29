@@ -1678,6 +1678,25 @@ fn screenshot_display_bytes_tool() -> anyhow::Result<Vec<u8>> {
 /// Name reported in `agent_overlay_capture.method` for the macOS mechanism.
 pub const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 
+/// Reported when the overlay window is also marked as not shared, so the
+/// window server leaves it out of captures on its own.
+pub const OVERLAY_SHARING_NONE_EXCLUSION_METHOD: &str =
+    "window_sharing_none+screencapturekit_excluding_windows";
+
+fn overlay_exclusion_method(mode: crate::cursor::overlay::OverlaySharingMode) -> &'static str {
+    match mode {
+        crate::cursor::overlay::OverlaySharingMode::None => OVERLAY_SHARING_NONE_EXCLUSION_METHOD,
+        crate::cursor::overlay::OverlaySharingMode::ReadOnly => OVERLAY_EXCLUSION_METHOD,
+    }
+}
+
+/// Whether an overlay window that ScreenCaptureKit does not list is out of the
+/// capture anyway: true for a window marked as not shared, which capture
+/// lists may omit. A shared window missing from the list is an error.
+fn unlisted_overlay_is_excluded(mode: crate::cursor::overlay::OverlaySharingMode) -> bool {
+    mode == crate::cursor::overlay::OverlaySharingMode::None
+}
+
 /// Display captures run on their own single ScreenCaptureKit worker so a
 /// window capture in flight never forces the agent's desktop capture onto the
 /// fallback that cannot exclude the overlay.
@@ -1702,7 +1721,7 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
         match crate::cursor::overlay::overlay_window_id() {
             Some(window_id) if crate::cursor::overlay::overlay_may_show_pixels() => {
                 ExclusionStart::Excluded {
-                    method: OVERLAY_EXCLUSION_METHOD,
+                    method: overlay_exclusion_method(crate::cursor::overlay::sharing_mode()),
                     hidden: window_id,
                 }
             }
@@ -1792,14 +1811,20 @@ fn screenshot_main_display_sck(excluded_window_id: Option<u32>) -> anyhow::Resul
     let windows = content.windows();
     let excluded: Vec<_> = match excluded_window_id {
         None => Vec::new(),
-        Some(excluded_window_id) => vec![windows
-            .iter()
-            .find(|window| window.window_id() == excluded_window_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
+        Some(excluded_window_id) => {
+            match windows
+                .iter()
+                .find(|window| window.window_id() == excluded_window_id)
+            {
+                Some(window) => vec![window],
+                None if unlisted_overlay_is_excluded(crate::cursor::overlay::sharing_mode()) => {
+                    Vec::new()
+                }
+                None => anyhow::bail!(
                     "ScreenCaptureKit does not list the overlay window {excluded_window_id}"
-                )
-            })?],
+                ),
+            }
+        }
     };
 
     let mut filter = SCContentFilter::create()
@@ -2307,6 +2332,23 @@ mod shell_deadline_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window marked as not shared may be missing from the capture list and
+    /// is out of the capture; a shared one missing from it is an error.
+    #[test]
+    fn an_unshared_overlay_missing_from_the_capture_list_is_excluded() {
+        use crate::cursor::overlay::OverlaySharingMode;
+        assert!(unlisted_overlay_is_excluded(OverlaySharingMode::None));
+        assert!(!unlisted_overlay_is_excluded(OverlaySharingMode::ReadOnly));
+        assert_eq!(
+            overlay_exclusion_method(OverlaySharingMode::None),
+            OVERLAY_SHARING_NONE_EXCLUSION_METHOD
+        );
+        assert_eq!(
+            overlay_exclusion_method(OverlaySharingMode::ReadOnly),
+            OVERLAY_EXCLUSION_METHOD
+        );
+    }
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;

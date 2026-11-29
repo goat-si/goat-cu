@@ -68,6 +68,7 @@ pub(crate) mod pixel_restore;
 mod pixel_route;
 pub(crate) mod px_frame;
 mod set_config;
+mod stray_popup;
 mod type_text_chars;
 pub(crate) mod window_points;
 mod zoom;
@@ -335,10 +336,9 @@ fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
 ) -> Box<dyn Tool> {
-    Box::new(PidOnlyWindowTargetGuard::new(
-        Box::new(tool),
-        candidates.clone(),
-    ))
+    Box::new(stray_popup::StrayPopupSweep::new(Box::new(
+        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone()),
+    )))
 }
 
 /// [`pid_window_guarded`] for keyboard tools: when several visible windows
@@ -348,10 +348,10 @@ fn pid_keyboard_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
 ) -> Box<dyn Tool> {
-    Box::new(
+    Box::new(stray_popup::StrayPopupSweep::new(Box::new(
         PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
             .with_fallback_resolver(Arc::new(pid_focused_window)),
-    )
+    )))
 }
 
 /// Runs a tool's pure argument check before `inner` (a window guard), so a
@@ -525,14 +525,26 @@ pub(crate) fn gate_foreground_physical_idle_with_sample(
         PhysicalInputIdleGate::UserActive {
             idle_ms,
             threshold_ms,
-        } => Err(foreground_user_active_result(
-            idle_ms,
-            threshold_ms,
-            serde_json::json!({
+        } => {
+            let mut fields = serde_json::json!({
                 "pid": pid,
                 "window_id": window_id,
-            }),
-        )),
+            });
+            // The person's input is what refused this foreground action, so
+            // the run pauses for them. Background gates never carry this.
+            if let Some(pause) = crate::focus_arbiter::human_yield(
+                crate::focus_arbiter::RunDelivery::Foreground,
+                Some(idle_ms),
+                threshold_ms,
+            ) {
+                fields["human_yield"] = serde_json::json!({
+                    "paused": true,
+                    "notice": pause.notice(),
+                    "idle_ms": pause.idle_ms,
+                });
+            }
+            Err(foreground_user_active_result(idle_ms, threshold_ms, fields))
+        }
     }
 }
 
@@ -2276,6 +2288,10 @@ pub fn register_all(
     host_bundle_id: Option<String>,
 ) {
     let registry = &mut latency::Registry::new(registry);
+    // Keys or buttons a killed driver left down are released before tools
+    // run, or before a later pointer or key action when the person is busy
+    // now. The journal directory is normally empty.
+    crate::input::held_journal::sweep_if_pending();
     // Desktop-scope pointer tools check where every point lands
     // (desktop_pointer_guard) and desktop-scope keys check the frontmost app.
     cua_driver_core::browser::protection::declare_desktop_point_guard();
@@ -3170,6 +3186,22 @@ mod wave400f2_registry_tests {
 #[cfg(test)]
 mod user_takeover_tests {
     use super::{physical_input_idle_ms, user_takeover_idle};
+
+    /// A foreground refusal for the person's recent input pauses the run with
+    /// the notice they see.
+    #[test]
+    fn a_foreground_refusal_carries_the_human_yield_notice() {
+        let refusal =
+            super::gate_foreground_physical_idle_with_sample(42, Some(700), Some(120), 1_000)
+                .unwrap_err();
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["human_yield"]["paused"], true);
+        assert_eq!(
+            structured["human_yield"]["notice"],
+            crate::focus_arbiter::HUMAN_YIELD_NOTICE
+        );
+        assert_eq!(structured["human_yield"]["idle_ms"], 120);
+    }
 
     /// The gate reads the HID system-state idle clock, which the driver's own
     /// events must not reset: a key it posts to a pid leaves the clock

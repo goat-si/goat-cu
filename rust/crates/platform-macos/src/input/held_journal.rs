@@ -1,0 +1,545 @@
+//! A crash-safe record of keys and buttons the driver holds down.
+//!
+//! Key and pointer delivery release what they pressed when they return or
+//! unwind. A process killed between a HID down and its up cannot, and the
+//! key or button would stay down for the whole system. Every HID down is
+//! journaled before it is posted and cleared after its up posted, in a file
+//! per process that survives the process. The next driver start releases
+//! whatever a dead process left journaled and the system still reports down.
+//!
+//! Only HID-stream input is journaled: input posted to one process does not
+//! change what the system considers held. Writes replace the file atomically
+//! (temporary file, then rename) without syncing it, since the case covered is
+//! the process dying, not the machine.
+
+use core_graphics::{
+    event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton},
+    event_source::{CGEventSource, CGEventSourceStateID},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum HeldInput {
+    Key { code: u16 },
+    Button { button: HeldButton },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum HeldButton {
+    Left,
+    Right,
+    Other,
+}
+
+/// The process a journal belongs to. The start time tells a reused pid apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Owner {
+    pub(crate) pid: i32,
+    pub(crate) start_time: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    owner: Owner,
+    held: Vec<HeldInput>,
+}
+
+/// One process's journal: a hold count per input, persisted on every change.
+pub(crate) struct Journal {
+    path: PathBuf,
+    owner: Owner,
+    counts: BTreeMap<HeldInput, u32>,
+}
+impl Journal {
+    pub(crate) fn new(path: PathBuf, owner: Owner) -> Self {
+        Self {
+            path,
+            owner,
+            counts: BTreeMap::new(),
+        }
+    }
+    /// Persist under a shared lock on the journal directory, so a sweep in
+    /// another driver process never reads live journals between this write
+    /// and its own releases.
+    fn persist(&self) -> io::Result<()> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        with_dir_lock(dir, false, || self.persist_unlocked())
+    }
+
+    fn persist_unlocked(&self) -> io::Result<()> {
+        if self.counts.is_empty() {
+            return match fs::remove_file(&self.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = self.path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let bytes = serde_json::to_vec(&Record {
+            owner: self.owner,
+            held: self.held(),
+        })
+        .map_err(io::Error::other)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(tmp, &self.path)
+    }
+    pub(crate) fn note_down(&mut self, input: HeldInput) -> io::Result<()> {
+        let n = self.counts.entry(input).or_default();
+        *n = n
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("held count overflow"))?;
+        self.persist()
+    }
+    pub(crate) fn note_up(&mut self, input: HeldInput) -> io::Result<()> {
+        if let Some(n) = self.counts.get_mut(&input) {
+            *n -= 1;
+            if *n == 0 {
+                self.counts.remove(&input);
+            }
+            self.persist()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn held(&self) -> Vec<HeldInput> {
+        self.counts.keys().copied().collect()
+    }
+
+    /// Replace `path` with a journal holding exactly `inputs`, in one write.
+    fn replace_with(path: PathBuf, owner: Owner, inputs: &[HeldInput]) -> io::Result<()> {
+        let mut journal = Self::new(path, owner);
+        for &input in inputs {
+            journal.counts.insert(input, 1);
+        }
+        // The sweep that calls this already holds the directory lock.
+        journal.persist_unlocked()
+    }
+}
+
+/// Run `f` holding an advisory lock on `dir`: exclusive for a sweep, shared
+/// for a journal write. Writers in several processes do not block each
+/// other; a sweep waits for them and they wait for it.
+fn with_dir_lock<T>(
+    dir: &Path,
+    exclusive: bool,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    let operation = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    // SAFETY: the descriptor is open for the call; closing it releases the lock.
+    if unsafe { libc::flock(lock.as_raw_fd(), operation) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    f()
+}
+
+/// What a sweep did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepOutcome {
+    pub(crate) released: usize,
+    /// Inputs whose release could not be posted; they stay journaled.
+    pub(crate) unreleased: usize,
+}
+
+/// Release what dead processes left journaled in `dir` and remove their
+/// journals. A live owner's journal is left alone; an unreadable one is
+/// removed. Only inputs `still_down` reports as held are released, so a key
+/// that came up since is not released again. An input whose release could
+/// not be posted stays in the journal for the next sweep.
+pub(crate) fn sweep_orphans(
+    dir: &Path,
+    is_live: &dyn Fn(&Owner) -> bool,
+    still_down: &dyn Fn(HeldInput) -> bool,
+    release: &mut dyn FnMut(HeldInput) -> bool,
+) -> SweepOutcome {
+    match with_dir_lock(dir, true, || {
+        Ok(sweep_locked(dir, is_live, still_down, release))
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!(%e, "held input sweep could not lock the journal directory");
+            SweepOutcome::default()
+        }
+    }
+}
+
+fn sweep_locked(
+    dir: &Path,
+    is_live: &dyn Fn(&Owner) -> bool,
+    still_down: &dyn Fn(HeldInput) -> bool,
+    release: &mut dyn FnMut(HeldInput) -> bool,
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return outcome;
+    };
+    let journals: Vec<(PathBuf, Option<Record>)> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("held-") && name.ends_with(".json")
+        })
+        .map(|entry| {
+            let path = entry.path();
+            let record = fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+            (path, record)
+        })
+        .collect();
+    // A live driver may hold the same input a dead one left journaled; it
+    // stays down for the live one and is retried once that hold ends.
+    let (live, dead): (Vec<_>, Vec<_>) = journals
+        .into_iter()
+        .partition(|(_, record)| record.as_ref().is_some_and(|record| is_live(&record.owner)));
+    let held_by_live: Vec<HeldInput> = live
+        .into_iter()
+        .filter_map(|(_, record)| record)
+        .flat_map(|record| record.held)
+        .collect();
+    for (path, record) in dead {
+        let mut unreleased = Vec::new();
+        let owner = record.as_ref().map(|record| record.owner);
+        if let Some(record) = record {
+            for input in record.held {
+                if held_by_live.contains(&input) {
+                    unreleased.push(input);
+                } else if still_down(input) {
+                    if release(input) {
+                        outcome.released += 1;
+                    } else {
+                        unreleased.push(input);
+                    }
+                }
+            }
+        }
+        outcome.unreleased += unreleased.len();
+        if let (Some(owner), false) = (owner, unreleased.is_empty()) {
+            if let Err(e) = Journal::replace_with(path, owner, &unreleased) {
+                tracing::warn!(%e, "failed to keep an unreleased held input journal");
+            }
+        } else if let Err(e) = fs::remove_file(path) {
+            tracing::debug!(%e, "failed to remove held input journal");
+        }
+    }
+    outcome
+}
+/// Unit tests never write the per-user journal.
+#[cfg(not(test))]
+fn directory() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/goat-cu/held-input"))
+}
+
+#[cfg(test)]
+fn directory() -> Option<PathBuf> {
+    None
+}
+
+static JOURNAL: LazyLock<Mutex<Option<Journal>>> = LazyLock::new(|| {
+    let pid = std::process::id() as i32;
+    let owner = Owner {
+        pid,
+        start_time: crate::process_identity::process_fingerprint(i64::from(pid))
+            .and_then(|f| f.start_time),
+    };
+    // The start time keeps a reused pid from writing over a dead owner's file.
+    let start = owner.start_time.unwrap_or_default();
+    Mutex::new(
+        directory().map(|dir| Journal::new(dir.join(format!("held-{pid}-{start}.json")), owner)),
+    )
+});
+fn with_journal(f: impl FnOnce(&mut Journal) -> io::Result<()>) {
+    let mut guard = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(j) = guard.as_mut() {
+        if let Err(e) = f(j) {
+            // Delivery goes on: its own release on return and unwind still
+            // holds, only recovery after a killed process is lost.
+            tracing::warn!(%e, "held input journal write failed; a crash could leave this input down");
+        }
+    }
+}
+/// Journal a HID down. Call it before posting the down: a failed post may
+/// still have sent it.
+pub(crate) fn note_down(input: HeldInput) {
+    with_journal(|j| j.note_down(input));
+}
+
+/// Clear one hold of `input` after its up posted.
+pub(crate) fn note_up(input: HeldInput) {
+    with_journal(|j| j.note_up(input));
+}
+
+/// Post a HID up for `input`. False when the event could not be built.
+fn release(input: HeldInput) -> bool {
+    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return false;
+    };
+    let event = match input {
+        HeldInput::Key { code } => CGEvent::new_keyboard_event(source, code, false),
+        HeldInput::Button { button } => {
+            let Ok(pointer) = CGEvent::new(source.clone()) else {
+                return false;
+            };
+            let (ty, button) = match button {
+                HeldButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+                HeldButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
+                HeldButton::Other => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+            };
+            CGEvent::new_mouse_event(source, ty, pointer.location(), button)
+        }
+    };
+    let Ok(event) = event else {
+        return false;
+    };
+    super::tag_synthetic_event(&event);
+    super::hid_history::post(|| event.post(CGEventTapLocation::HID));
+    true
+}
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+}
+/// How long the hardware must be untouched before the sweep releases
+/// anything. The held state does not say who holds a key, so a person who
+/// is typing or holding a key right now could have it released under them.
+const SWEEP_IDLE_MS: u64 = 1_000;
+
+/// Whether the sweep may release now, given the time since the last
+/// physical input. An unreadable clock defers too.
+fn sweep_allowed(physical_idle_ms: Option<u64>) -> bool {
+    physical_idle_ms.is_some_and(|idle| idle >= SWEEP_IDLE_MS)
+}
+
+/// How often a deferred sweep is tried again.
+const SWEEP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct SweepState {
+    done: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl SweepState {
+    /// Whether to try a sweep at `now`: not after one ran, and at most once
+    /// per [`SWEEP_RETRY_INTERVAL`] while it keeps being deferred.
+    fn due(&self, now: Instant) -> bool {
+        !self.done
+            && self
+                .last_attempt
+                .is_none_or(|last| now.duration_since(last) >= SWEEP_RETRY_INTERVAL)
+    }
+}
+
+static SWEEP: Mutex<SweepState> = Mutex::new(SweepState {
+    done: false,
+    last_attempt: None,
+});
+
+/// Release what dead driver processes left held, once per process. Called at
+/// tool registration and again before pointer and key actions until it has
+/// run: while the person is using the hardware it is deferred, because the
+/// held state does not say who holds an input. An input they press and
+/// release meanwhile reads up again and is not released. A no-op in unit
+/// tests, which have no journal directory.
+pub(crate) fn sweep_if_pending() {
+    let mut state = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !state.due(now) {
+        return;
+    }
+    state.last_attempt = Some(now);
+    let Some(dir) = directory() else {
+        state.done = true;
+        return;
+    };
+    if !sweep_allowed(crate::tools::physical_input_idle_ms()) {
+        tracing::debug!("held input sweep deferred: physical input is recent");
+        return;
+    }
+    {
+        let outcome = sweep_orphans(
+            &dir,
+            // A reused pid, this process's included, is live only with the
+            // recorded start time.
+            &|owner| {
+                crate::process_identity::process_fingerprint(i64::from(owner.pid))
+                    .is_some_and(|f| f.start_time == owner.start_time)
+            },
+            &|input| unsafe {
+                match input {
+                    HeldInput::Key { code } => CGEventSourceKeyState(1, code),
+                    HeldInput::Button { button } => CGEventSourceButtonState(
+                        1,
+                        match button {
+                            HeldButton::Left => 0,
+                            HeldButton::Right => 1,
+                            HeldButton::Other => 2,
+                        },
+                    ),
+                }
+            },
+            &mut release,
+        );
+        // Inputs whose release could not be posted are tried again later.
+        state.done = outcome.unreleased == 0;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn setup() -> (PathBuf, Owner) {
+        (
+            std::env::temp_dir().join(format!("held-journal-{}", uuid::Uuid::new_v4())),
+            Owner {
+                pid: 123,
+                start_time: Some(4),
+            },
+        )
+    }
+    fn key(code: u16) -> HeldInput {
+        HeldInput::Key { code }
+    }
+    #[test]
+    fn refcount_and_roundtrip_and_empty() {
+        let (dir, owner) = setup();
+        let path = dir.join("held-123.json");
+        let mut j = Journal::new(path.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(1)).unwrap();
+        let record: Record = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record.owner, owner);
+        assert_eq!(record.held, vec![key(1)]);
+        j.note_up(key(2)).unwrap();
+        j.note_up(key(1)).unwrap();
+        assert_eq!(j.held(), vec![key(1)]);
+        j.note_up(key(1)).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// A person using the hardware right now could be holding a journaled
+    /// key; the sweep waits for a quiet moment.
+    #[test]
+    fn the_sweep_waits_while_the_person_uses_the_hardware() {
+        assert!(!sweep_allowed(Some(999)));
+        assert!(!sweep_allowed(None));
+        assert!(sweep_allowed(Some(1_000)));
+    }
+
+    /// A deferred sweep is tried again later in the same process, never more
+    /// often than the retry interval and never after it ran.
+    #[test]
+    fn a_deferred_sweep_is_retried_until_it_runs() {
+        let start = Instant::now();
+        let mut state = SweepState::default();
+        assert!(state.due(start));
+        state.last_attempt = Some(start);
+        assert!(!state.due(start + Duration::from_millis(1_999)));
+        assert!(state.due(start + SWEEP_RETRY_INTERVAL));
+        state.done = true;
+        assert!(!state.due(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn sweep_dead_live_and_corrupt() {
+        let (dir, owner) = setup();
+        let dead = dir.join("held-123.json");
+        let live = dir.join("held-456.json");
+        let corrupt = dir.join("held-789.json");
+        let mut j = Journal::new(dead.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(2)).unwrap();
+        let mut l = Journal::new(live.clone(), Owner { pid: 456, ..owner });
+        l.note_down(key(3)).unwrap();
+        fs::write(&corrupt, b"bad").unwrap();
+        let mut released = Vec::new();
+        assert_eq!(
+            sweep_orphans(&dir, &|o| o.pid == 456, &|i| i == key(1), &mut |i| {
+                released.push(i);
+                true
+            }),
+            SweepOutcome {
+                released: 1,
+                unreleased: 0
+            }
+        );
+        assert_eq!(released, vec![key(1)]);
+        assert!(!dead.exists());
+        assert!(!corrupt.exists());
+        assert!(live.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An input whose release could not be posted stays journaled for the
+    /// next sweep; the ones released are dropped from it.
+    #[test]
+    fn an_input_that_could_not_be_released_stays_journaled() {
+        let (dir, owner) = setup();
+        let dead = dir.join("held-123.json");
+        let mut j = Journal::new(dead.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(2)).unwrap();
+        j.note_down(key(3)).unwrap();
+        assert_eq!(
+            sweep_orphans(&dir, &|_| false, &|_| true, &mut |i| i == key(1)),
+            SweepOutcome {
+                released: 1,
+                unreleased: 2
+            }
+        );
+        let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
+        assert_eq!(record.owner, owner);
+        assert_eq!(record.held, vec![key(2), key(3)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An input a live driver holds is not released for a dead driver that
+    /// journaled the same input; it is kept and retried later.
+    #[test]
+    fn an_input_a_live_driver_holds_is_kept_for_later() {
+        let (dir, owner) = setup();
+        let dead = dir.join("held-123.json");
+        let live = dir.join("held-456.json");
+        let mut j = Journal::new(dead.clone(), owner);
+        j.note_down(key(1)).unwrap();
+        j.note_down(key(2)).unwrap();
+        let mut l = Journal::new(live.clone(), Owner { pid: 456, ..owner });
+        l.note_down(key(1)).unwrap();
+        let mut released = Vec::new();
+        assert_eq!(
+            sweep_orphans(&dir, &|o| o.pid == 456, &|_| true, &mut |i| {
+                released.push(i);
+                true
+            }),
+            SweepOutcome {
+                released: 1,
+                unreleased: 1
+            }
+        );
+        assert_eq!(released, vec![key(2)]);
+        let record: Record = serde_json::from_slice(&fs::read(&dead).unwrap()).unwrap();
+        assert_eq!(record.held, vec![key(1)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

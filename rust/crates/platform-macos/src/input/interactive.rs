@@ -17,11 +17,18 @@
 //! semantics while doing as little work as possible between receipt and
 //! native dispatch. This module provides that lower-level contract without
 //! changing the existing one-shot tools.
+//!
+//! A session releases every key and button it still holds when it closes.
+//! Foreground holds go through the HID stream and are journaled
+//! ([`super::held_journal`]) so a killed process cannot leave them down.
+//! [`InteractiveInputSession::abort`] stops a session ahead of its queue.
 
 use std::{
+    collections::BTreeSet,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
-        Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -40,6 +47,9 @@ use foreign_types::ForeignType;
 const TEXT_EVENT_UTF16_UNITS: usize = 20;
 const SCROLL_PHASE_FIELD: u32 = 99;
 const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
+const ESCAPE_KEY_CODE: u16 = 53;
+/// How long [`InteractiveInputSession::abort`] waits for the worker.
+const ABORT_ACK_DEADLINE: Duration = Duration::from_millis(100);
 
 // The event, batch, receipt and error types are the cross-platform contract
 // in `cua_driver_core::interactive_input`; this module is the macOS native
@@ -97,14 +107,55 @@ struct WorkItem {
     reply: mpsc::Sender<Result<InteractiveInputReceipt>>,
 }
 
+enum Work {
+    Batch(WorkItem),
+    /// Wakes an idle worker to run the abort.
+    Abort,
+}
+
+/// An abort request, shared by a session and its worker, and the worker's
+/// acknowledgement that it ran and whether every release posted.
+#[derive(Default)]
+struct AbortSignal {
+    requested: AtomicBool,
+    done: Mutex<Option<bool>>,
+    finished: Condvar,
+}
+
+impl AbortSignal {
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    fn acknowledge(&self, released: bool) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(released);
+        self.finished.notify_all();
+    }
+
+    /// The worker's result, or `None` when it did not answer in time.
+    fn wait_acknowledged(&self, deadline: Duration) -> Option<bool> {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = self
+            .finished
+            .wait_timeout_while(done, deadline, |done| done.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
 /// A persistent, thread-safe handle to one native input worker.
 ///
 /// The worker owns and reuses one `CGEventSource`, pointer-button state, click
 /// grouping, and fractional scroll residuals. Native CoreGraphics objects
 /// never cross threads.
 pub struct InteractiveInputSession {
-    sender: Option<SyncSender<WorkItem>>,
+    sender: Option<SyncSender<Work>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    abort: Arc<AbortSignal>,
 }
 
 impl InteractiveInputSession {
@@ -113,15 +164,18 @@ impl InteractiveInputSession {
         let capacity = config.queue_capacity.max(1);
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let (ready_tx, ready_rx) = mpsc::channel();
+        let abort = Arc::new(AbortSignal::default());
+        let worker_abort = abort.clone();
         let worker = thread::Builder::new()
             .name(format!("cua-input-{}-{}", config.pid, config.window_id))
-            .spawn(move || run_worker(config, receiver, ready_tx))
+            .spawn(move || run_worker(config, receiver, ready_tx, worker_abort))
             .map_err(|e| InteractiveInputError::Native(e.to_string()))?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 sender: Some(sender),
                 worker: Mutex::new(Some(worker)),
+                abort,
             }),
             Ok(Err(error)) => {
                 let _ = worker.join();
@@ -139,14 +193,32 @@ impl InteractiveInputSession {
     /// state verification.
     pub fn dispatch(&self, batch: InteractiveInputBatch) -> Result<InteractiveInputReceipt> {
         validate_batch(&batch)?;
+        if self.abort.is_requested() {
+            return Err(InteractiveInputError::Closed);
+        }
         let (reply, receipt) = mpsc::channel();
         let item = WorkItem { batch, reply };
         let sender = self.sender.as_ref().ok_or(InteractiveInputError::Closed)?;
-        match sender.try_send(item) {
+        match sender.try_send(Work::Batch(item)) {
             Ok(()) => receipt.recv().map_err(|_| InteractiveInputError::Closed)?,
             Err(TrySendError::Full(_)) => Err(InteractiveInputError::Backpressure),
             Err(TrySendError::Disconnected(_)) => Err(InteractiveInputError::Closed),
         }
+    }
+
+    /// Stop the session ahead of its queue. The worker stops before its next
+    /// event, drops the batches still queued, releases every key and button
+    /// the session holds, then posts one Escape to cancel a drag or menu in
+    /// progress. Later batches are refused as closed. Returns true only when
+    /// the worker finished that within 100 ms and every release posted.
+    pub fn abort(&self) -> bool {
+        self.abort.request();
+        if let Some(sender) = &self.sender {
+            // With a full queue the worker is busy and sees the request
+            // between events.
+            let _ = sender.try_send(Work::Abort);
+        }
+        self.abort.wait_acknowledged(ABORT_ACK_DEADLINE) == Some(true)
     }
 }
 
@@ -218,8 +290,9 @@ fn validate_batch(batch: &InteractiveInputBatch) -> Result<()> {
 
 fn run_worker(
     config: InteractiveInputConfig,
-    receiver: Receiver<WorkItem>,
+    receiver: Receiver<Work>,
     ready: mpsc::Sender<Result<()>>,
+    abort: Arc<AbortSignal>,
 ) {
     let source = match CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
         Ok(source) => source,
@@ -238,6 +311,7 @@ fn run_worker(
         }
     };
     let mut state = NativeInputState::new(config, source, bounds);
+    state.abort = abort;
     if let Err(error) = state.prepare_target() {
         let _ = ready.send(Err(error));
         return;
@@ -246,7 +320,19 @@ fn run_worker(
         return;
     }
 
-    for item in receiver {
+    for work in receiver {
+        let item = match work {
+            Work::Abort => {
+                state.finish_abort();
+                continue;
+            }
+            Work::Batch(item) => item,
+        };
+        if state.abort.is_requested() {
+            state.finish_abort();
+            let _ = item.reply.send(Err(InteractiveInputError::Closed));
+            continue;
+        }
         let started = Instant::now();
         let result = state
             .dispatch_batch(&item.batch)
@@ -257,12 +343,90 @@ fn run_worker(
             });
         let _ = item.reply.send(result);
     }
+    // The session closed: nothing it pressed stays down.
+    state.release_held();
+}
+
+/// Dispatch `events` in order, stopping before the first event after an
+/// abort request.
+fn dispatch_until_abort<E>(
+    events: &[E],
+    aborted: impl Fn() -> bool,
+    mut dispatch: impl FnMut(&E) -> Result<()>,
+) -> Result<()> {
+    for event in events {
+        if aborted() {
+            return Err(InteractiveInputError::Closed);
+        }
+        dispatch(event)?;
+    }
+    Ok(())
+}
+
+/// One step of releasing what a session holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    ButtonUp(PointerButton),
+    KeyUp(u16),
+    /// One Escape down and up, to cancel a drag or menu in progress.
+    Escape,
+}
+
+/// The releases for held buttons and keys, in order: buttons first (they end
+/// a drag), then the keys, then Escape when asked, so Escape is not combined
+/// with a modifier still down.
+fn release_steps(buttons: &[PointerButton], keys: &BTreeSet<u16>, escape: bool) -> Vec<Release> {
+    buttons
+        .iter()
+        .copied()
+        .map(Release::ButtonUp)
+        .chain(keys.iter().copied().map(Release::KeyUp))
+        .chain(escape.then_some(Release::Escape))
+        .collect()
+}
+
+/// Track one button transition in `held`, the buttons pressed and not yet
+/// released. Returns whether the set changed: a repeated down or an up for a
+/// button that is not held changes nothing.
+fn track_button(held: &mut Vec<PointerButton>, button: PointerButton, down: bool) -> bool {
+    match (down, held.iter().position(|b| *b == button)) {
+        (true, None) => {
+            held.push(button);
+            true
+        }
+        (false, Some(index)) => {
+            held.remove(index);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn held_button(button: PointerButton) -> super::held_journal::HeldInput {
+    use super::held_journal::{HeldButton, HeldInput};
+    HeldInput::Button {
+        button: match button {
+            PointerButton::Left => HeldButton::Left,
+            PointerButton::Right => HeldButton::Right,
+            PointerButton::Middle => HeldButton::Other,
+        },
+    }
 }
 
 struct NativeInputState {
     config: InteractiveInputConfig,
     source: CGEventSource,
     pressed_button: Option<PointerButton>,
+    /// Every button this session pressed and has not released.
+    held_buttons: Vec<PointerButton>,
+    /// Keys this session pressed and has not released.
+    held_keys: BTreeSet<u16>,
+    /// Last normalized pointer position, where a release lands.
+    last_pointer: (f64, f64),
+    abort: Arc<AbortSignal>,
+    abort_finished: bool,
+    /// Whether every release of the abort posted.
+    abort_released: bool,
     click_group_id: i64,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
@@ -280,6 +444,12 @@ impl NativeInputState {
             config,
             source,
             pressed_button: None,
+            held_buttons: Vec::new(),
+            held_keys: BTreeSet::new(),
+            last_pointer: (0.5, 0.5),
+            abort: Arc::default(),
+            abort_finished: false,
+            abort_released: false,
             click_group_id: 1,
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
@@ -317,8 +487,60 @@ impl NativeInputState {
             self.prepare_target()?;
         }
         self.refresh_bounds_if_due()?;
-        for event in &batch.events {
-            self.dispatch_event(event)?;
+        let abort = self.abort.clone();
+        let result = dispatch_until_abort(
+            &batch.events,
+            || abort.is_requested(),
+            |event| self.dispatch_event(event),
+        );
+        if abort.is_requested() {
+            self.finish_abort();
+            return Err(InteractiveInputError::Closed);
+        }
+        result
+    }
+
+    /// Run the abort once: release everything held, post Escape, acknowledge.
+    fn finish_abort(&mut self) {
+        if !self.abort_finished {
+            self.abort_finished = true;
+            self.abort_released = self.release(true);
+        }
+        self.abort.acknowledge(self.abort_released);
+    }
+
+    /// Release every key and button this session still holds.
+    fn release_held(&mut self) {
+        if !self.release(false) {
+            tracing::warn!("an interactive session could not release every held input");
+        }
+    }
+
+    /// Post the releases; false when any failed to post.
+    fn release(&mut self, escape: bool) -> bool {
+        let steps = release_steps(&self.held_buttons, &self.held_keys, escape);
+        let mut released = true;
+        for step in steps {
+            let result = match step {
+                Release::ButtonUp(button) => {
+                    let (x, y) = self.last_pointer;
+                    self.pointer(PointerPhase::Up, Some(button), x, y, &[])
+                }
+                Release::KeyUp(code) => self.key_code(code, KeyState::Up, &[], false),
+                Release::Escape => self.tap_escape(),
+            };
+            released &= result.is_ok();
+        }
+        released
+    }
+
+    fn tap_escape(&self) -> Result<()> {
+        for down in [true, false] {
+            let event = CGEvent::new_keyboard_event(self.source.clone(), ESCAPE_KEY_CODE, down)
+                .map_err(|_| native("keyboard event creation failed"))?;
+            event.set_flags(CGEventFlags::CGEventFlagNull);
+            super::tag_synthetic_event(&event);
+            self.post_keyboard(&event);
         }
         Ok(())
     }
@@ -378,16 +600,47 @@ impl NativeInputState {
         Ok(())
     }
 
-    fn key(&self, key: &str, state: KeyState, modifiers: &[Modifier], repeat: bool) -> Result<()> {
+    fn key(
+        &mut self,
+        key: &str,
+        state: KeyState,
+        modifiers: &[Modifier],
+        repeat: bool,
+    ) -> Result<()> {
         let key_code = interactive_key_code(key)
             .map_err(|error| InteractiveInputError::InvalidBatch(error.to_string()))?;
+        self.key_code(key_code, state, modifiers, repeat)
+    }
+
+    /// Post one key transition and track it. A key is held from its first
+    /// down to its up; repeats do not add holds. Foreground holds are
+    /// journaled around the post like [`super::key_hold`]'s.
+    fn key_code(
+        &mut self,
+        key_code: u16,
+        state: KeyState,
+        modifiers: &[Modifier],
+        repeat: bool,
+    ) -> Result<()> {
         let event =
             CGEvent::new_keyboard_event(self.source.clone(), key_code, state == KeyState::Down)
                 .map_err(|_| native("keyboard event creation failed"))?;
         event.set_flags(modifier_flags(modifiers));
         event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, i64::from(repeat));
         super::tag_synthetic_event(&event);
-        self.post_keyboard(&event);
+        let journal = self.is_foreground();
+        let input = super::held_journal::HeldInput::Key { code: key_code };
+        if state == KeyState::Down {
+            if self.held_keys.insert(key_code) && journal {
+                super::held_journal::note_down(input);
+            }
+            self.post_keyboard(&event);
+        } else {
+            self.post_keyboard(&event);
+            if self.held_keys.remove(&key_code) && journal {
+                super::held_journal::note_up(input);
+            }
+        }
         Ok(())
     }
 
@@ -400,6 +653,7 @@ impl NativeInputState {
         modifiers: &[Modifier],
     ) -> Result<()> {
         let (point, window_local) = self.resolve_point(x_normalized, y_normalized)?;
+        self.last_pointer = (x_normalized, y_normalized);
         let effective_button = button
             .or(self.pressed_button)
             .unwrap_or(PointerButton::Left);
@@ -414,9 +668,14 @@ impl NativeInputState {
         event.set_flags(modifier_flags(modifiers));
         super::tag_synthetic_event(&event);
 
+        let releases = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
+        let journal = self.is_foreground();
         if phase == PointerPhase::Down {
             self.pressed_button = Some(effective_button);
             self.click_group_id = self.click_group_id.wrapping_add(1).max(1);
+            if track_button(&mut self.held_buttons, effective_button, true) && journal {
+                super::held_journal::note_down(held_button(effective_button));
+            }
         }
         self.post_pointer(
             &event,
@@ -424,8 +683,12 @@ impl NativeInputState {
             effective_button,
             matches!(phase, PointerPhase::Down | PointerPhase::Up),
         );
-        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
-            self.pressed_button = None;
+        if releases {
+            if track_button(&mut self.held_buttons, effective_button, false) && journal {
+                super::held_journal::note_up(held_button(effective_button));
+            }
+            // A button still held keeps dragging.
+            self.pressed_button = self.held_buttons.last().copied();
         }
         Ok(())
     }
@@ -726,5 +989,91 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 19);
         assert_eq!(chunks[1], "😀".encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_abort_stops_a_batch_before_its_next_event() {
+        let abort = AbortSignal::default();
+        let mut dispatched = Vec::new();
+        let result = dispatch_until_abort(
+            &[1, 2, 3, 4],
+            || abort.is_requested(),
+            |event| {
+                dispatched.push(*event);
+                if *event == 2 {
+                    abort.request();
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(InteractiveInputError::Closed)));
+        assert_eq!(dispatched, [1, 2]);
+    }
+
+    #[test]
+    fn an_abort_releases_the_button_then_keys_then_taps_escape() {
+        let keys = BTreeSet::from([56, 0]);
+        assert_eq!(
+            release_steps(&[PointerButton::Left, PointerButton::Right], &keys, true),
+            [
+                Release::ButtonUp(PointerButton::Left),
+                Release::ButtonUp(PointerButton::Right),
+                Release::KeyUp(0),
+                Release::KeyUp(56),
+                Release::Escape,
+            ]
+        );
+        // Closing a session releases without Escape.
+        assert_eq!(
+            release_steps(&[], &keys, false),
+            [Release::KeyUp(0), Release::KeyUp(56)]
+        );
+        assert!(release_steps(&[], &BTreeSet::new(), false).is_empty());
+    }
+
+    /// A second button does not hide the first, and an up for a button that
+    /// is not held releases nothing.
+    #[test]
+    fn every_held_button_is_tracked_until_its_own_up() {
+        let mut held = Vec::new();
+        assert!(track_button(&mut held, PointerButton::Left, true));
+        assert!(track_button(&mut held, PointerButton::Right, true));
+        assert!(
+            !track_button(&mut held, PointerButton::Right, true),
+            "repeat"
+        );
+        assert!(track_button(&mut held, PointerButton::Right, false));
+        assert_eq!(held, [PointerButton::Left]);
+        assert!(!track_button(&mut held, PointerButton::Middle, false));
+        assert_eq!(held, [PointerButton::Left]);
+    }
+
+    #[test]
+    fn an_abort_waits_for_the_worker_only_until_the_deadline() {
+        let signal = AbortSignal::default();
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), None);
+        signal.acknowledge(false);
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), Some(false));
+        signal.acknowledge(true);
+        assert_eq!(signal.wait_acknowledged(Duration::ZERO), Some(true));
+    }
+
+    #[test]
+    fn an_aborted_session_refuses_later_batches() {
+        let abort = Arc::new(AbortSignal::default());
+        abort.request();
+        let session = InteractiveInputSession {
+            sender: None,
+            worker: Mutex::new(None),
+            abort,
+        };
+        let batch = InteractiveInputBatch {
+            first_sequence: 1,
+            events: vec![InteractiveInputEvent::TextCommit { text: "a".into() }],
+        };
+        assert!(matches!(
+            session.dispatch(batch),
+            Err(InteractiveInputError::Closed)
+        ));
     }
 }

@@ -254,7 +254,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file: "input/interactive.rs",
         item: "InteractiveInputSession::open",
         primitive: ".spawn",
-        fingerprint: 18286204603592591190,
+        fingerprint: 17202843145457614445,
         occurrence: 1,
         category: Category::Deferred,
         reason: "U29C persistent worker requires trusted owner and owned admission",

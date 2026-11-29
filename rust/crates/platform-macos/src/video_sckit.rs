@@ -150,6 +150,9 @@ pub struct SckitVideoBackend {
     // keep it parked here. Dropping it before the finish callback aborts
     // the encode mid-file and unregisters the delegate.
     _recording: SCRecordingOutput,
+    // The agent cursor overlay is left out of screen captures except while a
+    // recording holds this guard, so recordings show the cursor.
+    _overlay_share: crate::cursor::overlay::RecordingShareGuard,
     finish: Arc<RecordingFinishSignal>,
     output_path: std::path::PathBuf,
     started_at: Instant,
@@ -220,6 +223,8 @@ impl SckitVideoBackend {
             )
                 })?;
 
+        // Share the overlay before frames flow; a failed start drops it.
+        let overlay_share = crate::cursor::overlay::share_for_recording();
         let stream = SCStream::new(&filter, &config);
         stream
             .add_recording_output(&recording)
@@ -239,6 +244,7 @@ impl SckitVideoBackend {
         Ok(Self {
             stream,
             _recording: recording,
+            _overlay_share: overlay_share,
             finish,
             output_path: output_path.to_path_buf(),
             started_at: Instant::now(),
