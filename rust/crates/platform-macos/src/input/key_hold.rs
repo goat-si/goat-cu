@@ -133,12 +133,14 @@ pub(crate) fn deliver(
         |key, modifiers| keyboard::target_key_code(target, key, modifiers),
         |code, down, flags| match route {
             KeyRoute::Pid(pid) => keyboard::post_key(pid, code, down, flags),
-            KeyRoute::Global(_) => keyboard::post_global_key(
-                source.as_ref().expect("global source"),
-                code,
-                down,
-                flags,
-            ),
+            KeyRoute::Global(_) => journaled(code, down, || {
+                keyboard::post_global_key(
+                    source.as_ref().expect("global source"),
+                    code,
+                    down,
+                    flags,
+                )
+            }),
             KeyRoute::GuardedGlobal(pid, start) => post_if_foreground(
                 (pid, start),
                 current_frontmost_instance,
@@ -146,19 +148,23 @@ pub(crate) fn deliver(
                 down,
                 &mut guarded_down,
                 || {
-                    keyboard::post_global_key(
-                        source.as_ref().expect("global source"),
-                        code,
-                        down,
-                        flags,
-                    )
+                    journaled(code, down, || {
+                        keyboard::post_global_key(
+                            source.as_ref().expect("global source"),
+                            code,
+                            down,
+                            flags,
+                        )
+                    })
                 },
             ),
             KeyRoute::BareGlobal(_) => {
                 let event = keyboard::create_bare_keyboard_event(code, down)?;
                 event.set_flags(flags);
-                post_hid(|| event.post(CGEventTapLocation::HID));
-                Ok(())
+                journaled(code, down, || {
+                    post_hid(|| event.post(CGEventTapLocation::HID));
+                    Ok(())
+                })
             }
         },
         || control.is_cancelled(),
@@ -224,6 +230,23 @@ fn layout_target(route: KeyRoute, frontmost: impl FnOnce() -> Option<i32>) -> Op
 /// does not read the driver's own key as the person's input.
 fn post_hid(send: impl FnOnce()) {
     crate::input::hid_history::post(send);
+}
+
+/// A HID key transition, journaled so a process killed between the down and
+/// the up cannot leave the key down system-wide. The down is journaled before
+/// it is posted (a failed post may still have sent it); the up clears it only
+/// once posted, so a failed up stays journaled for the next startup sweep.
+fn journaled(code: u16, down: bool, post: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    use super::held_journal::{note_down, note_up, HeldInput};
+    let input = HeldInput::Key { code };
+    if down {
+        note_down(input);
+    }
+    let result = post();
+    if !down && result.is_ok() {
+        note_up(input);
+    }
+    result
 }
 
 #[cfg(test)]

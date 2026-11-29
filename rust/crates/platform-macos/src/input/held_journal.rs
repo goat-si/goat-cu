@@ -1,5 +1,17 @@
-// Temporarily unused until input delivery is wired to the journal.
-#![allow(dead_code)]
+//! A crash-safe record of keys and buttons the driver holds down.
+//!
+//! Key and pointer delivery release what they pressed when they return or
+//! unwind. A process killed between a HID down and its up cannot, and the
+//! key or button would stay down for the whole system. Every HID down is
+//! journaled before it is posted and cleared after its up posted, in a file
+//! per process that survives the process. The next driver start releases
+//! whatever a dead process left journaled and the system still reports down.
+//!
+//! Only HID-stream input is journaled: input posted to one process does not
+//! change what the system considers held. Writes replace the file atomically
+//! (temporary file, then rename) without syncing it, since the case covered is
+//! the process dying, not the machine.
+
 use core_graphics::{
     event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton},
     event_source::{CGEventSource, CGEventSourceStateID},
@@ -17,22 +29,28 @@ pub(crate) enum HeldInput {
     Key { code: u16 },
     Button { button: HeldButton },
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum HeldButton {
     Left,
     Right,
     Other,
 }
+
+/// The process a journal belongs to. The start time tells a reused pid apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Owner {
     pub(crate) pid: i32,
     pub(crate) start_time: Option<u64>,
 }
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     owner: Owner,
     held: Vec<HeldInput>,
 }
+
+/// One process's journal: a hold count per input, persisted on every change.
 pub(crate) struct Journal {
     path: PathBuf,
     owner: Owner,
@@ -87,14 +105,12 @@ impl Journal {
     pub(crate) fn held(&self) -> Vec<HeldInput> {
         self.counts.keys().copied().collect()
     }
-    pub(crate) fn release_all(&mut self, release: &mut dyn FnMut(HeldInput)) -> io::Result<()> {
-        for input in self.held() {
-            release(input);
-        }
-        self.counts.clear();
-        self.persist()
-    }
 }
+
+/// Release what dead processes left journaled in `dir` and remove their
+/// journals. A live owner's journal is left alone; an unreadable one is
+/// removed. Only inputs `still_down` reports as held are released, so a key
+/// that came up since is not released again. Returns how many were released.
 pub(crate) fn sweep_orphans(
     dir: &Path,
     is_live: &dyn Fn(&Owner) -> bool,
@@ -132,9 +148,17 @@ pub(crate) fn sweep_orphans(
     }
     count
 }
+/// Unit tests never write the per-user journal.
+#[cfg(not(test))]
 fn directory() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/goat-cu/held-input"))
 }
+
+#[cfg(test)]
+fn directory() -> Option<PathBuf> {
+    None
+}
+
 static JOURNAL: LazyLock<Mutex<Option<Journal>>> = LazyLock::new(|| {
     let pid = std::process::id() as i32;
     let owner = Owner {
@@ -152,27 +176,18 @@ fn with_journal(f: impl FnOnce(&mut Journal) -> io::Result<()>) {
         }
     }
 }
+/// Journal a HID down. Call it before posting the down: a failed post may
+/// still have sent it.
 pub(crate) fn note_down(input: HeldInput) {
     with_journal(|j| j.note_down(input));
 }
+
+/// Clear one hold of `input` after its up posted.
 pub(crate) fn note_up(input: HeldInput) {
     with_journal(|j| j.note_up(input));
 }
-pub(crate) fn release_all_held() {
-    with_journal(|j| j.release_all(&mut release));
-}
-pub(crate) struct HeldGuard(pub(crate) HeldInput);
-impl Drop for HeldGuard {
-    fn drop(&mut self) {
-        with_journal(|j| {
-            if j.counts.contains_key(&self.0) {
-                release(self.0);
-                j.note_up(self.0)?;
-            }
-            Ok(())
-        });
-    }
-}
+
+/// Post a HID up for `input`.
 fn release(input: HeldInput) {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
@@ -201,7 +216,8 @@ extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
-#[cfg(not(test))]
+/// Release what dead driver processes left held. Runs once at startup; a
+/// no-op in unit tests, which have no journal directory.
 pub(crate) fn startup_sweep() {
     if let Some(dir) = directory() {
         sweep_orphans(
@@ -228,9 +244,6 @@ pub(crate) fn startup_sweep() {
         );
     }
 }
-#[cfg(test)]
-pub(crate) fn startup_sweep() {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,21 +298,6 @@ mod tests {
         assert!(!dead.exists());
         assert!(!corrupt.exists());
         assert!(live.exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn release_all_once() {
-        let (dir, owner) = setup();
-        let path = dir.join("held-123.json");
-        let mut j = Journal::new(path.clone(), owner);
-        j.note_down(key(1)).unwrap();
-        j.note_down(key(1)).unwrap();
-        j.note_down(key(2)).unwrap();
-        let mut out = Vec::new();
-        j.release_all(&mut |i| out.push(i)).unwrap();
-        assert_eq!(out, vec![key(1), key(2)]);
-        assert!(j.held().is_empty());
-        assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
