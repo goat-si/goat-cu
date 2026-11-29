@@ -230,16 +230,25 @@ mod tests {
         ));
 
         assert!(bridge.apply(frame(1, 2, true, false)));
-        assert!(matches!(take(&bridge).as_slice(), [OverlayCommand::SnapTo { .. }]));
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [OverlayCommand::SnapTo { .. }]
+        ));
 
         assert!(bridge.apply(frame(1, 3, true, true)));
         assert!(matches!(
             take(&bridge).as_slice(),
-            [OverlayCommand::SnapTo { .. }, OverlayCommand::SetPressed(true)]
+            [
+                OverlayCommand::SnapTo { .. },
+                OverlayCommand::SetPressed(true)
+            ]
         ));
 
         assert!(bridge.apply(frame(1, 4, false, true)));
-        assert!(matches!(take(&bridge).as_slice(), [OverlayCommand::SetEnabled(false)]));
+        assert!(matches!(
+            take(&bridge).as_slice(),
+            [OverlayCommand::SetEnabled(false)]
+        ));
 
         // A stale frame changes nothing.
         assert!(!bridge.apply(frame(1, 2, true, false)));
@@ -264,4 +273,3 @@ mod tests {
             .all(|cmd| !matches!(cmd, OverlayCommand::MoveTo { .. })));
     }
 }
-

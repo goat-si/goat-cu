@@ -236,7 +236,11 @@ fn post_hid(send: impl FnOnce()) {
 /// the up cannot leave the key down system-wide. The down is journaled before
 /// it is posted (a failed post may still have sent it); the up clears it only
 /// once posted, so a failed up stays journaled for the next startup sweep.
-fn journaled(code: u16, down: bool, post: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+fn journaled(
+    code: u16,
+    down: bool,
+    post: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     use super::held_journal::{note_down, note_up, HeldInput};
     let input = HeldInput::Key { code };
     if down {

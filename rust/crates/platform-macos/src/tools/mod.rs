@@ -3191,8 +3191,9 @@ mod user_takeover_tests {
     /// the notice they see.
     #[test]
     fn a_foreground_refusal_carries_the_human_yield_notice() {
-        let refusal = super::gate_foreground_physical_idle_with_sample(42, Some(700), Some(120), 1_000)
-            .unwrap_err();
+        let refusal =
+            super::gate_foreground_physical_idle_with_sample(42, Some(700), Some(120), 1_000)
+                .unwrap_err();
         let structured = refusal.structured_content.unwrap();
         assert_eq!(structured["human_yield"]["paused"], true);
         assert_eq!(

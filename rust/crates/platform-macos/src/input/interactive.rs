@@ -467,10 +467,11 @@ impl NativeInputState {
         }
         self.refresh_bounds_if_due()?;
         let abort = self.abort.clone();
-        let result =
-            dispatch_until_abort(&batch.events, || abort.is_requested(), |event| {
-                self.dispatch_event(event)
-            });
+        let result = dispatch_until_abort(
+            &batch.events,
+            || abort.is_requested(),
+            |event| self.dispatch_event(event),
+        );
         if abort.is_requested() {
             self.finish_abort();
             return Err(InteractiveInputError::Closed);
@@ -967,13 +968,17 @@ mod tests {
     fn an_abort_stops_a_batch_before_its_next_event() {
         let abort = AbortSignal::default();
         let mut dispatched = Vec::new();
-        let result = dispatch_until_abort(&[1, 2, 3, 4], || abort.is_requested(), |event| {
-            dispatched.push(*event);
-            if *event == 2 {
-                abort.request();
-            }
-            Ok(())
-        });
+        let result = dispatch_until_abort(
+            &[1, 2, 3, 4],
+            || abort.is_requested(),
+            |event| {
+                dispatched.push(*event);
+                if *event == 2 {
+                    abort.request();
+                }
+                Ok(())
+            },
+        );
         assert!(matches!(result, Err(InteractiveInputError::Closed)));
         assert_eq!(dispatched, [1, 2]);
     }
@@ -991,7 +996,10 @@ mod tests {
             ]
         );
         // Closing a session releases without Escape.
-        assert_eq!(release_steps(None, &keys, false), [Release::KeyUp(0), Release::KeyUp(56)]);
+        assert_eq!(
+            release_steps(None, &keys, false),
+            [Release::KeyUp(0), Release::KeyUp(56)]
+        );
         assert!(release_steps(None, &BTreeSet::new(), false).is_empty());
     }
 
