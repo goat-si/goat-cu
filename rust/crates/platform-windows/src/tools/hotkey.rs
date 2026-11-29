@@ -141,25 +141,34 @@ impl Tool for HotkeyTool {
             {
                 return result;
             }
-            return match tokio::task::spawn_blocking(move || {
-                let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
-                crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| {
+                    let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
+                    crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+                })
             })
-            .await
-            {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "keys": full_keys,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
-                    crate::input::keyboard::foreground_input_error(error)
-                }
-                Ok(Err(error)) => keyboard_dispatch_error(error),
-                Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
+            .await;
+            let (worker, unavailable) = match worker {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
             };
+            return crate::input::escape_abort::annotate(
+                match worker {
+                    Ok(Ok(())) => ToolResult::text(format!(
+                        "Sent {key_display} to the foreground application (scope:desktop)."
+                    ))
+                    .with_structured(json!({
+                        "scope": "desktop", "path": "SendInput", "keys": full_keys,
+                        "effect": "unverifiable"
+                    })),
+                    Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
+                        crate::input::keyboard::foreground_input_error(error)
+                    }
+                    Ok(Err(error)) => keyboard_dispatch_error(error),
+                    Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
+                },
+                unavailable,
+            );
         }
         // Parse keys array (Swift's only path).  Legacy key+modifiers shape
         // still accepted as a Rust-side convenience.
@@ -457,16 +466,18 @@ impl Tool for HotkeyTool {
             move || {
                 let _admission = &admitted;
                 let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-                if use_send_input {
-                    crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
-                        if let Some((idx, point)) = focus_target {
-                            focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
-                        }
-                        Ok(())
-                    })
-                } else {
-                    crate::input::post_key(hwnd, &key, &m)
-                }
+                crate::input::escape_abort::capture(|| {
+                    if use_send_input {
+                        crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
+                            if let Some((idx, point)) = focus_target {
+                                focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
+                            }
+                            Ok(())
+                        })
+                    } else {
+                        crate::input::post_key(hwnd, &key, &m)
+                    }
+                })
             }
         })
         .await;
@@ -475,19 +486,26 @@ impl Tool for HotkeyTool {
         } else {
             "PostMessage"
         };
-        match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Pressed {key_display} on pid {raw_pid} via {path} \
+        let (result, unavailable) = match result {
+            Ok((result, unavailable)) => (Ok(result), unavailable),
+            Err(error) => (Err(error), false),
+        };
+        crate::input::escape_abort::annotate(
+            match result {
+                Ok(Ok(())) => ToolResult::text(format!(
+                    "✅ Pressed {key_display} on pid {raw_pid} via {path} \
                  (Win32 target)."
-            )),
-            Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => {
-                crate::uia_mutation::foreground_focus_uncertain_result(e.to_string())
-            }
-            Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => {
-                crate::input::keyboard::foreground_input_error(e)
-            }
-            Ok(Err(e)) => keyboard_dispatch_error(e),
-            Err(e) => keyboard_join_error(e),
-        }
+                )),
+                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => {
+                    crate::uia_mutation::foreground_focus_uncertain_result(e.to_string())
+                }
+                Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => {
+                    crate::input::keyboard::foreground_input_error(e)
+                }
+                Ok(Err(e)) => keyboard_dispatch_error(e),
+                Err(e) => keyboard_join_error(e),
+            },
+            unavailable,
+        )
     }
 }

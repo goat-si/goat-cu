@@ -251,20 +251,25 @@ impl Tool for RightClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, cx, cy, 1, "right", &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                modifiers.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, cx, cy, 1, "right", &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Err(e) => ToolResult::error(e.to_string()),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -384,20 +389,25 @@ impl Tool for RightClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, sx_i, sy_i, 1, "right", &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                modifiers.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, sx_i, sy_i, 1, "right", &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Err(e) => ToolResult::error(e.to_string()),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

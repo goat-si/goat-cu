@@ -825,6 +825,7 @@ fn send_click_guarded_impl(
     allow_input_assist: bool,
     guard: impl FnOnce() -> std::result::Result<(), BasisRefusal>,
 ) -> Result<GuardedResult> {
+    let run = crate::input::escape_abort::ForegroundRun::new();
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -920,6 +921,33 @@ fn send_click_guarded_impl(
     // One pointer move, then the modifier downs, then move/down/up per click.
     let planned = 1 + sink.downs.len() + sink.count * 3;
     let mut result = run_guarded(&mut sink, planned, guard);
+    if run.aborted() {
+        if let GuardedResult::Sent { outcome } = &mut result {
+            if outcome.effect == DispatchEffect::Unverifiable {
+                outcome.cleanup_results = sink.finish(outcome.events_sent as usize);
+            }
+            let mut released = Vec::new();
+            if outcome
+                .cleanup_results
+                .iter()
+                .any(|v| v.get("release_button").is_some())
+            {
+                released.push(format!("{button} mouse button"));
+            }
+            if outcome
+                .cleanup_results
+                .iter()
+                .any(|v| v.get("release_modifiers").is_some())
+            {
+                released.extend(modifiers.iter().map(|m| (*m).to_owned()));
+            }
+            return Err(crate::input::escape_abort::StrokeAborted {
+                inserted: outcome.events_sent as usize,
+                released,
+            }
+            .into());
+        }
+    }
     if let GuardedResult::Sent { outcome } = &result {
         if outcome.events_sent == 0 {
             if let Some(mut refusal) = sink.refusal.take() {
@@ -1102,6 +1130,9 @@ impl InputSink for ForegroundClick {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
+        if crate::input::escape_abort::current_aborted() {
+            return Err("foreground input aborted".into());
+        }
         // Event 0 positions the pointer: moving it can deliver WM_MOUSEMOVE
         // to the window beneath it, so it runs only after the guard accepted
         // and counts as a sent event.
@@ -1122,10 +1153,10 @@ impl InputSink for ForegroundClick {
             self.downs.clone()
         } else {
             if index == n && n > 0 {
-                sleep(Duration::from_millis(5));
+                if !crate::input::escape_abort::sleep(Duration::from_millis(5)) { return Err("foreground input aborted".into()); }
             }
             if index > n {
-                sleep(Duration::from_millis(80));
+                if !crate::input::escape_abort::sleep(Duration::from_millis(80)) { return Err("foreground input aborted".into()); }
             }
             vec![self.move_input, self.down_input, self.up_input]
         };
@@ -1175,11 +1206,13 @@ impl ForegroundClick {
         }
         unsafe {
             if input_sent > 0 {
-                sleep(Duration::from_millis(if self.mode == ClickMode::Window {
-                    120
-                } else {
-                    40
-                }));
+                crate::input::escape_abort::sleep(Duration::from_millis(
+                    if self.mode == ClickMode::Window {
+                        120
+                    } else {
+                        40
+                    },
+                ));
             }
             if self.noactivate.is_some() && !self.was_topmost {
                 let _ = SetWindowPos(
@@ -1359,6 +1392,7 @@ pub fn send_drag_synthesized_active(
 /// short poll covers targets whose activation is still settling.
 const DRAG_START_HIT_TEST_TIMEOUT: Duration = Duration::from_millis(150);
 
+#[cfg(test)]
 fn send_modifier_downs(
     inputs: &[INPUT],
     edges: &[crate::input::keyboard::KeyEdge],
@@ -1442,6 +1476,7 @@ fn send_drag_synthesized_impl(
     modifiers: &[&str],
     activate: bool,
 ) -> Result<()> {
+    let run = crate::input::escape_abort::ForegroundRun::new();
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -1581,7 +1616,13 @@ fn send_drag_synthesized_impl(
                         target.0
                     );
                 }
-                sleep(Duration::from_millis(15));
+                if !run.sleep(Duration::from_millis(15)) {
+                    return Err(crate::input::escape_abort::StrokeAborted {
+                        inserted: 0,
+                        released: Vec::new(),
+                    }
+                    .into());
+                }
             }
         }
 
@@ -1612,17 +1653,60 @@ fn send_drag_synthesized_impl(
 
         // 0. Hold the modifiers before the press.
         if !mod_downs.is_empty() {
-            if let Err(error) = send_modifier_downs(&mod_downs, &mod_edges, |inputs| {
-                crate::input::delivery::send_input(inputs)
-            }) {
+            let outcome =
+                crate::input::keyboard::send_input_releasing(&mod_downs, &mod_edges, |inputs| {
+                    crate::input::delivery::send_input(inputs)
+                });
+            if outcome.sent != mod_downs.len() {
                 restore(true);
                 drop(noactivate);
-                bail!(error);
+                if run.aborted() {
+                    return Err(crate::input::escape_abort::StrokeAborted {
+                        inserted: outcome.sent,
+                        released: outcome.cleanup.names[..outcome.cleanup.inserted].to_vec(),
+                    }
+                    .into());
+                }
+                bail!(
+                    "SendInput inserted {}/{} modifier key presses; no mouse input was sent; {}",
+                    outcome.sent,
+                    mod_downs.len(),
+                    outcome.cleanup
+                );
             }
-            sleep(Duration::from_millis(5));
+            if !run.sleep(Duration::from_millis(5)) {
+                let error = release_modifiers();
+                restore(true);
+                drop(noactivate);
+                let released = if error.is_none() {
+                    modifiers.iter().map(|m| (*m).to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
+                return Err(crate::input::escape_abort::StrokeAborted {
+                    inserted: mod_downs.len(),
+                    released,
+                }
+                .into());
+            }
         }
 
         // 1. Move + press at the start of the drag.
+        if run.aborted() {
+            let error = release_modifiers();
+            restore(true);
+            drop(noactivate);
+            let released = if error.is_none() {
+                modifiers.iter().map(|m| (*m).to_owned()).collect()
+            } else {
+                Vec::new()
+            };
+            return Err(crate::input::escape_abort::StrokeAborted {
+                inserted: mod_downs.len(),
+                released,
+            }
+            .into());
+        }
         let (nfx, nfy) = norm(sx_from, sy_from);
         let _ = SetCursorPos(sx_from, sy_from);
         let prelude = [
@@ -1635,6 +1719,18 @@ fn send_drag_synthesized_impl(
             let modifier_error = release_modifiers();
             restore(true);
             drop(noactivate);
+            if run.aborted() {
+                let released = if modifier_error.is_none() {
+                    modifiers.iter().map(|m| (*m).to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
+                return Err(crate::input::escape_abort::StrokeAborted {
+                    inserted: mod_downs.len() + sent as usize,
+                    released,
+                }
+                .into());
+            }
             bail!(
                 "SendInput drag-prelude inserted {sent}/{} events{}",
                 prelude.len(),
@@ -1649,8 +1745,13 @@ fn send_drag_synthesized_impl(
         //    same path — WPF's drag-handler watches GetKeyState during each
         //    move event.
         let mut moves_ok = true;
+        let mut inserted = mod_downs.len() + prelude.len();
         let mut cursor_at = (sx_from, sy_from);
         for i in 1..=steps {
+            if run.aborted() {
+                moves_ok = false;
+                break;
+            }
             let t = i as f64 / steps as f64;
             let x = sx_from + ((sx_to - sx_from) as f64 * t).round() as i32;
             let y = sy_from + ((sy_to - sy_from) as f64 * t).round() as i32;
@@ -1662,8 +1763,12 @@ fn send_drag_synthesized_impl(
                 moves_ok = false;
                 break;
             }
+            inserted += 1;
             if step_delay_ms > 0 {
-                sleep(Duration::from_millis(step_delay_ms));
+                if !run.sleep(Duration::from_millis(step_delay_ms)) {
+                    moves_ok = false;
+                    break;
+                }
             }
         }
 
@@ -1679,10 +1784,25 @@ fn send_drag_synthesized_impl(
         // the button release still sees the modifiers held. Then release them
         // and restore z-order (demote target, restack user's window — no
         // activation) and the cursor.
-        sleep(Duration::from_millis(40));
+        run.sleep(Duration::from_millis(40));
         let modifier_error = release_modifiers();
         restore(released);
         drop(noactivate);
+
+        if run.aborted() {
+            let mut released_inputs = Vec::new();
+            if released {
+                released_inputs.push(format!("{button} mouse button"));
+            }
+            if modifier_error.is_none() {
+                released_inputs.extend(modifiers.iter().map(|m| (*m).to_owned()));
+            }
+            return Err(crate::input::escape_abort::StrokeAborted {
+                inserted,
+                released: released_inputs,
+            }
+            .into());
+        }
 
         if !released {
             let (cx, cy) = cursor_at;

@@ -255,24 +255,28 @@ impl Tool for DoubleClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd,
-                            cx,
-                            cy,
-                            2,
-                            "left",
-                            &[],
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd,
+                                cx,
+                                cy,
+                                2,
+                                "left",
+                                &[],
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -408,24 +412,28 @@ impl Tool for DoubleClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd,
-                            sx_i,
-                            sy_i,
-                            2,
-                            "left",
-                            &[],
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd,
+                                sx_i,
+                                sy_i,
+                                2,
+                                "left",
+                                &[],
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
                     )),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

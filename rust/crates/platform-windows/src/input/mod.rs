@@ -13,7 +13,9 @@
 //! if screen coords are given). We pack with MAKELPARAM(x,y).
 
 pub mod delivery;
+pub(crate) mod escape_abort;
 pub mod guarded_dispatch;
+pub(crate) mod held_journal;
 pub mod inject;
 pub mod keyboard;
 pub mod mouse;

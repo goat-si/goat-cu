@@ -114,25 +114,34 @@ impl Tool for PressKeyTool {
             {
                 return result;
             }
-            return match tokio::task::spawn_blocking(move || {
-                let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
-                crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| {
+                    let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
+                    crate::input::send_key_synthesized(hwnd, &key, &modifiers)
+                })
             })
-            .await
-            {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "key": key_display,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
-                    crate::input::keyboard::foreground_input_error(error)
-                }
-                Ok(Err(error)) => keyboard_dispatch_error(error),
-                Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
+            .await;
+            let (worker, unavailable) = match worker {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
             };
+            return crate::input::escape_abort::annotate(
+                match worker {
+                    Ok(Ok(())) => ToolResult::text(format!(
+                        "Sent {key_display} to the foreground application (scope:desktop)."
+                    ))
+                    .with_structured(json!({
+                        "scope": "desktop", "path": "SendInput", "key": key_display,
+                        "effect": "unverifiable"
+                    })),
+                    Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
+                        crate::input::keyboard::foreground_input_error(error)
+                    }
+                    Ok(Err(error)) => keyboard_dispatch_error(error),
+                    Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
+                },
+                unavailable,
+            );
         }
         let key = match args.require_str("key") {
             Ok(v) => v,
@@ -434,16 +443,22 @@ impl Tool for PressKeyTool {
                 move || {
                     let _admission = &admitted;
                     let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-                    crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
-                        if let Some((idx, point)) = focus_target {
-                            focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
-                        }
-                        Ok(())
+                    crate::input::escape_abort::capture(|| {
+                        crate::input::send_key_synthesized_after_focus(hwnd, &key, &m, || {
+                            if let Some((idx, point)) = focus_target {
+                                focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
+                            }
+                            Ok(())
+                        })
                     })
                 }
             })
             .await;
-            return match send_result {
+            let (send_result, unavailable) = match send_result {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(match send_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
                 )),
@@ -451,7 +466,7 @@ impl Tool for PressKeyTool {
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),
-            };
+            }, unavailable);
         }
         if px_focus && delivery == DeliveryMode::Foreground {
             let fallback_key = key.clone();

@@ -448,7 +448,7 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
             });
             basis_click::dispatch_check(&basis, live)
         };
-        let result = match mode {
+        let (result, unavailable) = crate::input::escape_abort::capture(|| match mode {
             Transport::Foreground => {
                 let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_guarded(hwnd, sx32, sy32, count, &button, &refs, guard)
@@ -457,33 +457,40 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
                 crate::input::post_click_guarded(hwnd, sx32, sy32, count, &button, guard)
             }
             Transport::Unavailable => unreachable!(),
-        };
-        (result, snapshot_id, mode)
+        });
+        (result, snapshot_id, mode, unavailable)
     })
     .await;
     Some(match sent {
-        Ok((Ok(result), snapshot_id, mode)) => {
-            let error = matches!(&result, GuardedResult::Refused { .. })
-                || match &result {
-                    GuardedResult::Sent { outcome } => {
-                        outcome.effect != DispatchEffect::Unverifiable
+        Ok((result, snapshot_id, mode, unavailable)) => {
+            let result = match result {
+                Ok(result) => {
+                    let error = matches!(&result, GuardedResult::Refused { .. })
+                        || match &result {
+                            GuardedResult::Sent { outcome } => {
+                                outcome.effect != DispatchEffect::Unverifiable
+                            }
+                            _ => true,
+                        };
+                    let value = basis_click::result_json(&result, &snapshot_id, (sx, sy), mode);
+                    if error {
+                        ToolResult::error(
+                            "Basis click was refused or delivery could not be completed.",
+                        )
+                        .with_structured(value)
+                    } else {
+                        ToolResult::text("Basis click sent.").with_structured(value)
                     }
-                    _ => true,
-                };
-            let value = basis_click::result_json(&result, &snapshot_id, (sx, sy), mode);
-            if error {
-                ToolResult::error("Basis click was refused or delivery could not be completed.")
-                    .with_structured(value)
-            } else {
-                ToolResult::text("Basis click sent.").with_structured(value)
-            }
-        }
-        Ok((Err(error), _, _)) => {
-            crate::input_refusal::refusal_from_error(&error).unwrap_or_else(|| {
-                ToolResult::error(error.to_string()).with_structured(
+                }
+                Err(error) => {
+                    crate::input_refusal::refusal_from_error(&error).unwrap_or_else(|| {
+                        ToolResult::error(error.to_string()).with_structured(
                     json!({"code":"dispatch_failed","effect":"refused","nothing_sent":true}),
                 )
-            })
+                    })
+                }
+            };
+            crate::input::escape_abort::annotate(result, unavailable)
         }
         Err(error) => ToolResult::error(error.to_string())
             .with_structured(json!({"code":"uncertain","effect":"uncertain"})),
@@ -689,33 +696,40 @@ impl Tool for ClickTool {
             {
                 return result;
             }
-            let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-                let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::send_click_synthesized_desktop_mods(
-                    hwnd_u, sx, sy, count, &button, &mod_refs,
-                )?;
-                Ok(hwnd_u)
+            let send_result = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| -> anyhow::Result<u64> {
+                    let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    crate::input::send_click_synthesized_desktop_mods(
+                        hwnd_u, sx, sy, count, &button, &mod_refs,
+                    )?;
+                    Ok(hwnd_u)
+                })
             })
             .await;
             return match send_result {
-                Ok(Ok(hwnd_u)) => {
-                    let click_word = match count {
-                        2 => "double-click",
-                        3 => "triple-click",
-                        _ => "click",
-                    };
-                    let note = if crate::win32::window_closed(hwnd_u) {
-                        " The window closed."
-                    } else {
-                        ""
-                    };
-                    ToolResult::text(format!(
+                Ok((result, unavailable)) => crate::input::escape_abort::annotate(
+                    match result {
+                        Ok(hwnd_u) => {
+                            let click_word = match count {
+                                2 => "double-click",
+                                3 => "triple-click",
+                                _ => "click",
+                            };
+                            let note = if crate::win32::window_closed(hwnd_u) {
+                                " The window closed."
+                            } else {
+                                ""
+                            };
+                            ToolResult::text(format!(
                         "✅ Sent {click_word} via SendInput at screen ({sx},{sy}) on HWND 0x{hwnd_u:x} (desktop scope).{note}"
                     ))
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
-                }
-                Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                        }
+                        Err(e) => crate::input_refusal::error_result(&e),
+                    },
+                    unavailable,
+                ),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -980,30 +994,35 @@ impl Tool for ClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
-                        if activate {
-                            crate::input::send_click_synthesized_active_mods(
-                                hwnd, tx, ty, count, &btn_fg, &mod_refs,
-                            )
-                        } else {
-                            crate::input::send_click_synthesized_mods(
-                                hwnd, tx, ty, count, &btn_fg, &mod_refs,
-                            )
-                        }
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                mods_owned.iter().map(String::as_str).collect();
+                            if activate {
+                                crate::input::send_click_synthesized_active_mods(
+                                    hwnd, tx, ty, count, &btn_fg, &mod_refs,
+                                )
+                            } else {
+                                crate::input::send_click_synthesized_mods(
+                                    hwnd, tx, ty, count, &btn_fg, &mod_refs,
+                                )
+                            }
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Performed SendInput click on MSAA [{idx}] {half} half at ({tx},{ty})."
                     ))
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1203,21 +1222,26 @@ impl Tool for ClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, cx, cy, count, &btn_fg, &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                mods_owned.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, cx, cy, count, &btn_fg, &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(match result {
+                    Ok(()) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                    Err(e) => crate::input_refusal::error_result(&e),
+                    }, unavailable),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1591,28 +1615,36 @@ impl Tool for ClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        let _admission = &admitted;
-                        let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
-                        crate::input::send_click_synthesized_active_mods(
-                            hwnd, sx as i32, sy as i32, count, &btn, &mod_refs,
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let _admission = &admitted;
+                            let mod_refs: Vec<&str> =
+                                mods_owned.iter().map(String::as_str).collect();
+                            crate::input::send_click_synthesized_active_mods(
+                                hwnd, sx as i32, sy as i32, count, &btn, &mod_refs,
+                            )
+                        })
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok(Ok(())) => {
-                        let click_word = match count {
-                            2 => "double-click",
-                            3 => "triple-click",
-                            _ => "click",
-                        };
-                        ToolResult::text(format!(
+                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(
+                        match result {
+                            Ok(()) => {
+                                let click_word = match count {
+                                    2 => "double-click",
+                                    3 => "triple-click",
+                                    _ => "click",
+                                };
+                                ToolResult::text(format!(
                             "✅ Sent {click_word} via SendInput to pid {pid} at ({sx},{sy}) (delivery_mode:foreground)."
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
-                    }
-                    Ok(Err(e)) => crate::input_refusal::error_result(&e),
+                            }
+                            Err(e) => crate::input_refusal::error_result(&e),
+                        },
+                        unavailable,
+                    ),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

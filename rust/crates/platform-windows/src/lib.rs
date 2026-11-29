@@ -198,6 +198,13 @@ pub mod input {
     pub mod uipi;
 }
 
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "input/escape_abort.rs"]
+mod escape_abort;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "input/held_journal.rs"]
+mod held_journal;
+
 // Typed refusals for input stopped before anything is sent, and the checks
 // that produce them. The decisions are cfg-independent so their unit tests
 // run on any host; the Win32 probes inside are Windows-only.
@@ -223,6 +230,8 @@ pub mod wgc;
 pub mod launch_uwp;
 
 pub fn register_tools() -> ToolRegistry {
+    #[cfg(all(target_os = "windows", not(test)))]
+    input::held_journal::startup();
     #[cfg(target_os = "windows")]
     display_awake::install();
     tools::build_registry(false)
@@ -239,6 +248,8 @@ pub fn register_tools_with_cursor_and_provider(
     cfg: cursor_overlay::CursorConfig,
     compat: bool,
 ) -> ToolRegistry {
+    #[cfg(all(target_os = "windows", not(test)))]
+    input::held_journal::startup();
     #[cfg(target_os = "windows")]
     display_awake::install();
     if cfg.enabled {

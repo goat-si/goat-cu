@@ -69,6 +69,35 @@ impl EventKind {
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
 
+/// Delivery context for deciding whether recent physical input should yield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunDelivery {
+    Foreground,
+    Background,
+}
+
+pub const HUMAN_YIELD_NOTICE: &str = "Paused, you used the screen · Resume";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HumanYield {
+    pub paused: bool,
+    pub notice: &'static str,
+}
+
+/// A foreground refusal can explain that the user has taken control. Unknown
+/// idle time follows the existing gate policy and does not produce a notice.
+pub fn human_yield(
+    delivery: RunDelivery,
+    idle_ms: Option<u64>,
+    threshold_ms: u64,
+) -> Option<HumanYield> {
+    (delivery == RunDelivery::Foreground && idle_ms.is_some_and(|idle| idle < threshold_ms))
+        .then_some(HumanYield {
+            paused: true,
+            notice: HUMAN_YIELD_NOTICE,
+        })
+}
+
 /// JSON-schema fragment for the `delivery_mode` field. Include this in every
 /// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
 /// the macOS surface.
@@ -516,9 +545,14 @@ pub(crate) unsafe fn send_input(
     events: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
 ) -> u32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
-    record_own_input(|| {
-        let sent = SendInput(events, std::mem::size_of::<INPUT>() as i32);
-        (sent, sent > 0)
+    if !super::escape_abort::allows_batch(events) {
+        return 0;
+    }
+    super::held_journal::send_with_journal(events, || {
+        record_own_input(|| {
+            let sent = SendInput(events, std::mem::size_of::<INPUT>() as i32);
+            (sent, sent > 0)
+        })
     })
 }
 
@@ -537,14 +571,22 @@ pub fn gate_foreground_physical_idle_with_sample(
         PhysicalInputIdleGate::UserActive {
             idle_ms,
             threshold_ms,
-        } => Err(foreground_user_active_result(
-            idle_ms,
-            threshold_ms,
-            serde_json::json!({
-                "window_id": hwnd,
-                "event_kind": kind.name(),
-            }),
-        )),
+        } => {
+            let notice = human_yield(RunDelivery::Foreground, Some(idle_ms), threshold_ms)
+                .expect("active input has a foreground yield notice");
+            Err(foreground_user_active_result(
+                idle_ms,
+                threshold_ms,
+                serde_json::json!({
+                    "window_id": hwnd,
+                    "event_kind": kind.name(),
+                    "human_yield": {
+                        "paused": notice.paused,
+                        "notice": notice.notice,
+                    },
+                }),
+            ))
+        }
     }
 }
 
@@ -663,6 +705,8 @@ mod tests {
         assert_eq!(structured["dispatched"], false);
         assert_eq!(structured["window_id"], 0x1234);
         assert_eq!(structured["event_kind"], "keystroke");
+        assert_eq!(structured["human_yield"]["paused"], true);
+        assert_eq!(structured["human_yield"]["notice"], HUMAN_YIELD_NOTICE);
 
         assert!(gate_foreground_physical_idle_with_sample(
             0x1234,
@@ -671,6 +715,15 @@ mod tests {
             1_000,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn human_yield_is_foreground_only_and_requires_known_recent_input() {
+        assert!(human_yield(RunDelivery::Foreground, Some(999), 1_000).is_some());
+        assert!(human_yield(RunDelivery::Foreground, Some(1_000), 1_000).is_none());
+        assert!(human_yield(RunDelivery::Foreground, None, 1_000).is_none());
+        assert!(human_yield(RunDelivery::Background, Some(0), 1_000).is_none());
+        assert!(human_yield(RunDelivery::Foreground, Some(0), 0).is_none());
     }
 
     /// The OS's last-input tick.

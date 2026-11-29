@@ -101,6 +101,34 @@ impl std::error::Error for InputRefused {}
 
 /// The refusal carried anywhere in `error`'s chain, as a tool result.
 pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
+    #[cfg(target_os = "windows")]
+    if let Some(aborted) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::input::escape_abort::StrokeAborted>())
+    {
+        let effect = if aborted.inserted == 0 {
+            "refused"
+        } else {
+            "partial"
+        };
+        let mut released = aborted.released.clone();
+        released.extend(
+            crate::input::held_journal::release_own()
+                .into_iter()
+                .map(|input| format!("{input:?}")),
+        );
+        return Some(
+            ToolResult::error(aborted.to_string()).with_structured(json!({
+                "status": "refused",
+                "code": "aborted_by_user",
+                "effect": effect,
+                "effect_started": aborted.inserted != 0,
+                "inserted": aborted.inserted,
+                "released_inputs": released,
+                "refusal": {"code": "aborted_by_user", "released_inputs": released},
+            })),
+        );
+    }
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<InputRefused>())
@@ -158,5 +186,22 @@ mod tests {
             .with("prepared_side_effects", json!(["activation"]));
         let structured = activation_only.tool_result().structured_content.unwrap();
         assert_eq!(structured["nothing_sent"], true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn aborted_input_preserves_partial_effect_and_releases() {
+        let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
+            inserted: 2,
+            released: vec!["Shift".into()],
+        });
+        let structured = refusal_from_error(&error)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["code"], "aborted_by_user");
+        assert_eq!(structured["effect"], "partial");
+        assert_eq!(structured["inserted"], 2);
+        assert_eq!(structured["released_inputs"][0], "Shift");
     }
 }

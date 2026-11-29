@@ -694,7 +694,8 @@ mod runtime {
         Some(cua_driver_core::delivery::background_unavailable_result(
             "Background delivery has repeatedly failed for this window and event kind.",
             "background_unavailable",
-            "observed_drop",
+            "background input to this window class was seen to be dropped before; retry \
+             this action with delivery_mode:\"foreground\".",
             json!({"cause":"observed_drop", "observations":observations, "key":key}),
         ))
     }

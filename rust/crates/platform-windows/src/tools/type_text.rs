@@ -136,24 +136,33 @@ impl Tool for TypeTextTool {
             {
                 return result;
             }
-            return match tokio::task::spawn_blocking(move || {
-                crate::input::send_text_synthesized(hwnd, &text)
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::input::escape_abort::capture(|| {
+                    crate::input::send_text_synthesized(hwnd, &text)
+                })
             })
-            .await
-            {
-                Ok(Ok(())) => ToolResult::text(format!(
+            .await;
+            let (worker, unavailable) = match worker {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(
+                match worker {
+                    Ok(Ok(())) => ToolResult::text(format!(
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
                 ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "characters": text_len,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
-                    crate::input::keyboard::foreground_input_error(error)
-                }
-                Ok(Err(error)) => keyboard_dispatch_error(error),
-                Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
-            };
+                    .with_structured(json!({
+                        "scope": "desktop", "path": "SendInput", "characters": text_len,
+                        "effect": "unverifiable"
+                    })),
+                    Ok(Err(error)) if crate::input::keyboard::is_foreground_envelope(&error) => {
+                        crate::input::keyboard::foreground_input_error(error)
+                    }
+                    Ok(Err(error)) => keyboard_dispatch_error(error),
+                    Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
+                },
+                unavailable,
+            );
         }
         let text_raw = match args.require_str("text") {
             Ok(v) => v,
@@ -400,26 +409,32 @@ impl Tool for TypeTextTool {
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
-                    crate::input::send_text_synthesized_paced_after_focus(
-                        hwnd,
-                        &text_fg,
-                        fg_delay_ms,
-                        || {
-                            if let Some((idx, point)) = focus_target {
-                                focus_cached_element_for_foreground(
-                                    &admitted,
-                                    hwnd,
-                                    idx,
-                                    Some(point),
-                                )?;
-                            }
-                            Ok(())
-                        },
-                    )
+                    crate::input::escape_abort::capture(|| {
+                        crate::input::send_text_synthesized_paced_after_focus(
+                            hwnd,
+                            &text_fg,
+                            fg_delay_ms,
+                            || {
+                                if let Some((idx, point)) = focus_target {
+                                    focus_cached_element_for_foreground(
+                                        &admitted,
+                                        hwnd,
+                                        idx,
+                                        Some(point),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
+                    })
                 }
             })
             .await;
-            return match r {
+            let (r, unavailable) = match r {
+                Ok((result, unavailable)) => (Ok(result), unavailable),
+                Err(error) => (Err(error), false),
+            };
+            return crate::input::escape_abort::annotate(match r {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
                 ))
@@ -437,7 +452,7 @@ impl Tool for TypeTextTool {
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),
-            };
+            }, unavailable);
         }
 
         // Pin the agent-cursor overlay above the target window so the synthetic
