@@ -1499,7 +1499,7 @@ pub fn screenshot_display_dispatch() -> anyhow::Result<Vec<u8>> {
         }
         // Tier 5: xdg-desktop-portal (GNOME, KDE, COSMIC fallback), then X11.
         return portal_or_x11(
-            portal_screenshot::screenshot_via_portal,
+            portal_display_capture,
             crate::capture::screenshot_display_bytes_x11,
         );
     }
@@ -1600,6 +1600,19 @@ fn portal_or_x11(
         return Ok(bytes);
     }
     x11()
+}
+
+/// The portal tier. Builds with PipeWire capture try a ScreenCast still
+/// first: its consent persists across captures and processes, where the
+/// Screenshot portal may ask again. A refusal there ends the tier rather
+/// than raising a second dialog; an unavailable ScreenCast falls back to the
+/// Screenshot portal.
+fn portal_display_capture() -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(feature = "portal-capture")]
+    if let Some(bytes) = portal_screencast::screenshot_via_screencast()? {
+        return Ok(Some(bytes));
+    }
+    portal_screenshot::screenshot_via_portal()
 }
 
 /// Per-window capture dispatcher. Kept as the explicit window-capture entry

@@ -36,6 +36,9 @@ pub enum RestoreToken {
     RemoteDesktopInput,
     /// ScreenCast monitor stream for full-desktop video recording.
     ScreencastVideo,
+    /// ScreenCast monitor stream for single still captures, so repeated
+    /// screenshots across turns reuse one consent.
+    ScreencastStill,
 }
 
 #[cfg_attr(
@@ -48,6 +51,7 @@ impl RestoreToken {
             // Historical name; renaming it would re-prompt every existing install.
             Self::RemoteDesktopInput => "libei-persistent.token",
             Self::ScreencastVideo => "screencast-video.token",
+            Self::ScreencastStill => "screencast-still.token",
         }
     }
 
@@ -65,6 +69,15 @@ impl RestoreToken {
             .ok_or_else(|| anyhow::anyhow!("no config dir available for portal restore_token"))?;
         write_restore_token_at(&path, token)
     }
+
+    /// Forget the token after the portal rejected it, so the next session
+    /// asks for consent once instead of offering it again.
+    #[cfg_attr(not(feature = "portal-capture"), allow(dead_code))]
+    pub fn clear(self) {
+        if let Some(path) = self.path() {
+            clear_restore_token_at(&path);
+        }
+    }
 }
 
 fn restore_token_path_in(config_dir: &Path, token: RestoreToken) -> PathBuf {
@@ -76,6 +89,18 @@ fn read_restore_token_at(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg_attr(not(feature = "portal-capture"), allow(dead_code))]
+fn clear_restore_token_at(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                "could not remove portal restore_token at {}: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 fn write_restore_token_at(path: &Path, token: &str) -> anyhow::Result<()> {
@@ -120,12 +145,16 @@ mod tests {
         let base = Path::new("/cfg");
         let input = restore_token_path_in(base, RestoreToken::RemoteDesktopInput);
         let video = restore_token_path_in(base, RestoreToken::ScreencastVideo);
+        let still = restore_token_path_in(base, RestoreToken::ScreencastStill);
         assert_eq!(
             input,
             PathBuf::from("/cfg/cua-driver/libei-persistent.token")
         );
         assert_ne!(input, video);
+        assert_ne!(still, video);
+        assert_ne!(still, input);
         assert_eq!(video.parent(), input.parent());
+        assert_eq!(still.parent(), input.parent());
     }
 
     #[test]
@@ -141,5 +170,17 @@ mod tests {
 
         write_restore_token_at(&path, "\n").unwrap();
         assert_eq!(read_restore_token_at(&path), None);
+    }
+
+    #[test]
+    fn cleared_restore_token_is_gone_and_clearing_twice_is_harmless() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = restore_token_path_in(dir.path(), RestoreToken::ScreencastStill);
+        write_restore_token_at(&path, "tok").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        clear_restore_token_at(&path);
+        assert_eq!(read_restore_token_at(&path), None);
+        clear_restore_token_at(&path);
     }
 }

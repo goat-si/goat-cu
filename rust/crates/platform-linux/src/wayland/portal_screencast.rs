@@ -56,6 +56,31 @@ fn portal_unresponsive(step: &str) -> anyhow::Error {
     )
 }
 
+/// `SelectSources` failed. When a restore token was offered this is how a
+/// portal rejects a stale or malformed token.
+#[derive(Debug)]
+pub struct SelectSourcesRejected(String);
+
+impl std::fmt::Display for SelectSourcesRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SelectSourcesRejected {}
+
+/// The user denied, dismissed, or did not answer the consent dialog.
+#[derive(Debug)]
+pub struct ConsentRefused(String);
+
+impl std::fmt::Display for ConsentRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConsentRefused {}
+
 /// A live portal ScreenCast session. The portal tears the cast down when the
 /// owning D-Bus connection goes away, so the session keeps its own runtime
 /// alive (one worker thread keeps the zbus connection driven, see #2105).
@@ -106,9 +131,11 @@ impl ScreencastSession {
                 proxy
                     .select_sources(&session, select_opts)
                     .await
-                    .map_err(|e| anyhow::anyhow!("portal select_sources failed: {e}"))?
+                    .map_err(|e| SelectSourcesRejected(format!("portal select_sources failed: {e}")))?
                     .response()
-                    .map_err(|e| anyhow::anyhow!("portal select_sources response error: {e}"))?;
+                    .map_err(|e| {
+                        SelectSourcesRejected(format!("portal select_sources response error: {e}"))
+                    })?;
                 anyhow::Ok((proxy, session))
             });
             let (proxy, session) = setup
@@ -123,16 +150,17 @@ impl ScreencastSession {
                     .map_err(|e| anyhow::anyhow!("portal start failed: {e}"))?
                     .response()
                     .map_err(|e| {
-                        anyhow::anyhow!(
+                        ConsentRefused(format!(
                             "portal ScreenCast start was refused (consent denied or dialog dismissed): {e}"
-                        )
+                        ))
                     })?,
                 Err(_) => {
                     let _ = session.close().await;
-                    anyhow::bail!(
+                    return Err(ConsentRefused(format!(
                         "portal ScreenCast consent was not granted within {}s",
                         consent_timeout.as_secs()
-                    );
+                    ))
+                    .into());
                 }
             };
             if let (Some(restore), Some(token)) = (restore, streams.restore_token()) {
@@ -932,9 +960,214 @@ pub fn run_frame_stream<S: FrameSink>(
     }
 }
 
+// ── Still capture over ScreenCast ────────────────────────────────────────────
+
+/// How a failed still capture is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StillFailure {
+    /// ScreenCast cannot serve the capture; the next tier may.
+    Unavailable,
+    /// The portal rejected the offered restore token; ask once afresh.
+    TokenRejected,
+    /// The user refused; no further consent dialog may follow.
+    Refused,
+}
+
+fn classify_still_failure(token_offered: bool, error: &anyhow::Error) -> StillFailure {
+    if error.downcast_ref::<ConsentRefused>().is_some() {
+        StillFailure::Refused
+    } else if token_offered && error.downcast_ref::<SelectSourcesRejected>().is_some() {
+        StillFailure::TokenRejected
+    } else {
+        StillFailure::Unavailable
+    }
+}
+
+/// One frame of the user's chosen monitor as PNG, through a ScreenCast that
+/// persists its consent (`PersistMode::ExplicitlyRevoked` with
+/// [`RestoreToken::ScreencastStill`]). After the first grant, later
+/// captures, in this process or the next, open without a dialog. Each call
+/// closes its cast at once so no sharing indicator stays up between turns.
+///
+/// `Ok(None)`: ScreenCast is unavailable here and the caller may try its
+/// next tier. `Err`: the user refused, which ends the cascade.
+pub fn screenshot_via_screencast() -> anyhow::Result<Option<Vec<u8>>> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::spawn(screenshot_via_screencast_blocking)
+            .join()
+            .map_err(|_| anyhow::anyhow!("portal ScreenCast still worker panicked"))?;
+    }
+    screenshot_via_screencast_blocking()
+}
+
+fn screenshot_via_screencast_blocking() -> anyhow::Result<Option<Vec<u8>>> {
+    // Before any consent dialog, so a host without PipeWire never asks.
+    if let Err(error) = libpipewire() {
+        tracing::debug!("ScreenCast still unavailable: {error:#}");
+        return Ok(None);
+    }
+    let token_offered = RestoreToken::ScreencastStill.read().is_some();
+    let error = match capture_still_frame() {
+        Ok(png) => return Ok(Some(png)),
+        Err(error) => error,
+    };
+    let error = match classify_still_failure(token_offered, &error) {
+        StillFailure::Refused => return Err(error),
+        StillFailure::Unavailable => {
+            tracing::debug!("ScreenCast still unavailable: {error:#}");
+            return Ok(None);
+        }
+        StillFailure::TokenRejected => {
+            tracing::debug!("portal rejected the ScreenCast still token: {error:#}");
+            RestoreToken::ScreencastStill.clear();
+            match capture_still_frame() {
+                Ok(png) => return Ok(Some(png)),
+                Err(error) => error,
+            }
+        }
+    };
+    match classify_still_failure(false, &error) {
+        StillFailure::Refused => Err(error),
+        _ => {
+            tracing::debug!("ScreenCast still unavailable after fresh consent: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+fn capture_still_frame() -> anyhow::Result<Vec<u8>> {
+    let session = ScreencastSession::open(
+        BitFlags::from(SourceType::Monitor),
+        Some(RestoreToken::ScreencastStill),
+        CONSENT_TIMEOUT,
+    )?;
+    let result = (|| {
+        let options = StreamOptions {
+            first_frame_timeout: Duration::from_secs(5),
+            ..StreamOptions::default()
+        };
+        let sink = run_frame_stream(
+            session.pipewire_fd()?,
+            session.node_id()?,
+            options,
+            StillSink::default(),
+        )?;
+        sink.png
+            .ok_or_else(|| anyhow::anyhow!("portal ScreenCast ended before delivering a frame"))
+    })();
+    session.close();
+    result
+}
+
+/// Keeps the first frame as PNG and stops the stream.
+#[derive(Default)]
+struct StillSink {
+    png: Option<Vec<u8>>,
+}
+
+impl FrameSink for StillSink {
+    fn frame(&mut self, frame: Frame<'_>) -> anyhow::Result<FrameFlow> {
+        let mut packed = Vec::new();
+        frame.pack_rows(&mut packed);
+        self.png = Some(encode_still_png(
+            frame.width(),
+            frame.height(),
+            frame.format(),
+            packed,
+        )?);
+        Ok(FrameFlow::Stop)
+    }
+}
+
+/// Packed 4-byte pixels in `format` to RGBA with opaque padding bytes.
+fn packed_to_rgba(format: RawFormat, mut data: Vec<u8>) -> Vec<u8> {
+    for pixel in data.chunks_exact_mut(BYTES_PER_PIXEL) {
+        match format {
+            RawFormat::Bgrx => {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            RawFormat::Bgra => pixel.swap(0, 2),
+            RawFormat::Rgbx => pixel[3] = 255,
+            RawFormat::Rgba => {}
+        }
+    }
+    data
+}
+
+fn encode_still_png(
+    width: u32,
+    height: u32,
+    format: RawFormat,
+    packed: Vec<u8>,
+) -> anyhow::Result<Vec<u8>> {
+    let image = image::RgbaImage::from_raw(width, height, packed_to_rgba(format, packed))
+        .ok_or_else(|| anyhow::anyhow!("ScreenCast frame does not fill {width}x{height}"))?;
+    let mut png = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_consent_is_final_and_only_an_offered_token_is_retried() {
+        let refused: anyhow::Error = ConsentRefused("denied".into()).into();
+        let rejected: anyhow::Error = SelectSourcesRejected("bad token".into()).into();
+        let other = anyhow::anyhow!("portal ScreenCast proxy unreachable");
+        assert_eq!(
+            classify_still_failure(true, &refused),
+            StillFailure::Refused
+        );
+        assert_eq!(
+            classify_still_failure(false, &refused),
+            StillFailure::Refused
+        );
+        assert_eq!(
+            classify_still_failure(true, &rejected),
+            StillFailure::TokenRejected
+        );
+        // Without a token the rejection is about something else; no retry.
+        assert_eq!(
+            classify_still_failure(false, &rejected),
+            StillFailure::Unavailable
+        );
+        assert_eq!(
+            classify_still_failure(true, &other),
+            StillFailure::Unavailable
+        );
+    }
+
+    #[test]
+    fn typed_portal_errors_survive_added_context() {
+        let error = anyhow::Error::from(ConsentRefused("denied".into())).context("still capture");
+        assert_eq!(classify_still_failure(true, &error), StillFailure::Refused);
+    }
+
+    #[test]
+    fn packed_formats_decode_to_opaque_rgba() {
+        let px = vec![1, 2, 3, 0];
+        assert_eq!(packed_to_rgba(RawFormat::Bgrx, px.clone()), [3, 2, 1, 255]);
+        assert_eq!(packed_to_rgba(RawFormat::Bgra, px.clone()), [3, 2, 1, 0]);
+        assert_eq!(packed_to_rgba(RawFormat::Rgbx, px.clone()), [1, 2, 3, 255]);
+        assert_eq!(packed_to_rgba(RawFormat::Rgba, px), [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn still_sink_keeps_the_first_frame_and_stops() {
+        let pixels = [10u8, 20, 30, 0, 40, 50, 60, 0];
+        let frame = Frame::new(2, 1, 8, VideoFormat::BGRx, &pixels).unwrap();
+        let mut sink = StillSink::default();
+        assert_eq!(sink.frame(frame).unwrap(), FrameFlow::Stop);
+        let image = image::load_from_memory(sink.png.as_deref().unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.get_pixel(0, 0).0, [30, 20, 10, 255]);
+        assert_eq!(image.get_pixel(1, 0).0, [60, 50, 40, 255]);
+    }
 
     #[test]
     fn frame_rejects_rows_narrower_than_its_width() {

@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{Format, ImageOrder, Setup, VisualClass, Visualtype};
 
+mod composite;
+
 /// Max edge length accepted for a single SHM/XGetImage capture (px).
 const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Max SHM segment size (1 GiB).
@@ -501,8 +503,9 @@ struct XShmSession {
     display: String,
     conn: x11rb::rust_connection::RustConnection,
     pixels: PixelCatalog,
-    #[allow(dead_code)]
     screen_num: usize,
+    /// Composite 0.2+ is available, so backing pixmaps can be read.
+    composite: bool,
     buffer: Option<ShmBuffer>,
 }
 
@@ -618,11 +621,13 @@ impl XShmSession {
             );
         }
 
+        let composite = composite::x11::extension_available(&conn);
         Ok(Self {
             display,
             conn,
             pixels,
             screen_num,
+            composite,
             buffer: None,
         })
     }
@@ -712,8 +717,9 @@ impl XShmSession {
 
     /// Geometry + SHM request/reply + copy into owned Vec. Caller encodes off-lock.
     fn capture_raw(&mut self, xid: u64) -> Result<RawFrame> {
+        use composite::{prefer_backing_pixmap, CompositeFacts, CompositePixmapGuard};
         use x11rb::protocol::shm::ConnectionExt as _;
-        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, MapState};
 
         let window = xid_to_window(xid)?;
         let geom = self
@@ -751,22 +757,84 @@ impl XShmSession {
             (buf.seg, buf.map.len())
         };
 
-        let reply = self
+        // Covered or partly off-root windows read their backing pixmap (see
+        // `composite`); everything else, and any composite failure, reads the
+        // window drawable as before.
+        let attributes = self
             .conn
-            .shm_get_image(
-                window,
-                0,
-                0,
-                geom.width,
-                geom.height,
-                !0u32,
-                u8::from(ImageFormat::Z_PIXMAP),
-                seg,
-                0,
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
+        let viewable = attributes
+            .as_ref()
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        let border = geom.border_width;
+        let root = &self.conn.setup().roots[self.screen_num];
+        let outer = origin.as_ref().map(|o| {
+            (
+                i32::from(o.dst_x) - i32::from(border),
+                i32::from(o.dst_y) - i32::from(border),
+                w + 2 * u32::from(border),
+                h + 2 * u32::from(border),
             )
-            .map_err(|e| anyhow!("shm_get_image request: {e}"))?
-            .reply()
-            .map_err(|e| anyhow!("shm_get_image reply: {e}"))?;
+        });
+        let facts = CompositeFacts {
+            extension: self.composite,
+            viewable,
+            compositor_active: self.composite
+                && viewable
+                && composite::x11::compositor_active(&self.conn, self.screen_num),
+            within_root: outer.is_none_or(|rect| {
+                composite::within_root(rect, root.width_in_pixels, root.height_in_pixels)
+            }),
+        };
+        let ops = composite::x11::X11Composite(&self.conn);
+        let backing = if prefer_backing_pixmap(facts) {
+            CompositePixmapGuard::acquire(&ops, window)
+                .map_err(|error| tracing::debug!("composite pixmap for 0x{window:x}: {error:#}"))
+                .ok()
+        } else {
+            None
+        };
+        let get_image = |drawable: u32, offset: i16| {
+            self.conn
+                .shm_get_image(
+                    drawable,
+                    offset,
+                    offset,
+                    geom.width,
+                    geom.height,
+                    !0u32,
+                    u8::from(ImageFormat::Z_PIXMAP),
+                    seg,
+                    0,
+                )
+                .map_err(|e| anyhow!("shm_get_image request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("shm_get_image reply: {e}"))
+        };
+        let from_pixmap = backing.as_ref().and_then(|guard| {
+            // The named pixmap includes the border; the client area starts
+            // one border width in.
+            let offset = i16::try_from(border).ok()?;
+            get_image(guard.pixmap(), offset)
+                .map_err(|error| tracing::debug!("pixmap read for 0x{window:x}: {error:#}"))
+                .ok()
+        });
+        drop(backing);
+        let reply = match from_pixmap {
+            Some(reply) => reply,
+            None => get_image(window, 0)?,
+        };
+        // Pixmap images carry no visual; the window's own visual decodes them.
+        let visual = if reply.visual != x11rb::NONE {
+            reply.visual
+        } else {
+            attributes
+                .as_ref()
+                .map(|a| a.visual)
+                .ok_or_else(|| anyhow!("no visual for window 0x{window:x}"))?
+        };
 
         match reply.depth {
             16 | 24 | 32 => {}
@@ -799,11 +867,9 @@ impl XShmSession {
             data,
             w,
             h,
-            decoder: self
-                .pixels
-                .decoder(w, h, reply.depth, reply.visual, |visual| {
-                    query_direct_colors(&self.conn, window, visual)
-                })?,
+            decoder: self.pixels.decoder(w, h, reply.depth, visual, |visual| {
+                query_direct_colors(&self.conn, window, visual)
+            })?,
         })
     }
 }
