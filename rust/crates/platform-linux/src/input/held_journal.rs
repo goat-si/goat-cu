@@ -469,26 +469,25 @@ fn presses() -> std::sync::MutexGuard<'static, PressTable> {
 pub(crate) struct PendingPress {
     key: bool,
     code: u8,
-    generation: u64,
     settled: bool,
 }
 
 impl PendingPress {
-    /// This press's generation: the ticket for its own release.
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// The press went to the X server: record it in the journal.
-    pub(crate) fn sent(mut self) {
+    /// The press went to the X server: record it in the journal. Sending
+    /// also advances the code's generation, so a release ticket taken before
+    /// this press went out is stale even if the press began earlier. Returns
+    /// the generation now: the ticket for this press's own release.
+    pub(crate) fn sent(mut self) -> u64 {
         let mut presses = presses();
-        if let Some(state) = presses.get_mut(&(self.key, self.code)) {
-            state.unsent = state.unsent.saturating_sub(1);
-        }
+        let state = presses.entry((self.key, self.code)).or_default();
+        state.unsent = state.unsent.saturating_sub(1);
+        state.generation += 1;
+        let generation = state.generation;
         if let Some(held) = xtest_held(self.key, self.code) {
             note(Backend::Xtest, true, &[held]);
         }
         self.settled = true;
+        generation
     }
 }
 
@@ -514,7 +513,6 @@ pub(crate) fn begin_xtest_press(key: bool, code: u8) -> PendingPress {
     PendingPress {
         key,
         code,
-        generation: state.generation,
         settled: false,
     }
 }
@@ -888,17 +886,14 @@ mod system_releaser_tests {
         let button = release_ticket(false, 3);
         // The key is pressed again, on any route, before the round trip.
         begin_xtest_press(true, 201).sent();
-        // A call's own press is its release ticket; a later press elsewhere
-        // makes it stale, and the latest press's ticket stays current.
+        // A press's own release ticket comes from its send; a press begun or
+        // sent later elsewhere makes it stale, and the latest stays current.
         let mine = begin_xtest_press(true, 202);
-        let mine_ticket = mine.generation();
         // Another press begins (even before either press is recorded).
         let other = begin_xtest_press(true, 202);
-        mine.sent();
+        let mine_ticket = mine.sent();
         other.sent();
-        let latest = begin_xtest_press(true, 203);
-        let latest_ticket = latest.generation();
-        latest.sent();
+        let latest_ticket = begin_xtest_press(true, 203).sent();
         // A release ticket taken while a press is begun but unsent is stale:
         // that press may reach the server after the release.
         let racing = begin_xtest_press(true, 204);
@@ -931,10 +926,12 @@ mod system_releaser_tests {
         // clear the key while A may still reach the server.
         let stalled = begin_xtest_press(true, 214);
         let pressed = begin_xtest_press(true, 214);
-        let own = (true, 214, pressed.generation());
-        pressed.sent();
+        let own = (true, 214, pressed.sent());
         assert!(current_releases(&presses(), [own]).is_empty());
+        // A then goes out after B's release: still not cleared, as the
+        // server may take A's press after B's release.
         stalled.sent();
+        assert!(current_releases(&presses(), [own]).is_empty());
     }
 }
 

@@ -3661,14 +3661,13 @@ impl Delivered {
         detail: u8,
         send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
     ) -> Result<C> {
-        // The release ticket is this press's own generation, taken before the
-        // send: any press of the code begun later, from anywhere, keeps the
-        // journal entry.
+        // The press reserves its generation before the send; its release
+        // ticket is the generation after the send, so any press of the code
+        // begun or sent later, from anywhere, keeps the journal entry.
         let key = kind == KEY_PRESS_EVENT;
         let pending = held_journal::begin_xtest_press(key, detail);
-        let ticket = pending.generation();
         let sent = admitted(send)?;
-        pending.sent();
+        let ticket = pending.sent();
         self.0.push((kind + 1, detail, true, ticket));
         Ok(sent)
     }

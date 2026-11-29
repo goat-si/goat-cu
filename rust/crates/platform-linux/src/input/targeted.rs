@@ -430,7 +430,7 @@ fn note_edge(
     release: Option<crate::input::held_journal::XtestRelease>,
 ) {
     if let Some(pressed) = pressed {
-        pressed.sent();
+        let _ = pressed.sent();
     }
     if let Some(ticket) = release {
         queue_release(connection_key(conn), ticket);
