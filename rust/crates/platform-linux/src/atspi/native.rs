@@ -914,6 +914,75 @@ async fn identity_ref(
     })
 }
 
+/// Application buses whose cache must not be batched: a toolkit other than
+/// GTK, or a `GetItems` that failed. Remembered per bus so a Qt application
+/// is classified once rather than on every walk.
+fn cache_batch_refused() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    static REFUSED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    REFUSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The batched child index of a GTK application for one walk, or `None`
+/// (keep the per-node calls) for any other toolkit, a refusal, or a timeout.
+async fn gtk_child_index(
+    conn: &AccessibilityConnection,
+    app_ref: &RawObjectRef,
+) -> Option<super::cache_batch::ChildIndex> {
+    use super::cache_batch::{batching_allowed, fetch_child_index};
+    use crate::text_write_policy::Toolkit;
+    if cache_batch_refused().contains(&app_ref.name) {
+        return None;
+    }
+    // Per-property read (`CacheProperties::No`): this runs before the
+    // toolkit is known, so it must be safe for Qt5's bridge too.
+    let toolkit = async {
+        let proxy = atspi::proxy::application::ApplicationProxy::builder(conn.connection())
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .destination(app_ref.name.as_str())
+            .ok()?
+            .path(app_ref.path.as_str())
+            .ok()?
+            .build()
+            .await
+            .ok()?;
+        call(proxy.toolkit_name()).await?.ok()
+    }
+    .await;
+    let Some(toolkit) = toolkit else {
+        // Unanswered: try again on a later walk rather than refusing forever.
+        return None;
+    };
+    if !batching_allowed(Toolkit::from_toolkit_name(&toolkit)) {
+        cache_batch_refused().insert(app_ref.name.clone());
+        return None;
+    }
+    match call(fetch_child_index(conn.connection(), &app_ref.name)).await {
+        Some(Ok(index)) => {
+            dlog!(
+                "cache batch for {}: {} container(s)",
+                app_ref.name,
+                index.len()
+            );
+            Some(index)
+        }
+        Some(Err(error)) => {
+            dlog!("cache batch refused by {}: {error:#}", app_ref.name);
+            cache_batch_refused().insert(app_ref.name.clone());
+            None
+        }
+        None => {
+            dlog!(
+                "cache batch for {} timed out; walking per node",
+                app_ref.name
+            );
+            None
+        }
+    }
+}
+
 /// Read Accessible.GetChildren without deserializing the bus-name field as a
 /// `UniqueName`. WebKitGTK's embedded WebProcess exposes a well-known name
 /// containing a UUID; D-Bus can address it, but the stricter AT-SPI wrapper
@@ -1670,7 +1739,9 @@ async fn collect_visited_bounded_opts<'a>(
     max_depth: Option<usize>,
     walk_closed_menus: bool,
 ) -> Result<Option<Collected<'a>>> {
-    if still_unresponsive(pid) {
+    if still_unresponsive(pid)
+        || !hung_app_circuit().admit(pid, std::time::Instant::now(), HUNG_APP_COOLDOWN)
+    {
         return Ok(Some(unresponsive_collected()));
     }
     let ResolvedApp {
@@ -1783,6 +1854,11 @@ async fn collect_visited_bounded_opts<'a>(
     };
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
+    let child_index = if wake_finished {
+        gtk_child_index(conn, &app_ref).await
+    } else {
+        None
+    };
     if wake_finished {
         let root = match scoped_frame {
             Some(ordinal) => seeds[ordinal].clone(),
@@ -1971,11 +2047,30 @@ async fn collect_visited_bounded_opts<'a>(
         // These four are independent — issue them concurrently to cut the
         // per-node round-trip cost (large trees like Chromium's have hundreds
         // of nodes, so sequential reads dominate the walk time).
+        // A GTK application's batched cache answers the child list when it
+        // describes this node completely; otherwise ask the application.
+        let cached_children: Option<Vec<RawObjectRef>> = child_index
+            .as_ref()
+            .and_then(|index| index.children(&oref.name, &oref.path))
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| RawObjectRef {
+                        name: oref.name.clone(),
+                        path: path.clone(),
+                    })
+                    .collect()
+            });
         let (role_r, name_r, state_r, count_r) = tokio::join!(
             call(acc.get_role_name()),
             call(acc.name()),
             call(acc.get_state()),
-            call(raw_child_count(zconn, &oref)),
+            async {
+                match &cached_children {
+                    Some(children) => Some(i32::try_from(children.len()).map_err(|e| anyhow!(e))),
+                    None => call(raw_child_count(zconn, &oref)).await,
+                }
+            },
         );
         // Fetch the child list only for real containers within the cap: leaves
         // (the majority of nodes) save a round-trip, and a huge container is
@@ -1986,7 +2081,10 @@ async fn collect_visited_bounded_opts<'a>(
                 huge_containers.push((count as usize, visited.len()));
                 Some(Ok(Vec::new()))
             }
-            Some(Ok(_)) => call(raw_children(zconn, &oref)).await,
+            Some(Ok(_)) => match cached_children {
+                Some(children) => Some(Ok(children)),
+                None => call(raw_children(zconn, &oref)).await,
+            },
             // Count unavailable (older bridges, error): fall back to the
             // historical unconditional fetch.
             Some(Err(_)) => call(raw_children(zconn, &oref)).await,
@@ -2193,7 +2291,12 @@ async fn collect_visited_bounded_opts<'a>(
         // Enqueue children (fetched above) before moving `acc` into `visited`.
         // Honor max_depth: skip enqueueing descendants whose depth
         // would exceed the cap.
-        let descend = max_depth.map(|d| depth < d).unwrap_or(true);
+        let transparent = children_r.as_ref().is_some_and(|r| {
+            r.as_ref().is_ok_and(|children| {
+                transparent_web_wrapper(in_web_doc, &role_lower, &name, has_action, children.len())
+            })
+        });
+        let descend = transparent || max_depth.map(|d| depth < d).unwrap_or(true);
         // A menu that is not open (a menubar entry that is not expanded, or
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
@@ -2287,7 +2390,12 @@ async fn collect_visited_bounded_opts<'a>(
                         }
                     }
                     for c in children.into_iter().rev() {
-                        stack.push((c, depth + 1, child_in_web_doc, frame_ordinal));
+                        stack.push((
+                            c,
+                            depth + usize::from(!transparent),
+                            child_in_web_doc,
+                            frame_ordinal,
+                        ));
                     }
                 }
                 Some(Err(error)) => dlog!("  get_children failed: {error:#}"),
@@ -2359,6 +2467,11 @@ async fn collect_visited_bounded_opts<'a>(
             );
         }
         truncation = Some("huge_container");
+    }
+    if truncation == Some("app_unresponsive") {
+        hung_app_circuit().trip(pid, std::time::Instant::now());
+    } else if !visited.is_empty() {
+        hung_app_circuit().reset(pid);
     }
     let truncation = truncation.map(|reason| Truncation {
         reason,
@@ -3110,6 +3223,52 @@ fn still_unresponsive(pid: u32) -> bool {
     unresponsive_pids().lock().unwrap().contains(&pid)
 }
 
+/// How long a walk that gave up on consecutive per-call timeouts keeps later
+/// walks of the same application from paying those timeouts again.
+const HUNG_APP_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Per-application circuit for walks that gave up on consecutive timeouts.
+///
+/// Each walk bails after a few consecutive per-call timeouts, but a fresh
+/// walk used to start over and burn the same timeouts again. A tripped
+/// application is reported `app_unresponsive` at once until the cooldown
+/// passes; the first walk after that is admitted as a probe (re-arming the
+/// cooldown for concurrent walks) and closes the circuit when it completes
+/// without bailing.
+#[derive(Debug, Default)]
+struct HungAppCircuit {
+    tripped: HashMap<u32, std::time::Instant>,
+}
+
+impl HungAppCircuit {
+    fn admit(&mut self, pid: u32, now: std::time::Instant, cooldown: Duration) -> bool {
+        match self.tripped.get_mut(&pid) {
+            None => true,
+            Some(at) if now.saturating_duration_since(*at) < cooldown => false,
+            Some(at) => {
+                *at = now;
+                true
+            }
+        }
+    }
+
+    fn trip(&mut self, pid: u32, now: std::time::Instant) {
+        self.tripped.insert(pid, now);
+    }
+
+    fn reset(&mut self, pid: u32) {
+        self.tripped.remove(&pid);
+    }
+}
+
+fn hung_app_circuit() -> std::sync::MutexGuard<'static, HungAppCircuit> {
+    static CIRCUIT: OnceLock<Mutex<HungAppCircuit>> = OnceLock::new();
+    CIRCUIT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Send `pid`'s accessibility wake once per process, on its own task, and
 /// return a flag that turns true once it is answered or timed out. A walk
 /// whose budget runs out first leaves the wake in flight for the next walk
@@ -3188,6 +3347,73 @@ pub fn walk_tree_bounded(
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
     walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, OP_TIMEOUT)
+}
+
+fn transparent_web_wrapper(
+    in_web_doc: bool,
+    role: &str,
+    name: &str,
+    has_action: bool,
+    children: usize,
+) -> bool {
+    in_web_doc
+        && name.trim().is_empty()
+        && !has_action
+        && children == 1
+        && matches!(role, "section" | "panel" | "filler" | "generic" | "unknown")
+}
+
+#[cfg(test)]
+mod transparent_web_wrapper_tests {
+    use super::transparent_web_wrapper;
+    #[test]
+    fn requires_web_unnamed_actionless_single_child_generic_node() {
+        assert!(transparent_web_wrapper(true, "section", "", false, 1));
+        assert!(!transparent_web_wrapper(false, "section", "", false, 1));
+        assert!(!transparent_web_wrapper(true, "section", "name", false, 1));
+        assert!(!transparent_web_wrapper(true, "section", "", true, 1));
+        assert!(!transparent_web_wrapper(true, "section", "", false, 2));
+        assert!(!transparent_web_wrapper(true, "button", "", false, 1));
+    }
+}
+
+#[cfg(test)]
+mod hung_app_circuit_tests {
+    use super::HungAppCircuit;
+    use std::time::{Duration, Instant};
+
+    const COOLDOWN: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn tripped_app_is_refused_until_cooldown_then_probed_once() {
+        let mut circuit = HungAppCircuit::default();
+        let t0 = Instant::now();
+        assert!(circuit.admit(7, t0, COOLDOWN));
+        circuit.trip(7, t0);
+        assert!(!circuit.admit(7, t0 + Duration::from_secs(9), COOLDOWN));
+        // First walk after the cooldown is the probe; a concurrent walk
+        // right after it waits for another cooldown.
+        assert!(circuit.admit(7, t0 + COOLDOWN, COOLDOWN));
+        assert!(!circuit.admit(7, t0 + COOLDOWN + Duration::from_secs(1), COOLDOWN));
+    }
+
+    #[test]
+    fn successful_walk_closes_the_circuit() {
+        let mut circuit = HungAppCircuit::default();
+        let t0 = Instant::now();
+        circuit.trip(7, t0);
+        circuit.reset(7);
+        assert!(circuit.admit(7, t0, COOLDOWN));
+    }
+
+    #[test]
+    fn circuits_are_per_application() {
+        let mut circuit = HungAppCircuit::default();
+        let t0 = Instant::now();
+        circuit.trip(7, t0);
+        assert!(circuit.admit(8, t0, COOLDOWN));
+        assert!(!circuit.admit(7, t0, COOLDOWN));
+    }
 }
 
 pub(super) fn walk_tree_bounded_with_timeout(
@@ -3777,14 +4003,7 @@ async fn editable_toolkit(acc: &AccessibleProxy<'_>) -> crate::text_write_policy
     let Some(Ok(name)) = call(proxy.toolkit_name()).await else {
         return Toolkit::Unknown;
     };
-    let name = name.trim().to_ascii_lowercase();
-    if name.starts_with("gtk") {
-        Toolkit::Gtk
-    } else if name.starts_with("qt") {
-        Toolkit::Qt
-    } else {
-        Toolkit::Unknown
-    }
+    Toolkit::from_toolkit_name(&name)
 }
 
 #[derive(Debug)]

@@ -88,17 +88,25 @@ fn skip_not_applicable(name: &str) -> CheckEntry {
     CheckEntry::skip(name.to_owned(), "not applicable on Linux".to_owned())
 }
 
+/// Pass entry for a reachable AT-SPI bus, noting when toolkit bridges are off.
+fn a11y_reachable_entry(preflight: &A11yPreflight, message: &str) -> CheckEntry {
+    match preflight.hint() {
+        Some(hint) => CheckEntry::pass(NAME_AX_CAPABILITY, format!("{message} {hint}")),
+        None => CheckEntry::pass(NAME_AX_CAPABILITY, message),
+    }
+}
+
 async fn check_ax_capability() -> CheckEntry {
     // Native Wayland: AT-SPI lives entirely on D-Bus, so the AX prereq is
     // `org.a11y.Bus` being reachable on the session bus. Falls back to X11
     // reachability for X / XWayland sessions.
     if is_wayland_session() {
-        let bus_ok = tokio::task::spawn_blocking(probe_a11y_bus)
+        let preflight = tokio::task::spawn_blocking(probe_a11y_preflight)
             .await
-            .unwrap_or(false);
-        if bus_ok {
-            return CheckEntry::pass(
-                NAME_AX_CAPABILITY,
+            .unwrap_or_default();
+        if preflight.reachable() {
+            return a11y_reachable_entry(
+                &preflight,
                 "Wayland session: org.a11y.Bus reachable on the session bus; \
                  AT-SPI inspection will work.",
             );
@@ -107,7 +115,7 @@ async fn check_ax_capability() -> CheckEntry {
             NAME_AX_CAPABILITY,
             "Wayland session: org.a11y.Bus is not reachable on the session bus; \
              AT-SPI inspection will fail.",
-            START_ATSPI_BUS_HINT,
+            preflight.hint().unwrap_or(START_ATSPI_BUS_HINT),
         );
     }
     // Mirror the existing `check_permissions` Linux probe: X11
@@ -121,21 +129,18 @@ async fn check_ax_capability() -> CheckEntry {
         // org.a11y.Bus on the session bus. Probe it so we don't claim AX works
         // when the tree would come back empty — the DBUS_SESSION_BUS_ADDRESS-
         // unset / a11y-bridge-off case the daemon now auto-recovers at startup.
-        let a11y_ok = tokio::task::spawn_blocking(probe_a11y_bus)
+        let preflight = tokio::task::spawn_blocking(probe_a11y_preflight)
             .await
-            .unwrap_or(false);
-        if a11y_ok {
-            return CheckEntry::pass(
-                NAME_AX_CAPABILITY,
+            .unwrap_or_default();
+        if preflight.reachable() {
+            return a11y_reachable_entry(
+                &preflight,
                 "X11 reachable and org.a11y.Bus is on the session bus; \
                  AT-SPI inspection + XSendEvent input will work.",
             );
         }
-        let hint = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
-            "DBUS_SESSION_BUS_ADDRESS is set but org.a11y.Bus has no owner — enable \
-             accessibility (`gsettings set org.gnome.desktop.interface \
-             toolkit-accessibility true`) and/or start the AT-SPI bus \
-             (`/usr/libexec/at-spi-bus-launcher`)."
+        let hint = if preflight.session_bus {
+            preflight.hint().unwrap_or(START_ATSPI_BUS_HINT)
         } else {
             "DBUS_SESSION_BUS_ADDRESS is unset and none was auto-discovered, so there \
              is no session bus to reach AT-SPI on — start the daemon inside the desktop \
@@ -558,43 +563,137 @@ fn probe_x11_connect() -> bool {
 pub(crate) const START_ATSPI_BUS_HINT: &str = "Start the AT-SPI bus \
     (`/usr/libexec/at-spi-bus-launcher`) or enable accessibility in your desktop's settings.";
 
-/// Probe whether `org.a11y.Bus` is reachable on the session bus — the
-/// canonical AT-SPI prerequisite on Wayland, where there is no X server to
-/// stand in. Returns false on any error (no session bus, no a11y service,
-/// timeout, etc.) so the doctor message stays simple.
+/// What the accessibility preflight observed on the session bus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct A11yPreflight {
+    /// A session bus connection opened.
+    pub session_bus: bool,
+    /// Reply of `org.a11y.Bus.GetAddress`, empty replies dropped.
+    pub bus_address: Option<String>,
+    /// `org.a11y.Status.IsEnabled` (the desktop's toolkit-accessibility
+    /// switch), when the status interface answered.
+    pub toolkit_accessibility: Option<bool>,
+    /// `ACCESSIBILITY_ENABLED=1` in this process's environment, which apps
+    /// launched from it inherit to load their bridge regardless of the switch.
+    pub accessibility_enabled_env: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A11yVerdict {
+    Ready,
+    /// The bus answers, but toolkit accessibility is off and the environment
+    /// does not force it, so apps started earlier may expose no tree.
+    ReadyBridgesOff,
+    NoSessionBus,
+    BusUnreachable,
+}
+
+impl A11yPreflight {
+    pub(crate) fn reachable(&self) -> bool {
+        self.bus_address.is_some()
+    }
+
+    pub(crate) fn verdict(&self) -> A11yVerdict {
+        if !self.session_bus {
+            A11yVerdict::NoSessionBus
+        } else if !self.reachable() {
+            A11yVerdict::BusUnreachable
+        } else if self.toolkit_accessibility == Some(false) && !self.accessibility_enabled_env {
+            A11yVerdict::ReadyBridgesOff
+        } else {
+            A11yVerdict::Ready
+        }
+    }
+
+    /// Advice for the verdict, or `None` when nothing needs doing.
+    pub(crate) fn hint(&self) -> Option<&'static str> {
+        match self.verdict() {
+            A11yVerdict::Ready => None,
+            A11yVerdict::ReadyBridgesOff => Some(
+                "The AT-SPI bus answers but toolkit accessibility is off: apps started \
+                 before it was enabled may expose no tree. Enable it (`gsettings set \
+                 org.gnome.desktop.interface toolkit-accessibility true`) or relaunch \
+                 the app with ACCESSIBILITY_ENABLED=1.",
+            ),
+            A11yVerdict::NoSessionBus => Some(
+                "No session bus was reachable, so AT-SPI trees will be empty. Start the \
+                 daemon inside the desktop session.",
+            ),
+            A11yVerdict::BusUnreachable => Some(
+                "org.a11y.Bus did not return an address, even with D-Bus activation. \
+                 Enable accessibility (`gsettings set org.gnome.desktop.interface \
+                 toolkit-accessibility true`) or start the AT-SPI bus \
+                 (`/usr/libexec/at-spi-bus-launcher`).",
+            ),
+        }
+    }
+}
+
+/// Bound on each preflight bus call; activation of a cold launcher is fast.
 #[cfg(target_os = "linux")]
-pub(crate) fn probe_a11y_bus() -> bool {
+const A11Y_PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Probe the session's accessibility bus. Calls `org.a11y.Bus.GetAddress`
+/// rather than checking for an owner of the name: a cold session has an
+/// activatable launcher with no owner yet, and the call is what starts it.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_a11y_preflight() -> A11yPreflight {
     use atspi::zbus;
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let mut facts = A11yPreflight {
+        accessibility_enabled_env: std::env::var("ACCESSIBILITY_ENABLED").as_deref() == Ok("1"),
+        ..Default::default()
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(_) => return false,
+    else {
+        return facts;
     };
     rt.block_on(async {
-        let bus = match zbus::Connection::session().await {
-            Ok(b) => b,
-            Err(_) => return false,
+        let Ok(Ok(bus)) =
+            tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, zbus::Connection::session()).await
+        else {
+            return;
         };
-        let proxy = match zbus::fdo::DBusProxy::new(&bus).await {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        // `name_has_owner` is the cheap direct existence check — avoids
-        // pulling the entire session-bus name registry just to look up one
-        // entry. Matches the pattern in `wayland::portal_screenshot::probe_portal`.
-        let bus_name = match "org.a11y.Bus".try_into() {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        proxy.name_has_owner(bus_name).await.unwrap_or(false)
-    })
+        facts.session_bus = true;
+        let address = tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
+            let reply = bus
+                .call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.a11y.Bus"),
+                    "GetAddress",
+                    &(),
+                )
+                .await
+                .ok()?;
+            reply.body().deserialize::<String>().ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        facts.bus_address = address.filter(|address| !address.trim().is_empty());
+        facts.toolkit_accessibility = tokio::time::timeout(A11Y_PREFLIGHT_TIMEOUT, async {
+            let status = zbus::Proxy::new(&bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status")
+                .await
+                .ok()?;
+            status.get_property::<bool>("IsEnabled").await.ok()
+        })
+        .await
+        .ok()
+        .flatten();
+    });
+    facts
 }
 
 #[cfg(not(target_os = "linux"))]
+pub(crate) fn probe_a11y_preflight() -> A11yPreflight {
+    A11yPreflight::default()
+}
+
+/// Whether the AT-SPI bus is reachable (see [`probe_a11y_preflight`]).
 pub(crate) fn probe_a11y_bus() -> bool {
-    false
+    probe_a11y_preflight().reachable()
 }
 
 /// True when the Wayland backend is opted in and a Wayland session is
@@ -777,6 +876,75 @@ fn arch_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preflight(
+        session_bus: bool,
+        address: Option<&str>,
+        toolkit: Option<bool>,
+        env: bool,
+    ) -> A11yPreflight {
+        A11yPreflight {
+            session_bus,
+            bus_address: address.map(str::to_owned),
+            toolkit_accessibility: toolkit,
+            accessibility_enabled_env: env,
+        }
+    }
+
+    #[test]
+    fn activated_bus_counts_as_reachable_without_a_prior_owner() {
+        // A cold session: GetAddress activated the launcher and answered.
+        let facts = preflight(
+            true,
+            Some("unix:path=/run/user/1000/at-spi/bus"),
+            Some(true),
+            false,
+        );
+        assert!(facts.reachable());
+        assert_eq!(facts.verdict(), A11yVerdict::Ready);
+        assert_eq!(facts.hint(), None);
+    }
+
+    #[test]
+    fn missing_session_bus_is_reported_before_the_a11y_bus() {
+        let facts = preflight(false, None, None, true);
+        assert_eq!(facts.verdict(), A11yVerdict::NoSessionBus);
+        assert!(facts.hint().unwrap().contains("session bus"));
+    }
+
+    #[test]
+    fn unanswered_get_address_is_unreachable() {
+        let facts = preflight(true, None, None, false);
+        assert!(!facts.reachable());
+        assert_eq!(facts.verdict(), A11yVerdict::BusUnreachable);
+        assert!(facts.hint().unwrap().contains("at-spi-bus-launcher"));
+    }
+
+    #[test]
+    fn toolkit_accessibility_off_warns_unless_the_environment_forces_bridges() {
+        let off = preflight(true, Some("unix:abstract=a11y"), Some(false), false);
+        assert!(off.reachable());
+        assert_eq!(off.verdict(), A11yVerdict::ReadyBridgesOff);
+        assert!(off.hint().unwrap().contains("ACCESSIBILITY_ENABLED=1"));
+
+        let forced = preflight(true, Some("unix:abstract=a11y"), Some(false), true);
+        assert_eq!(forced.verdict(), A11yVerdict::Ready);
+        // Status interface absent: no evidence the switch is off.
+        let unknown = preflight(true, Some("unix:abstract=a11y"), None, false);
+        assert_eq!(unknown.verdict(), A11yVerdict::Ready);
+    }
+
+    #[test]
+    fn reachable_entry_appends_the_bridge_hint() {
+        let entry =
+            a11y_reachable_entry(&preflight(true, Some("unix:x"), Some(false), false), "up.");
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["status"], "pass");
+        assert!(json["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("up. The AT-SPI bus answers"));
+    }
     use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
     use cua_driver_core::tool::Tool;
     use std::sync::Arc;

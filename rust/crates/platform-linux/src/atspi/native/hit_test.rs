@@ -68,6 +68,53 @@ fn is_row_container_role(role_lower: &str) -> bool {
 /// Children a redirect lookup reads from one container at most.
 const REDIRECT_CHILDREN_CAP: usize = 512;
 
+/// Smallest visible span (px) worth pressing; a sliver at the viewport edge
+/// is too easy to miss by a rounding pixel.
+const MIN_VISIBLE_SPAN: i32 = 2;
+
+/// Press point for an item of a table-like container: the centre of the part
+/// of `item` inside `viewport` (both `(x, y, width, height)` in screen
+/// pixels). Rows of a large, scrolled table report their full extents, so the
+/// raw centre of a wide or partly scrolled-out row can sit outside the visible
+/// viewport and land on another control. `None` when the item is not visible
+/// in the viewport; an unknown viewport keeps the item's own centre.
+fn visible_press_point(
+    item: (i32, i32, i32, i32),
+    viewport: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    if item.2 <= 0 || item.3 <= 0 {
+        return None;
+    }
+    let (x, y, w, h) = match viewport {
+        None => item,
+        Some(view) => {
+            let left = item.0.max(view.0);
+            let top = item.1.max(view.1);
+            let right = item
+                .0
+                .saturating_add(item.2)
+                .min(view.0.saturating_add(view.2));
+            let bottom = item
+                .1
+                .saturating_add(item.3)
+                .min(view.1.saturating_add(view.3));
+            (left, top, right - left, bottom - top)
+        }
+    };
+    (w >= MIN_VISIBLE_SPAN && h >= MIN_VISIBLE_SPAN).then(|| (x + w / 2, y + h / 2))
+}
+
+/// Trusted screen extents of `acc`, when it has a Component.
+async fn trusted_screen_extents(
+    acc: &AccessibleProxy<'_>,
+    display: Option<(u32, u32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let proxies = call(acc.proxies()).await?.ok()?;
+    let component = call(proxies.component()).await?.ok()?;
+    let raw = call(component.get_extents(CoordType::Screen)).await?.ok()?;
+    screen_extents_trusted(raw, display).then_some(raw)
+}
+
 async fn describe_node(node: &HitNode<'_>) -> PointOwner {
     let role = call(node.acc.get_role_name())
         .await
@@ -99,6 +146,7 @@ async fn same_named_item_on_chain(
         if !is_row_container_role(&role.trim().to_ascii_lowercase()) {
             continue;
         }
+        let viewport = trusted_screen_extents(&node.acc, display).await;
         let Some(Ok(children)) = call(raw_children(conn.connection(), &node.oref)).await else {
             continue;
         };
@@ -118,19 +166,12 @@ async fn same_named_item_on_chain(
             if !is_selectable_item_role(&child_role) {
                 continue;
             }
-            let Some(Ok(proxies)) = call(acc.proxies()).await else {
+            let Some(raw) = trusted_screen_extents(&acc, display).await else {
                 continue;
             };
-            let Some(Ok(component)) = call(proxies.component()).await else {
+            let Some(centre) = visible_press_point(raw, viewport) else {
                 continue;
             };
-            let Some(Ok(raw)) = call(component.get_extents(CoordType::Screen)).await else {
-                continue;
-            };
-            if !screen_extents_trusted(raw, display) || raw.2 <= 0 || raw.3 <= 0 {
-                continue;
-            }
-            let centre = (raw.0 + raw.2 / 2, raw.1 + raw.3 / 2);
             return Some((
                 PointOwner {
                     object_ref: ObjectRef {
@@ -370,6 +411,46 @@ mod tests {
         assert!(is_row_container_role("list"));
         assert!(!is_row_container_role("panel"));
         assert!(!is_row_container_role("menu"));
+    }
+
+    #[test]
+    fn fully_visible_item_is_pressed_at_its_centre() {
+        let view = Some((0, 0, 800, 600));
+        assert_eq!(
+            visible_press_point((100, 100, 200, 20), view),
+            Some((200, 110))
+        );
+        assert_eq!(
+            visible_press_point((100, 100, 200, 20), None),
+            Some((200, 110))
+        );
+    }
+
+    #[test]
+    fn row_wider_than_the_viewport_is_pressed_inside_it() {
+        // A 3000 px row in a 600 px wide table: the raw centre (1500) is off
+        // to the right of the viewport.
+        assert_eq!(
+            visible_press_point((0, 300, 3000, 20), Some((0, 0, 600, 600))),
+            Some((300, 310))
+        );
+    }
+
+    #[test]
+    fn row_scrolled_past_a_corner_is_pressed_in_the_visible_corner() {
+        // Row hangs off the bottom-right corner of the viewport.
+        assert_eq!(
+            visible_press_point((500, 580, 400, 40), Some((0, 0, 600, 600))),
+            Some((550, 590))
+        );
+    }
+
+    #[test]
+    fn row_outside_or_at_a_sliver_of_the_viewport_is_not_pressed() {
+        let view = Some((0, 0, 600, 600));
+        assert_eq!(visible_press_point((0, 700, 600, 20), view), None);
+        assert_eq!(visible_press_point((0, 599, 600, 20), view), None);
+        assert_eq!(visible_press_point((0, 0, 0, 20), view), None);
     }
 
     #[test]

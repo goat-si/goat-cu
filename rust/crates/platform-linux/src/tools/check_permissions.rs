@@ -39,25 +39,32 @@ impl Tool for CheckPermissionsTool {
         // /run/user heuristic false-passed exactly the headless/container case
         // (/run/user exists, but no a11y bus → empty trees). Probe for real.
         let dbus_address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-        let atspi_ok = tokio::task::spawn_blocking(crate::health_report::probe_a11y_bus)
+        let preflight = tokio::task::spawn_blocking(crate::health_report::probe_a11y_preflight)
             .await
-            .unwrap_or(false);
+            .unwrap_or_default();
+        let atspi_ok = preflight.reachable();
 
         let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
         let atspi_status = if atspi_ok {
-            match &dbus_address {
+            let status = match &dbus_address {
                 Some(a) => format!("✅ org.a11y.Bus reachable (DBUS_SESSION_BUS_ADDRESS={a})"),
                 None => "✅ org.a11y.Bus reachable".to_string(),
+            };
+            match preflight.hint() {
+                Some(hint) => format!("{status}\n⚠️  {hint}"),
+                None => status,
             }
-        } else if dbus_address.is_none() {
+        } else if !preflight.session_bus && dbus_address.is_none() {
             "❌ no session bus (DBUS_SESSION_BUS_ADDRESS unset and none auto-discovered) — \
              AT-SPI trees will be empty; start the daemon inside the desktop session"
                 .to_string()
         } else {
-            "❌ session bus present but org.a11y.Bus has no owner — enable accessibility \
-             (gsettings set org.gnome.desktop.interface toolkit-accessibility true) / \
-             start at-spi-bus-launcher"
-                .to_string()
+            format!(
+                "❌ {}",
+                preflight
+                    .hint()
+                    .unwrap_or(crate::health_report::START_ATSPI_BUS_HINT)
+            )
         };
         let status_text = format!(
             "X11 display: {}\nWayland: {}\nAT-SPI (D-Bus): {}\nXSendEvent injection: {}",
@@ -75,7 +82,16 @@ impl Tool for CheckPermissionsTool {
             atspi_status,
             if x11_ok { "✅ available" } else { "❌ requires X11" }
         );
-        ToolResult::text(status_text)
-            .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::wayland::wayland_enabled(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
+        ToolResult::text(status_text).with_structured(json!({
+            "x11": x11_ok,
+            "wayland": wayland_display.is_some(),
+            "wayland_enabled": crate::wayland::wayland_enabled(),
+            "atspi": atspi_ok,
+            "atspi_bus_address": preflight.bus_address,
+            "toolkit_accessibility": preflight.toolkit_accessibility,
+            "accessibility_enabled_env": preflight.accessibility_enabled_env,
+            "dbus_session_bus_address": dbus_address,
+            "xsend_event": x11_ok
+        }))
     }
 }
