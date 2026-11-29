@@ -556,6 +556,27 @@ pub(crate) unsafe fn send_input(
     })
 }
 
+/// `SendInput` for short self-contained taps that are released before this
+/// returns, such as the input health probe: recorded as the Driver's own
+/// input, but never written to the held-input journal.
+///
+/// # Safety
+///
+/// The same as `SendInput`.
+#[cfg(target_os = "windows")]
+pub(crate) unsafe fn send_input_unjournaled(
+    events: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    if !super::escape_abort::allows_batch(events) {
+        return 0;
+    }
+    record_own_input(|| {
+        let sent = SendInput(events, std::mem::size_of::<INPUT>() as i32);
+        (sent, sent > 0)
+    })
+}
+
 /// Pure preflight evaluation for a Windows foreground delivery request.
 pub fn gate_foreground_physical_idle_with_sample(
     hwnd: u64,

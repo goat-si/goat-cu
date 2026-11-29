@@ -166,6 +166,51 @@ pub(crate) trait SweepEnvironment {
     fn idle_ms(&self) -> Option<u64>;
     fn release(&mut self, input: HeldInput) -> bool;
 }
+
+/// How long a journal whose name names no owner may stay unreadable before
+/// it is set aside. A live writer replaces its file atomically, so a file
+/// this old is not one being written.
+const UNOWNED_CORRUPT_GRACE: Duration = Duration::from_secs(60);
+
+/// The owner a journal's file name records: `held-<pid>-<start>.json`, where
+/// a start of 0 means the start time was unknown.
+fn owner_from_name(name: &str) -> Option<Owner> {
+    let stem = name.strip_prefix("held-")?.strip_suffix(".json")?;
+    let (pid, start) = stem.split_once('-')?;
+    let pid = pid.parse().ok()?;
+    let start: u64 = start.parse().ok()?;
+    Some(Owner {
+        pid,
+        start_time: (start != 0).then_some(start),
+    })
+}
+
+/// Whether an unreadable journal can be set aside: its owner is gone, or no
+/// owner can be read from its name and it has not changed for the grace
+/// period. A live or unknown owner may still hold any input, so its file
+/// keeps blocking the sweep.
+fn corrupt_is_abandoned(
+    name: &str,
+    modified_age: Option<Duration>,
+    env: &impl SweepEnvironment,
+) -> bool {
+    match owner_from_name(name) {
+        Some(owner) => !env.alive(owner),
+        None => modified_age.is_some_and(|age| age >= UNOWNED_CORRUPT_GRACE),
+    }
+}
+
+/// Move an unreadable journal out of the sweep, keeping it for inspection.
+fn quarantine(path: &Path) -> io::Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut aside = path.as_os_str().to_os_string();
+    aside.push(format!(".corrupt-{stamp}"));
+    fs::rename(path, aside)
+}
+
 pub(crate) fn sweep_orphans(
     dir: &Path,
     env: &mut impl SweepEnvironment,
@@ -186,8 +231,16 @@ pub(crate) fn sweep_orphans(
         {
             Ok(record) => records.push((path, record)),
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "unreadable held input journal");
-                outcome.unreadable += 1;
+                let age = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok());
+                if corrupt_is_abandoned(&name, age, env) && quarantine(&path).is_ok() {
+                    tracing::warn!(%error, path = %path.display(), "set aside an abandoned unreadable held input journal");
+                } else {
+                    tracing::warn!(%error, path = %path.display(), "unreadable held input journal");
+                    outcome.unreadable += 1;
+                }
             }
         }
     }
@@ -654,6 +707,103 @@ mod tests {
         assert_eq!(result.unreadable, 1);
         assert!(env.released.is_empty());
         assert!(corrupt.exists());
+    }
+    fn quarantined(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".corrupt-"))
+            .collect()
+    }
+    #[test]
+    fn a_dead_owners_unreadable_journal_is_set_aside_and_the_sweep_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        journal(dir.path(), 4, Some(1), &[key(1)]);
+        // Pid 1 with a known start time is dead in the fake environment.
+        let corrupt = dir.path().join("held-1-7.json");
+        fs::write(&corrupt, b"{truncated").unwrap();
+        let mut env = Fake {
+            idle: vec![Some(9000)],
+            calls: 0,
+            released: vec![],
+            fail: None,
+        };
+        let result = sweep_orphans(dir.path(), &mut env).unwrap();
+        assert_eq!(
+            result,
+            SweepOutcome {
+                released: 1,
+                pending: 0,
+                unreadable: 0
+            }
+        );
+        assert_eq!(env.released, [key(1)]);
+        assert!(!corrupt.exists());
+        let aside = quarantined(dir.path());
+        assert_eq!(aside.len(), 1);
+        assert!(aside[0].starts_with("held-1-7.json.corrupt-"));
+        // The next sweep has nothing left to block it.
+        let again = sweep_orphans(dir.path(), &mut env).unwrap();
+        assert_eq!(again, SweepOutcome::default());
+    }
+    #[test]
+    fn a_live_or_unknown_owners_unreadable_journal_still_blocks() {
+        for name in ["held-2-7.json", "held-9-0.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let corrupt = dir.path().join(name);
+            fs::write(&corrupt, b"bad").unwrap();
+            let mut env = Fake {
+                idle: vec![Some(9000)],
+                calls: 0,
+                released: vec![],
+                fail: None,
+            };
+            let result = sweep_orphans(dir.path(), &mut env).unwrap();
+            assert_eq!(result.unreadable, 1, "{name}");
+            assert!(corrupt.exists(), "{name}");
+            assert!(quarantined(dir.path()).is_empty(), "{name}");
+        }
+    }
+    #[test]
+    fn an_unowned_unreadable_journal_is_set_aside_after_the_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("held-bad.json");
+        fs::write(&corrupt, b"bad").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&corrupt)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        let mut env = Fake {
+            idle: vec![Some(9000)],
+            calls: 0,
+            released: vec![],
+            fail: None,
+        };
+        let result = sweep_orphans(dir.path(), &mut env).unwrap();
+        assert_eq!(result, SweepOutcome::default());
+        assert!(!corrupt.exists());
+        assert_eq!(quarantined(dir.path()).len(), 1);
+    }
+    #[test]
+    fn owners_are_read_from_journal_names() {
+        assert_eq!(
+            owner_from_name("held-12-34.json"),
+            Some(Owner {
+                pid: 12,
+                start_time: Some(34)
+            })
+        );
+        assert_eq!(
+            owner_from_name("held-12-0.json"),
+            Some(Owner {
+                pid: 12,
+                start_time: None
+            })
+        );
+        assert_eq!(owner_from_name("held-bad.json"), None);
+        assert_eq!(owner_from_name("held-1-2-3.json"), None);
     }
     #[test]
     fn retries_are_rate_limited() {

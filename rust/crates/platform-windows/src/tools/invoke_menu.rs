@@ -123,6 +123,7 @@ impl Tool for InvokeMenuTool {
             GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
         };
 
+        let preflight_args = args.clone();
         let input: InvokeMenuInput = match parse_typed_input("invoke_menu", args) {
             Ok(input) => input,
             Err(result) => return result,
@@ -140,6 +141,13 @@ impl Tool for InvokeMenuTool {
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
         if owner_pid != input.pid {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+        }
+        if let Err(refusal) = crate::input_preflight::check(
+            &preflight_args,
+            hwnd_value,
+            &crate::save_panel::DialogInput::Generic,
+        ) {
+            return refusal;
         }
 
         let outcome = tokio::task::spawn_blocking(move || {

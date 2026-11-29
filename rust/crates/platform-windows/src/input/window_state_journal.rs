@@ -149,6 +149,17 @@ pub(crate) fn restore_owned(hwnd: HWND) -> Result<(), String> {
     })
 }
 
+/// Whether this process's journal holds an entry for `hwnd`.
+#[cfg(test)]
+pub(crate) fn is_journaled(hwnd: HWND) -> bool {
+    own().is_ok_and(|(_, journal)| {
+        journal
+            .entries
+            .iter()
+            .any(|e| e.hwnd == hwnd.0 as usize as u64)
+    })
+}
+
 // Unknown owner state is retained: access denial is not proof of death.
 fn owner_dead(journal: &Journal) -> bool {
     if let Some(start) = crate::process_instance::instance_start_time(journal.owner_pid) {

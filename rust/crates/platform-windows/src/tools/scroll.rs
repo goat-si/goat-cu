@@ -99,6 +99,13 @@ impl Tool for ScrollTool {
             };
             let ticks = sign * amount as i32;
             let dir_disp = direction.as_str();
+            if let Err(refusal) = crate::input_preflight::check(
+                &args,
+                crate::input_preflight::desktop_target(Some((sx, sy))),
+                &crate::save_panel::DialogInput::Generic,
+            ) {
+                return refusal;
+            }
             if let Some(result) = crate::input::swallow_probe::refusal_if_swallowed(
                 crate::input::swallow_probe::Action::Scroll,
             )
@@ -168,6 +175,12 @@ impl Tool for ScrollTool {
                 }
             }
         };
+
+        if let Err(refusal) =
+            crate::input_preflight::check(&args, hwnd, &crate::save_panel::DialogInput::Generic)
+        {
+            return refusal;
+        }
 
         // WebView2/Tauri hosts can expose the indexed scroll container through
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the

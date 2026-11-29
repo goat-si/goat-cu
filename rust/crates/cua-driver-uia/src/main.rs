@@ -482,19 +482,23 @@ async fn async_main(
     // Hold the descriptor for the worker lifetime. Windows reclaims it at
     // process exit; every pipe instance receives the same current-user ACL.
     let security_attributes = &pipe_security.0 as *const _ as *mut std::ffi::c_void;
+    let create = |first: bool| unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .create_with_security_attributes_raw(pipe_path, security_attributes)
+            .map_err(|e| anyhow::anyhow!("create named pipe {pipe_path}: {e}"))
+    };
 
+    // The first instance must create the pipe: if another process already
+    // holds this name, creation fails instead of joining its pipe. Each later
+    // instance is created while the previous one is still open, so the name
+    // is never free for another process to take.
+    let mut next = create(true)?;
     loop {
-        let server = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(false)
-                .create_with_security_attributes_raw(pipe_path, security_attributes)
-                .map_err(|e| anyhow::anyhow!("create named pipe {pipe_path}: {e}"))?
-        };
-
-        server
-            .connect()
+        next.connect()
             .await
             .map_err(|e| anyhow::anyhow!("named pipe connect: {e}"))?;
+        let server = std::mem::replace(&mut next, create(false)?);
 
         let client_proof =
             unsafe { named_pipe_client_proof(server.as_raw_handle().cast::<std::ffi::c_void>()) };

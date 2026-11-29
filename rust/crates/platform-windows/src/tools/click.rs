@@ -383,7 +383,6 @@ pub(crate) async fn basis_click(state: &ToolState, tool: &str, args: &Value) -> 
         hwnd,
         &crate::save_panel::DialogInput::Click {
             screen_point: Some((sx32, sy32)),
-            automation_id: None,
             double: count >= 2,
         },
     ) {
@@ -664,7 +663,6 @@ impl Tool for ClickTool {
                 hwnd_u,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some((sx, sy)),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {
@@ -854,18 +852,18 @@ impl Tool for ClickTool {
             None
         };
 
-        // Arm this only after capture admission so stale or mismatched IDs have
-        // no native side effect before the click is refused.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => {
-                match crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(
-                    h as *mut _,
-                )) {
-                    Ok(guard) => Some(guard),
-                    Err(error) => return ToolResult::error(error.to_string()),
-                }
+        // The no-activate guard changes the target's window style, so each
+        // branch arms it only after capture admission and its full input
+        // preflight: a refused click leaves the window untouched.
+        let arm_noact = || -> Result<Option<crate::input::NoActivateGuard>, ToolResult> {
+            match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+                (true, Some(h)) => crate::input::NoActivateGuard::arm(
+                    windows::Win32::Foundation::HWND(h as *mut _),
+                )
+                .map(Some)
+                .map_err(|error| ToolResult::error(error.to_string())),
+                _ => Ok(None),
             }
-            _ => None,
         };
 
         if let Some(idx) = elem_idx {
@@ -877,12 +875,15 @@ impl Tool for ClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: admitted.as_ref().map(|element| element.center),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {
                 return refusal;
             }
+            let _noact = match arm_noact() {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
             // For MSAA elements, route by role:
             //   - `action:"expand"` on BUTTONDROPDOWN → SendInput at the
@@ -1550,12 +1551,15 @@ impl Tool for ClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some((sx_i, sy_i)),
-                    automation_id: None,
                     double: count >= 2,
                 },
             ) {
                 return refusal;
             }
+            let _noact = match arm_noact() {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx, sy).await;
             crate::overlay::send_command(

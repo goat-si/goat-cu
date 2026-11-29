@@ -54,6 +54,8 @@ mod list_windows;
 mod move_cursor;
 #[cfg(target_os = "windows")]
 pub(crate) mod page;
+#[cfg(all(test, target_os = "windows"))]
+mod preflight_tests;
 #[cfg(target_os = "windows")]
 mod press_key;
 #[cfg(target_os = "windows")]

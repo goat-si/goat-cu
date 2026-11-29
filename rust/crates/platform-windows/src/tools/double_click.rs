@@ -145,7 +145,6 @@ impl Tool for DoubleClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some(recorded_center),
-                    automation_id: None,
                     double: true,
                 },
             ) {
@@ -335,7 +334,6 @@ impl Tool for DoubleClickTool {
                 hwnd,
                 &crate::save_panel::DialogInput::Click {
                     screen_point: Some((sx_i, sy_i)),
-                    automation_id: None,
                     double: true,
                 },
             ) {

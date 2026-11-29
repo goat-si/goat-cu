@@ -12,7 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_F1};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 static NEXT_CLASS: AtomicUsize = AtomicUsize::new(0);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const BARRIER: u32 = WM_APP + 1;
@@ -55,10 +55,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-struct Fixture {
-    hwnd: usize,
+pub(crate) struct Fixture {
+    pub(crate) hwnd: usize,
     button: usize,
-    edit: usize,
+    pub(crate) edit: usize,
     events: mpsc::Receiver<Event>,
     stopped: mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
@@ -66,7 +66,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (events_tx, events) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();
         let (stopped_tx, stopped) = mpsc::channel();
@@ -89,7 +89,8 @@ impl Fixture {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class.lpszClassName,
-                w!(""),
+                // Titled: window lookups by pid list only titled windows.
+                w!("Input fixture"),
                 WS_OVERLAPPEDWINDOW,
                 // On screen: the shell treats a window parked at -32000 like a
                 // minimized one and may not place it on the current desktop.
@@ -193,7 +194,26 @@ impl Fixture {
         }
     }
 
-    fn expect(&mut self, expected: &[Event]) {
+    /// The edit box's current text.
+    pub(crate) fn edit_text(&self) -> String {
+        let mut text = [0u16; 256];
+        let mut result = 0usize;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                HWND(self.edit as *mut _),
+                WM_GETTEXT,
+                WPARAM(text.len()),
+                LPARAM(text.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                2000,
+                Some(&mut result),
+            )
+        };
+        assert_ne!(ok.0, 0, "read edit text");
+        String::from_utf16_lossy(&text[..result])
+    }
+
+    pub(crate) fn expect(&mut self, expected: &[Event]) {
         unsafe {
             PostMessageW(Some(self.hwnd()), BARRIER, WPARAM(0), LPARAM(0)).expect("post barrier")
         };
@@ -319,7 +339,7 @@ fn on_current_desktop_within(hwnd: HWND, timeout: Duration) -> bool {
     }
 }
 
-fn input_desktop_unavailable() -> Option<String> {
+pub(crate) fn input_desktop_unavailable() -> Option<String> {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,

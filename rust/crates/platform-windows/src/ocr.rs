@@ -299,25 +299,71 @@ pub struct OcrLocateResult {
     pub capture_height: u32,
 }
 
+/// How a thread came to be in a COM apartment that can run the recognizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Apartment {
+    /// `CoInitializeEx` succeeded (`S_OK`, or `S_FALSE` when the thread
+    /// was already in the multithreaded apartment): each success takes a
+    /// reference that a matching `CoUninitialize` releases.
+    Joined,
+    /// The thread is already in a single-threaded apartment
+    /// (`RPC_E_CHANGED_MODE`). WinRT objects work there too, and the
+    /// apartment belongs to the thread's owner, so it is left alone.
+    Existing,
+}
+
+/// `RPC_E_CHANGED_MODE`.
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+/// Interpret a `CoInitializeEx(COINIT_MULTITHREADED)` result; any other
+/// failure means COM is unusable on this thread.
+fn apartment_from(hresult: i32) -> Result<Apartment, i32> {
+    match hresult {
+        0 | 1 => Ok(Apartment::Joined),
+        RPC_E_CHANGED_MODE => Ok(Apartment::Existing),
+        other => Err(other),
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub use windows_ocr::locate_text_in_window;
 
 #[cfg(target_os = "windows")]
 mod windows_ocr {
     use super::{
-        downscale_dims, rank_ocr_matches, scale_rect_to_capture, verify_ocr_window_stability,
-        OcrLine, OcrLocateResult, OcrRect, OcrWindowFingerprint, OcrWord,
+        apartment_from, downscale_dims, rank_ocr_matches, scale_rect_to_capture,
+        verify_ocr_window_stability, Apartment, OcrLine, OcrLocateResult, OcrRect,
+        OcrWindowFingerprint, OcrWord,
     };
     use anyhow::{anyhow, bail, Context as _, Result};
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
     use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     };
+
+    /// This thread's COM apartment for the length of one recognition; a
+    /// reference this call took is released when it drops.
+    struct ApartmentGuard(Apartment);
+    impl ApartmentGuard {
+        fn enter() -> Result<Self> {
+            let hresult = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            apartment_from(hresult.0)
+                .map(Self)
+                .map_err(|code| anyhow!("COM initialization failed for OCR: 0x{:08x}", code as u32))
+        }
+    }
+    impl Drop for ApartmentGuard {
+        fn drop(&mut self) {
+            if self.0 == Apartment::Joined {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     fn window_fingerprint(hwnd: u64) -> Option<OcrWindowFingerprint> {
         let native = HWND(hwnd as usize as *mut _);
@@ -354,9 +400,9 @@ mod windows_ocr {
         if query.trim().is_empty() {
             bail!("OCR text locate needs a non-empty query");
         }
-        // WinRT activation needs an initialized apartment on this thread;
-        // joining the multithreaded apartment is a no-op when one exists.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // WinRT activation needs an initialized apartment on this thread.
+        // Declared first so every WinRT object below is released before it.
+        let _apartment = ApartmentGuard::enter()?;
 
         let before = window_fingerprint(hwnd)
             .ok_or_else(|| anyhow!("window 0x{hwnd:x} is not a live window"))?;
@@ -450,6 +496,15 @@ mod windows_ocr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_initialization_results_are_interpreted() {
+        assert_eq!(apartment_from(0), Ok(Apartment::Joined));
+        assert_eq!(apartment_from(1), Ok(Apartment::Joined));
+        assert_eq!(apartment_from(RPC_E_CHANGED_MODE), Ok(Apartment::Existing));
+        let out_of_memory = 0x8007_000E_u32 as i32;
+        assert_eq!(apartment_from(out_of_memory), Err(out_of_memory));
+    }
 
     fn word(text: &str, x: f32, y: f32, width: f32) -> OcrWord {
         OcrWord {

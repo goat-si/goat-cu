@@ -145,6 +145,12 @@ impl Tool for RightClickTool {
             }
         };
 
+        if let Err(refusal) =
+            crate::input_preflight::check(&args, hwnd, &crate::save_panel::DialogInput::Generic)
+        {
+            return refusal;
+        }
+
         if let Some(idx) = elem_idx {
             let (cx, cy) = match admitted.as_ref().map(|element| element.center) {
                 Some(v) => v,
