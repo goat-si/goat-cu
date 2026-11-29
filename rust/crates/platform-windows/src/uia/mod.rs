@@ -13,6 +13,10 @@
 //!  take >4s when reading each property individually).
 
 use crate::secure_field::{project_node_text, ProjectedNodeText, RawNodeText};
+use crate::uia_sibling_priority::{
+    child_walk_priority, element_indices_in_document_order, rebase_prewalked_anchor,
+    text_entry_prewalk_indices, SiblingBucket,
+};
 use crate::walk_completeness::{
     classify_cached_variant, collect_pattern_evidence, note_tab_plan, note_unwalked_offscreen_rows,
     record_pattern_read, CachedRead, Omission, RawCached, ReadLog, WalkState,
@@ -908,15 +912,15 @@ unsafe fn walk_list_view_level(
         }
     };
     let mut pending = children;
-    // Visit sibling controls (including editors below a list) before rows
-    // consume the remaining budget. Stable ordering within each group.
+    // Visit text entry first, then other sibling controls, then dense
+    // collections, so editors below a list are reached before rows consume
+    // the remaining budget. Stable ordering within each bucket.
     {
         let ctx = UiaReadCtx {
             log: &state.reads,
             not_supported: state.not_supported.as_ref(),
         };
-        pending
-            .sort_by_key(|child| is_uia_dense_collection(&read_cached_control_type(child, &ctx)));
+        pending.sort_by_key(|child| child_walk_priority(&read_cached_control_type(child, &ctx)));
     }
     for child in pending {
         walk_list_view_level(
@@ -1234,6 +1238,15 @@ struct DeferredUiaRow {
     chunk: DeferredChunk<UiaNode>,
 }
 
+/// Output of a child walked ahead of its document-order position, with
+/// deferred-row anchors relative to its own buffers.
+#[derive(Default)]
+struct PrewalkedChild {
+    nodes: Vec<UiaNode>,
+    lines: Vec<(usize, String)>,
+    deferred: Vec<DeferredUiaRow>,
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_cached_bounded_with_priority(
     element: &IUIAutomationElement,
@@ -1295,6 +1308,11 @@ unsafe fn walk_cached_bounded_with_priority(
         renumber_indexed_tree(&mut spliced_lines, &mut spliced_nodes, &map);
         *lines = spliced_lines;
         *nodes = spliced_nodes;
+    } else if !element_indices_in_document_order(nodes.iter().map(|node| node.element_index)) {
+        // A pre-walked text entry took its indices before earlier siblings;
+        // restore contiguous document-order numbering.
+        let map: Vec<Option<usize>> = (0..nodes.len()).map(Some).collect();
+        renumber_indexed_tree(lines, nodes, &map);
     }
 }
 
@@ -1426,6 +1444,41 @@ unsafe fn walk_cached_element(
     };
     note_tab_plan(walk_state, tab_plan.as_ref());
 
+    // Text entry below a dense sibling is walked before its siblings (B7) so
+    // the walk budget reaches it before rows run out the clock; its output is
+    // spliced back at its document-order position in the loop below.
+    let mut prewalked: Vec<Option<PrewalkedChild>> = Vec::new();
+    if defer_dense_rows && dense_plan.is_none() {
+        let buckets: Vec<SiblingBucket> = {
+            let ctx = UiaReadCtx {
+                log: &walk_state.reads,
+                not_supported: walk_state.not_supported.as_ref(),
+            };
+            child_elems
+                .iter()
+                .map(|child| child_walk_priority(&read_cached_control_type(child, &ctx)))
+                .collect()
+        };
+        let keep = |index: usize| tab_plan.as_ref().is_none_or(|plan| plan.keep[index]);
+        for index in text_entry_prewalk_indices(&buckets, keep) {
+            let mut child = PrewalkedChild::default();
+            walk_cached_element(
+                &child_elems[index],
+                depth + 1,
+                emitted_parent,
+                next_web,
+                &mut child.nodes,
+                &mut child.lines,
+                counter,
+                walk_state,
+                defer_dense_rows,
+                &mut child.deferred,
+            );
+            prewalked.resize_with(child_elems.len(), || None);
+            prewalked[index] = Some(child);
+        }
+    }
+
     for (index, child) in child_elems.into_iter().enumerate() {
         if let Some(ref tp) = tab_plan {
             if index == tp.first_omitted_index {
@@ -1456,6 +1509,17 @@ unsafe fn walk_cached_element(
             if !tp.keep[index] {
                 continue;
             }
+        }
+        if let Some(child) = prewalked.get_mut(index).and_then(Option::take) {
+            let base = nodes.len();
+            nodes.extend(child.nodes);
+            lines.extend(child.lines);
+            for mut row in child.deferred {
+                row.chunk.anchor = rebase_prewalked_anchor(row.chunk.anchor, base);
+                row.chunk.seq = deferred.len();
+                deferred.push(row);
+            }
+            continue;
         }
         let action = dense_plan
             .as_ref()

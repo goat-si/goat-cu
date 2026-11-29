@@ -34,6 +34,9 @@ pub mod display_awake;
 #[cfg(target_os = "windows")]
 pub mod dpi;
 pub mod health_report;
+/// Text grounding from window pixels through the system text recognizer;
+/// ranking and the stale-window guard are pure and build on every host.
+pub mod ocr;
 pub mod overlay;
 pub mod recording_hooks;
 pub mod terminal;
@@ -109,6 +112,10 @@ mod uia_root;
 
 #[cfg(any(target_os = "windows", test))]
 mod walk_completeness;
+
+// Pure sibling visit priority for the budgeted UIA walk; tested on any host.
+#[cfg(any(target_os = "windows", test))]
+mod uia_sibling_priority;
 
 #[cfg(any(target_os = "windows", test))]
 mod value_append;
