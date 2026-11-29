@@ -356,6 +356,9 @@ fn merge_atspi_records(
     out
 }
 
+/// The one window `predicate` picks out of all `windows`, claimed or not,
+/// when it is still unclaimed. A value two windows share names neither, even
+/// once one of them is claimed.
 fn unique_match(
     windows: &[WindowInfo],
     claimed: &[bool],
@@ -364,9 +367,9 @@ fn unique_match(
     let mut matches = windows
         .iter()
         .enumerate()
-        .filter(|(index, window)| !claimed[*index] && predicate(window));
+        .filter(|(_, window)| predicate(window));
     let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    (matches.next().is_none() && !claimed[index]).then_some(index)
 }
 
 #[cfg(test)]
@@ -540,6 +543,27 @@ mod tests {
             ],
         );
         assert_eq!(merged[0].pid, None);
+    }
+
+    #[test]
+    fn a_claimed_window_does_not_make_its_twin_unique() {
+        // "Doc" claims the first org.ed window by title; the second org.ed
+        // window must not then pass as the only one with that app id.
+        let merged = merge_atspi_records(
+            vec![
+                (u64::from(EXT_ID_NAMESPACE_START), record("a", "Doc", "")),
+                (
+                    u64::from(EXT_ID_NAMESPACE_START + 1),
+                    record("b", "Untitled", "org.ed"),
+                ),
+            ],
+            vec![
+                atspi(11, 101, "Doc", "org.ed", 10),
+                atspi(12, 202, "Other", "org.ed", 30),
+            ],
+        );
+        assert_eq!(merged[0].pid, Some(101));
+        assert_eq!(merged[1].pid, None);
     }
 
     #[test]

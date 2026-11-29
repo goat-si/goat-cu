@@ -873,25 +873,35 @@ mod live {
                 .into_iter()
                 .map(|(xid, signals, _, counts)| (xid, signals, counts))
                 .collect(),
+            window_id,
             |xid| walk(pid, xid),
         )
     }
 
     /// Walk at most [`MAX_CANDIDATES`] of `candidates` (id, signals, whether
     /// an unfinished walk leaves the question open), in order. An eligible
-    /// window left unwalked leaves the question open too.
+    /// window left unwalked leaves the question open too. A chooser found in
+    /// `target`, the window the input names, decides at once; one found
+    /// elsewhere decides only when it is the only chooser and nothing else
+    /// was left open.
     pub(super) fn decide_candidates(
         candidates: Vec<(u64, WindowSignals, bool)>,
+        target: Option<u64>,
         mut walk: impl FnMut(u64) -> Option<(Vec<ChooserNode>, bool)>,
     ) -> Discovery {
         let unwalked = candidates.get(MAX_CANDIDATES).map(|(xid, _, _)| *xid);
         let mut inconclusive = None;
+        let mut found = Vec::new();
         for (xid, signals, counts) in candidates.into_iter().take(MAX_CANDIDATES) {
             let walked = walk(xid);
             let complete = walked.as_ref().is_some_and(|(_, complete)| *complete);
             let nodes = walked.map(|(nodes, _)| nodes).unwrap_or_default();
             if let Some(state) = read_chooser(&nodes, &signals) {
-                return Discovery::Found(xid, state);
+                if Some(xid) == target {
+                    return Discovery::Found(xid, state);
+                }
+                found.push((xid, state));
+                continue;
             }
             if walk_left_open(counts, complete) {
                 inconclusive.get_or_insert(xid);
@@ -900,7 +910,16 @@ mod live {
         if let Some(xid) = unwalked {
             inconclusive.get_or_insert(xid);
         }
-        inconclusive.map_or(Discovery::Absent, Discovery::Inconclusive)
+        match (inconclusive, found.len()) {
+            (Some(xid), _) => Discovery::Inconclusive(xid),
+            (None, 0) => Discovery::Absent,
+            (None, 1) => {
+                let (xid, state) = found.remove(0);
+                Discovery::Found(xid, state)
+            }
+            // Which of several choosers takes the input is unknown.
+            (None, _) => Discovery::Inconclusive(found[0].0),
+        }
     }
 
     /// The processes whose windows could be a chooser that has the keyboard
@@ -1791,14 +1810,54 @@ mod review_round_four_tests {
         };
         let mut walked = Vec::new();
         // Every walk finishes and finds no chooser.
-        let found = decide_candidates(candidates(5), |xid| {
+        let found = decide_candidates(candidates(5), None, |xid| {
             walked.push(xid);
             Some((Vec::new(), true))
         });
         assert!(matches!(found, Discovery::Inconclusive(5)));
         assert_eq!(walked, vec![1, 2, 3, 4]);
-        let found = decide_candidates(candidates(4), |_| Some((Vec::new(), true)));
+        let found = decide_candidates(candidates(4), None, |_| Some((Vec::new(), true)));
         assert!(matches!(found, Discovery::Absent));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_found_chooser_does_not_hide_one_left_unread() {
+        use live::{decide_candidates, Discovery};
+        let chooser = || {
+            vec![ChooserNode {
+                role: "file chooser".to_owned(),
+                name: None,
+                value: None,
+                bounds: None,
+            }]
+        };
+        let candidates = vec![
+            (1, WindowSignals::default(), true),
+            (2, WindowSignals::default(), true),
+        ];
+        // Window 1 could not be read in full; window 2 is a chooser.
+        let walk = |xid| match xid {
+            1 => Some((Vec::new(), false)),
+            _ => Some((chooser(), true)),
+        };
+        assert!(matches!(
+            decide_candidates(candidates.clone(), None, walk),
+            Discovery::Inconclusive(1)
+        ));
+        // A chooser in the window the input names decides at once.
+        assert!(matches!(
+            decide_candidates(candidates.clone(), Some(2), |xid| match xid {
+                2 => Some((chooser(), true)),
+                _ => Some((Vec::new(), false)),
+            }),
+            Discovery::Found(2, _)
+        ));
+        // Two choosers elsewhere: which takes the input is unknown.
+        assert!(matches!(
+            decide_candidates(candidates, None, |_| Some((chooser(), true))),
+            Discovery::Inconclusive(1)
+        ));
     }
 
     #[test]

@@ -382,7 +382,61 @@ pub(crate) fn sync(conn: &RustConnection) -> Result<(), TargetedInputError> {
         .map_err(failed)?
         .reply()
         .map_err(failed)?;
+    // The server handles one connection's requests in order, so every
+    // release queued on `conn` before this round trip has been processed.
+    crate::input::held_journal::note_xtest_releases(settle(connection_key(conn)));
     Ok(())
+}
+
+/// Key and button releases (key flag, code) queued on a connection that no
+/// round trip has yet shown the server processed, by connection. They leave
+/// the held-input journal at the next [`sync`] on that connection.
+type Unsettled = std::collections::HashMap<usize, Vec<(bool, u8)>>;
+
+fn lock_unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
+    static UNSETTLED: std::sync::OnceLock<std::sync::Mutex<Unsettled>> = std::sync::OnceLock::new();
+    UNSETTLED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn connection_key(conn: &RustConnection) -> usize {
+    conn as *const RustConnection as usize
+}
+
+/// Start input on `conn` with nothing left unsettled under its key: releases
+/// another, closed connection queued there were never seen processed, so
+/// they stay in the journal.
+pub(crate) fn begin_unsettled(conn: &RustConnection) {
+    settle(connection_key(conn));
+}
+
+/// Take the releases unsettled on connection `id`.
+fn settle(id: usize) -> Vec<(bool, u8)> {
+    lock_unsettled().remove(&id).unwrap_or_default()
+}
+
+/// Record an XTest key (`key`) or button edge sent on `conn`: a press goes
+/// to the journal now (and supersedes an unsettled release of the same
+/// code), a release waits for [`sync`].
+fn note_edge(conn: &RustConnection, press: bool, key: bool, code: u8) {
+    if queue_edge(connection_key(conn), press, key, code) {
+        crate::input::held_journal::note_xtest(true, key, code);
+    }
+}
+
+/// [`note_edge`]'s bookkeeping on connection `id`; true for a press, which
+/// the caller journals.
+fn queue_edge(id: usize, press: bool, key: bool, code: u8) -> bool {
+    let mut unsettled = lock_unsettled();
+    let queued = unsettled.entry(id).or_default();
+    if press {
+        queued.retain(|&edge| edge != (key, code));
+    } else {
+        queued.push((key, code));
+    }
+    press
 }
 
 fn to_local(
@@ -569,7 +623,7 @@ pub(crate) fn fake_button(
         send()
     }
     .map_err(failed)?;
-    crate::input::held_journal::note_xtest(press, false, button);
+    note_edge(conn, press, false, button);
     Ok(())
 }
 
@@ -591,7 +645,7 @@ pub(crate) fn fake_key(
         send()
     }
     .map_err(failed)?;
-    crate::input::held_journal::note_xtest(press, true, keycode);
+    note_edge(conn, press, true, keycode);
     Ok(())
 }
 
@@ -730,6 +784,7 @@ pub(crate) fn background_key_event(
 /// Deliver one pointer operation.
 pub fn pointer(request: &PointerRequest) -> Result<DeliveryReport, TargetedInputError> {
     let (conn, root) = connect()?;
+    begin_unsettled(&conn);
     // Background input goes to the requested window, else (explicit
     // BACKGROUND only) the one under the point; its toolkit decides whether
     // synthetic events can reach it. AUTO without a window is a screen-space
@@ -923,6 +978,7 @@ fn pointer_foreground(
 /// Deliver one keyboard operation.
 pub fn keyboard(request: &KeyRequest) -> Result<DeliveryReport, TargetedInputError> {
     let (conn, root) = connect()?;
+    begin_unsettled(&conn);
     // Background keys go to the requested window, else the focused one.
     let target = match request.window {
         Some(window) => Some(window),
@@ -1080,6 +1136,24 @@ mod tests {
         );
         // This test process is not a GTK app.
         assert_eq!(synthetic_input_ignored_by(std::process::id()), None);
+    }
+
+    #[test]
+    fn releases_wait_for_a_round_trip_on_their_own_connection() {
+        // Ids no live connection has: an address is never this small.
+        let (one, other) = (1_usize, 2_usize);
+        settle(one);
+        settle(other);
+        assert!(queue_edge(one, true, true, 50));
+        assert!(!queue_edge(one, false, true, 50));
+        assert!(!queue_edge(one, false, false, 1));
+        assert!(!queue_edge(other, false, true, 64));
+        // Shift pressed again before the round trip: held anew, so its
+        // earlier release must not clear it.
+        assert!(queue_edge(one, true, true, 50));
+        assert_eq!(settle(one), vec![(false, 1)]);
+        assert!(settle(one).is_empty());
+        assert_eq!(settle(other), vec![(true, 64)]);
     }
 
     #[test]

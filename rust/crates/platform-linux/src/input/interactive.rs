@@ -133,6 +133,7 @@ impl InteractiveInputSession {
     /// Foreground sessions keep the target active; paid when the session opens
     /// and only again when another window took the focus.
     fn prepare(&self, state: &State) -> Result<(), TargetedInputError> {
+        x::begin_unsettled(&state.conn);
         if let (true, Some(window)) = (self.is_foreground(), self.config.window) {
             if x::active_window(&state.conn, state.root) != Some(window) {
                 x::activate(&state.conn, state.root, window)?;
