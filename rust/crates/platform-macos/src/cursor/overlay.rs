@@ -116,17 +116,40 @@ pub fn sharing_mode() -> OverlaySharingMode {
     }
 }
 
-/// Switch the mode and, when overlay windows exist, apply it to them on the
-/// main thread before returning, so a recording that starts next already
-/// sees the cursor. A rebuild publishes its windows and then applies the mode
-/// itself, so a window created meanwhile cannot keep the old one.
-fn set_sharing_mode(mode: OverlaySharingMode) {
+/// The mode for this many running recordings.
+fn sharing_mode_for_recordings(count: usize) -> OverlaySharingMode {
+    if count == 0 {
+        OverlaySharingMode::None
+    } else {
+        OverlaySharingMode::ReadOnly
+    }
+}
+
+/// Set the mode from the current recording count, under the count's lock,
+/// so the last update always reflects the latest count.
+fn store_sharing_mode_from_recordings() {
+    let count = recording_shares();
+    let mode = sharing_mode_for_recordings(*count);
     SHARING_MODE.store(mode.ns_value() as u8, Ordering::SeqCst);
+}
+
+/// Bring the mode and the live overlay windows in line with the recording
+/// count. With windows it runs on the main thread and returns once they
+/// changed, so a recording that starts next already sees the cursor. The
+/// caller holds no lock: the main thread takes the count's lock itself, and
+/// its serial queue makes the last update win. A rebuild publishes its
+/// windows and then applies the mode, so a window created meanwhile cannot
+/// keep the old one.
+fn sync_sharing_mode() {
     let has_windows = !overlay_win_ptrs().is_empty();
     if !(has_windows || RENDER_LOOP_RUNNING.load(Ordering::Acquire)) {
+        store_sharing_mode_from_recordings();
         return;
     }
-    let apply = || unsafe { apply_sharing_mode(&overlay_win_ptrs()) };
+    let apply = || {
+        store_sharing_mode_from_recordings();
+        unsafe { apply_sharing_mode(&overlay_win_ptrs()) }
+    };
     if objc2_foundation::MainThreadMarker::new().is_some() {
         apply();
     } else {
@@ -170,18 +193,18 @@ pub struct RecordingShareGuard(());
 
 /// Start sharing the overlay with captures for one recording.
 pub fn share_for_recording() -> RecordingShareGuard {
-    let mut count = recording_shares();
-    if let Some(mode) = recording_share_transition(&mut count, true) {
-        set_sharing_mode(mode);
+    let switched = recording_share_transition(&mut recording_shares(), true).is_some();
+    if switched {
+        sync_sharing_mode();
     }
     RecordingShareGuard(())
 }
 
 impl Drop for RecordingShareGuard {
     fn drop(&mut self) {
-        let mut count = recording_shares();
-        if let Some(mode) = recording_share_transition(&mut count, false) {
-            set_sharing_mode(mode);
+        let switched = recording_share_transition(&mut recording_shares(), false).is_some();
+        if switched {
+            sync_sharing_mode();
         }
     }
 }
@@ -1873,6 +1896,8 @@ mod tests {
         // An unmatched stop never underflows or switches again.
         assert_eq!(recording_share_transition(&mut count, false), None);
         assert_eq!(count, 0);
+        assert_eq!(sharing_mode_for_recordings(0), OverlaySharingMode::None);
+        assert_eq!(sharing_mode_for_recordings(2), OverlaySharingMode::ReadOnly);
     }
 
     /// A raised target window must get the overlay back above it at once,
