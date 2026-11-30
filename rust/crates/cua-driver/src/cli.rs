@@ -1568,9 +1568,56 @@ pub enum LaunchDaemonErrorKind {
     Timeout,
 }
 
+/// Closed, content-free reason a daemon launch failed or timed out. It is
+/// the only extra detail MCP start-up telemetry carries; no paths, errors or
+/// other text ever cross into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Some reasons are platform-specific.
+pub enum LaunchDaemonReason {
+    /// `/usr/bin/open` could not be started.
+    ExecFailed,
+    /// The app bundle is not at the expected path.
+    AppBundleMissing,
+    /// `open` ran but exited with an error (LaunchServices refused).
+    OpenExitedNonzero,
+    /// The daemon never created its socket in time.
+    SocketNeverAppeared,
+    /// The socket exists but nothing answered in time.
+    SocketNotAnswering,
+    /// The driver's own executable path could not be found.
+    ExecutableUnavailable,
+    /// Starting the daemon process failed.
+    SpawnFailed,
+}
+
+impl LaunchDaemonReason {
+    pub const fn telemetry_value(self) -> &'static str {
+        match self {
+            Self::ExecFailed => "exec_failed",
+            Self::AppBundleMissing => "app_bundle_missing",
+            Self::OpenExitedNonzero => "open_exited_nonzero",
+            Self::SocketNeverAppeared => "socket_never_appeared",
+            Self::SocketNotAnswering => "socket_not_answering",
+            Self::ExecutableUnavailable => "executable_unavailable",
+            Self::SpawnFailed => "spawn_failed",
+        }
+    }
+}
+
+/// Why a timed-out launch produced no daemon: no socket at all, or a socket
+/// nobody answers on.
+fn timeout_reason(socket_path: &str) -> LaunchDaemonReason {
+    if std::path::Path::new(socket_path).exists() {
+        LaunchDaemonReason::SocketNotAnswering
+    } else {
+        LaunchDaemonReason::SocketNeverAppeared
+    }
+}
+
 #[derive(Debug)]
 pub struct LaunchDaemonError {
     pub kind: LaunchDaemonErrorKind,
+    pub reason: LaunchDaemonReason,
     message: String,
 }
 
@@ -1688,12 +1735,18 @@ fn launch_bundle_and_wait(
 
     let status = status.map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
+        reason: LaunchDaemonReason::ExecFailed,
         message: format!("failed to exec `/usr/bin/open`: {error}"),
     })?;
 
     if !status.success() {
         return Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Failed,
+            reason: if std::path::Path::new(&app_path).exists() {
+                LaunchDaemonReason::OpenExitedNonzero
+            } else {
+                LaunchDaemonReason::AppBundleMissing
+            },
             message: format!(
                 "launching `{app_path}` exited {:?}{}. Check that {app_name} is installed \
              at that path, then run `{cli_name} permissions grant`.",
@@ -1714,6 +1767,7 @@ fn launch_bundle_and_wait(
 
     Err(LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Timeout,
+        reason: timeout_reason(socket_path),
         message: format!(
             "daemon did not appear on {socket_path} within {timeout_secs}s. If this \
          is the first launch, grant Accessibility + Screen Recording to \
@@ -1781,6 +1835,7 @@ fn launch_with_marker(
                 None,
                 Err(LaunchDaemonError {
                     kind: LaunchDaemonErrorKind::Failed,
+                    reason: LaunchDaemonReason::SpawnFailed,
                     message: format!(
                         "could not prepare the marker that identifies the daemon this command \
                          launches, so nothing was launched: {error}"
@@ -1817,6 +1872,7 @@ fn launch_daemon_with_state_identified(
         launched,
         Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Timeout,
+            reason: timeout_reason(socket_path),
             message: format!("daemon did not appear on {socket_path} within {timeout_secs}s"),
         }),
     )
@@ -1833,6 +1889,7 @@ fn spawn_daemon_with_state(
 ) -> Result<Option<LaunchedDaemon>, LaunchDaemonError> {
     let executable = std::env::current_exe().map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
+        reason: LaunchDaemonReason::ExecutableUnavailable,
         message: format!("current Cua Driver executable is unavailable: {error}"),
     })?;
     let managed = allow_managed_restart
@@ -1856,6 +1913,7 @@ fn spawn_daemon_with_state(
         command.process_group(0);
         let child = command.spawn().map_err(|error| LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Failed,
+            reason: LaunchDaemonReason::SpawnFailed,
             message: format!("failed to launch {} serve: {error}", executable.display()),
         })?;
         Ok(Some(LaunchedDaemon::Child(child)))
@@ -1916,6 +1974,7 @@ fn spawn_detached_windows_daemon(
     }
     .map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
+        reason: LaunchDaemonReason::SpawnFailed,
         message: format!("failed to launch {} serve: {error}", executable.display()),
     })?;
     let _ = unsafe { CloseHandle(process.hThread) };
@@ -1970,7 +2029,6 @@ fn append_windows_argument(command_line: &mut Vec<u16>, argument: impl IntoItera
     command_line.extend(std::iter::repeat_n('\\' as u16, backslashes * 2));
     command_line.push('"' as u16);
 }
-
 #[cfg(not(target_os = "macos"))]
 fn daemon_process_arguments(
     socket_path: &str,
@@ -2113,7 +2171,7 @@ pub fn run_mcp_via_daemon_proxy<F>(
     on_startup: F,
 ) -> anyhow::Result<()>
 where
-    F: FnOnce(McpDaemonStartup, bool),
+    F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
     let mut on_startup = Some(on_startup);
     // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
@@ -2125,7 +2183,7 @@ where
         Ok(listening) => listening,
         Err(reason) => {
             if let Some(on_startup) = on_startup.take() {
-                on_startup(McpDaemonStartup::Unreachable, false);
+                on_startup(McpDaemonStartup::Unreachable, false, "none");
             }
             // Something holds the endpoint without speaking the protocol.
             // Launching another daemon onto the same path cannot succeed.
@@ -2137,7 +2195,7 @@ where
     };
     if already_running && !grants.is_empty() {
         if let Some(on_startup) = on_startup.take() {
-            on_startup(McpDaemonStartup::AlreadyRunning, false);
+            on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
         }
         anyhow::bail!(
             "--grant configures a newly launched runtime and cannot modify the daemon already listening on {socket_path}; restart it with the same --grant option"
@@ -2149,7 +2207,7 @@ where
         // standalone CuaDriver.app daemon.
         if cua_driver_core::embedded_mode() {
             if let Some(on_startup) = on_startup.take() {
-                on_startup(McpDaemonStartup::Unreachable, false);
+                on_startup(McpDaemonStartup::Unreachable, false, "none");
             }
             anyhow::bail!(
                 "no Cua Driver daemon listening on {socket_path}. Start one with \
@@ -2172,7 +2230,7 @@ where
         {
             if !crate::history_runtime::preview_admitted_preference() {
                 if let Some(on_startup) = on_startup.take() {
-                    on_startup(McpDaemonStartup::UnsupportedRelaunch, false);
+                    on_startup(McpDaemonStartup::UnsupportedRelaunch, false, "none");
                 }
                 anyhow::bail!(
                     "no Cua Driver daemon listening on {socket_path}. Start one in \
@@ -2205,9 +2263,9 @@ where
         },
     ) {
         Ok(started) => started,
-        Err((daemon, error)) => {
+        Err((daemon, reason, error)) => {
             if let Some(on_startup) = on_startup.take() {
-                on_startup(daemon, false);
+                on_startup(daemon, false, reason);
             }
             anyhow::bail!("{error}");
         }
@@ -2220,7 +2278,7 @@ where
     let result = run_mcp_runtime(crate::proxy::run_proxy(socket_path.clone(), || {
         ready.set(true);
         if let Some(on_startup) = startup.borrow_mut().take() {
-            on_startup(daemon, true);
+            on_startup(daemon, true, "none");
         }
     }));
     let result = clean_up_unready_launch(
@@ -2232,7 +2290,7 @@ where
     );
     if result.is_err() {
         if let Some(on_startup) = startup.into_inner() {
-            on_startup(daemon, false);
+            on_startup(daemon, false, "none");
         }
     }
     result
@@ -2271,11 +2329,11 @@ fn start_mcp_daemon(
     already_running: bool,
     deadline: std::time::Duration,
     launch: impl FnOnce() -> (Option<LaunchedDaemon>, Result<(), LaunchDaemonError>),
-) -> Result<(McpDaemonStartup, Option<LaunchedDaemon>), (McpDaemonStartup, String)> {
+) -> Result<(McpDaemonStartup, Option<LaunchedDaemon>), (McpDaemonStartup, &'static str, String)> {
     if already_running {
         return admit_mcp_daemon(socket_path, None, deadline)
             .map(|()| (McpDaemonStartup::AlreadyRunning, None))
-            .map_err(|error| (McpDaemonStartup::AlreadyRunning, error));
+            .map_err(|error| (McpDaemonStartup::AlreadyRunning, "none", error));
     }
     let (mut launched, result) = launch();
     if let Err(error) = result {
@@ -2285,6 +2343,7 @@ fn start_mcp_daemon(
         } else {
             McpDaemonStartup::LaunchFailed
         };
+        let reason = error.reason.telemetry_value();
         let mut message = error.to_string();
         // A launched process that accepts connections but never becomes ready
         // would otherwise outlive this failed invocation. One that does not
@@ -2299,12 +2358,12 @@ fn start_mcp_daemon(
                 );
             }
         }
-        return Err((outcome, message));
+        return Err((outcome, reason, message));
     }
     // Socket readiness proves only that something answers. An older installed
     // app (goat-si/goat#1717) answers but cannot serve this build's protocol.
     admit_mcp_daemon(socket_path, launched.as_mut(), deadline)
-        .map_err(|error| (McpDaemonStartup::Launched, error))?;
+        .map_err(|error| (McpDaemonStartup::Launched, "none", error))?;
     // Kept until the proxy is ready, so a failure in between still cleans up.
     Ok((McpDaemonStartup::Launched, launched))
 }
@@ -3518,6 +3577,7 @@ mod daemon_compatibility_tests {
     fn launch_timeout() -> Result<(), LaunchDaemonError> {
         Err(LaunchDaemonError {
             kind: LaunchDaemonErrorKind::Timeout,
+            reason: super::LaunchDaemonReason::SocketNeverAppeared,
             message: "daemon did not appear".into(),
         })
     }
@@ -3537,7 +3597,7 @@ mod daemon_compatibility_tests {
         let child = launched_process();
         let pid = child.id();
 
-        let (outcome, error) = start_mcp_daemon(&socket, false, STARTUP, || {
+        let (outcome, _reason, error) = start_mcp_daemon(&socket, false, STARTUP, || {
             fake = Some(endpoint.start(legacy_daemon));
             (Some(LaunchedDaemon::Child(child)), Ok(()))
         })
@@ -3569,7 +3629,7 @@ mod daemon_compatibility_tests {
             let child = launched_process();
             let pid = child.id();
 
-            let (_, error) = start_mcp_daemon(daemon.socket(), false, STARTUP, || {
+            let (_, _, error) = start_mcp_daemon(daemon.socket(), false, STARTUP, || {
                 let result = if launch_succeeds {
                     Ok(())
                 } else {
@@ -3594,7 +3654,7 @@ mod daemon_compatibility_tests {
         let child = launched_process();
         let pid = child.id();
 
-        let (outcome, error) = start_mcp_daemon(&socket, false, STARTUP, || {
+        let (outcome, _reason, error) = start_mcp_daemon(&socket, false, STARTUP, || {
             fake = Some(endpoint.start(unready_daemon));
             (Some(LaunchedDaemon::Child(child)), launch_timeout())
         })
@@ -3614,7 +3674,7 @@ mod daemon_compatibility_tests {
         let child = launched_process();
         let pid = child.id();
 
-        let (outcome, error) = start_mcp_daemon(endpoint.socket(), false, STARTUP, || {
+        let (outcome, _reason, error) = start_mcp_daemon(endpoint.socket(), false, STARTUP, || {
             (Some(LaunchedDaemon::Child(child)), launch_timeout())
         })
         .unwrap_err();
@@ -3631,7 +3691,7 @@ mod daemon_compatibility_tests {
         let socket = endpoint.socket().to_owned();
         let mut fake = None;
 
-        let (_, error) = start_mcp_daemon(&socket, false, STARTUP, || {
+        let (_, _, error) = start_mcp_daemon(&socket, false, STARTUP, || {
             fake = Some(endpoint.start(legacy_daemon));
             (None, Ok(()))
         })
@@ -3645,7 +3705,7 @@ mod daemon_compatibility_tests {
     fn incompatible_daemon_already_running_is_left_running() {
         let daemon = FakeDaemon::start(legacy_daemon);
 
-        let (outcome, error) =
+        let (outcome, _reason, error) =
             start_mcp_daemon(daemon.socket(), true, STARTUP, || unreachable!()).unwrap_err();
 
         assert_eq!(outcome, McpDaemonStartup::AlreadyRunning);
@@ -3912,11 +3972,12 @@ mod daemon_compatibility_tests {
         assert!(crate::serve::is_daemon_listening(daemon.socket()));
         let mut startup = None;
 
-        let error =
-            run_mcp_via_daemon_proxy(Some(daemon.socket().to_owned()), &[], |daemon, success| {
-                startup = Some((daemon, success))
-            })
-            .unwrap_err();
+        let error = run_mcp_via_daemon_proxy(
+            Some(daemon.socket().to_owned()),
+            &[],
+            |daemon, success, _reason| startup = Some((daemon, success)),
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("incompatible"), "{error}");
         assert_eq!(startup, Some((McpDaemonStartup::AlreadyRunning, false)));
@@ -7000,7 +7061,7 @@ fn diagnose_config_paths_section() -> String {
     let paths: &[(&str, String)] = &[
         (
             "user data dir",
-            format!("{home}/{}", crate::bundle::user_home_subdirectory()),
+            format!("{home}/.{}", crate::bundle::state_namespace()),
         ),
         (
             "config cache",
@@ -7008,10 +7069,7 @@ fn diagnose_config_paths_section() -> String {
         ),
         (
             "telemetry id",
-            format!(
-                "{home}/{}/.telemetry_id",
-                crate::bundle::user_home_subdirectory()
-            ),
+            format!("{home}/.{}/.telemetry_id", crate::bundle::state_namespace()),
         ),
         (
             "updater plist",
@@ -7311,6 +7369,23 @@ fn first_sentence(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launch_reasons_are_closed_labels() {
+        assert_eq!(
+            timeout_reason("/nonexistent/cua-driver-test.sock").telemetry_value(),
+            "socket_never_appeared"
+        );
+        let present = std::env::temp_dir();
+        assert_eq!(
+            timeout_reason(present.to_str().unwrap()).telemetry_value(),
+            "socket_not_answering"
+        );
+        assert_eq!(
+            LaunchDaemonReason::AppBundleMissing.telemetry_value(),
+            "app_bundle_missing"
+        );
+    }
+
     #[test]
     fn wait_for_daemon_listening_zero_timeout_returns_false() {
         let directory = tempfile::tempdir().unwrap();
