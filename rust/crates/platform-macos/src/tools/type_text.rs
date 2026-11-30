@@ -21,7 +21,7 @@
 //! report success while the shell sees nothing. We go straight to
 //! CGEvent key-event synthesis (`path: "key_events"`).
 //!
-//! Use `type_text_chars` when you explicitly need per-character pacing
+//! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
 
 use crate::goat::action_latency as latency;
@@ -559,7 +559,7 @@ impl Tool for TypeTextTool {
             && !delivery_mode.is_foreground()
             && matches!(keyboard_policy, BackgroundKeyboardPolicy::Allowed)
         {
-            match super::type_text_chars::acquire_key_scope_with_evidence(pid, window_id).await {
+            match acquire_key_scope_with_evidence(pid, window_id).await {
                 Ok(scope) => scope,
                 Err(refusal) => {
                     return super::not_editable::account_focus_receipt(refusal, token_receipt)
@@ -6075,5 +6075,211 @@ mod minimized_restore_tests {
             assert_eq!(structured["refusal"]["category"], expected_category);
             assert_eq!(structured["effect_started"], false);
         }
+    }
+}
+
+enum KeyScopeFocusAttempt {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Native(crate::ax::write_outcome::Settable, i32),
+    WorkerFailed(String),
+}
+
+fn key_scope_prior_for_entry(
+    entry: crate::input::skylight::KeyEntry,
+) -> cua_driver_core::mutation::PriorInput {
+    use cua_driver_core::mutation::PriorInput;
+    if entry.records_posted > 0 || entry.records_uncertain || entry.ax_write {
+        PriorInput::MayHaveDelivered
+    } else {
+        PriorInput::None
+    }
+}
+
+fn key_scope_focus_failure(
+    attempt: KeyScopeFocusAttempt,
+    prior: cua_driver_core::mutation::PriorInput,
+) -> Option<ToolResult> {
+    use crate::ax::write_outcome::{native_write_outcome, NativeWriteKind};
+    use cua_driver_core::mutation::{ChainResult, Postcondition, Reason, WriteOutcome};
+    let (outcome, message) = match attempt {
+        KeyScopeFocusAttempt::Native(settable, error) => (
+            native_write_outcome(NativeWriteKind::SetAttribute, true, &settable, error),
+            format!("AXFocused returned error {error}; no characters were sent."),
+        ),
+        KeyScopeFocusAttempt::WorkerFailed(error) => (
+            WriteOutcome::StopUncertain(Reason::Transport),
+            format!("Focus worker failed: {error}; no characters were sent. Read fresh state before retrying."),
+        ),
+    };
+    if outcome == WriteOutcome::Delivered {
+        return None;
+    }
+    let chain = ChainResult::from_recorded(vec![outcome], prior)
+        .expect("one focus write is a valid recorded chain");
+    let effect = if chain.no_input() {
+        "refused"
+    } else {
+        "unverifiable"
+    };
+    let mut result = ToolResult::error(message).with_structured(serde_json::json!({
+        "code": "not_editable", "effect": effect, "keys_sent": false,
+    }));
+    if let Some(disposition) = chain.error_disposition(Postcondition::Indeterminate, false) {
+        result = result.with_disposition(disposition);
+    }
+    Some(result)
+}
+
+fn prior_with_hand_back(
+    prior: cua_driver_core::mutation::PriorInput,
+    hand_back: Option<crate::input::skylight::HandBack>,
+) -> cua_driver_core::mutation::PriorInput {
+    use crate::input::skylight::HandBack;
+    if hand_back.is_some_and(|h| h != HandBack::NotMoved) {
+        cua_driver_core::mutation::PriorInput::MayHaveDelivered
+    } else {
+        prior
+    }
+}
+
+fn append_scope_disclosure(
+    result: &mut ToolResult,
+    entry: crate::input::skylight::KeyEntry,
+    hand_back: Option<crate::input::skylight::HandBack>,
+) {
+    let disclosure = crate::input::skylight::scope_disclosure(entry, hand_back);
+    if !disclosure.is_empty() {
+        result
+            .content
+            .push(cua_driver_core::protocol::Content::text(disclosure));
+    }
+}
+
+fn key_scope_entry_failure(error: crate::input::skylight::ScopeEntryError) -> ToolResult {
+    use cua_driver_core::mutation::{ChainResult, Postcondition, Reason, WriteOutcome};
+    let prior = prior_with_hand_back(key_scope_prior_for_entry(error.entry), error.hand_back);
+    let outcome = WriteOutcome::StopNotDelivered(Reason::UnconfirmedAlive);
+    let chain = ChainResult::from_recorded(vec![outcome], prior).expect("one scope result");
+    let effect = if chain.no_input() {
+        "refused"
+    } else {
+        "unverifiable"
+    };
+    let mut result = ToolResult::error(format!(
+        "Could not prepare the key window: {}; no characters were sent.",
+        error.reason
+    ))
+    .with_structured(
+        serde_json::json!({"code": super::WINDOW_NOT_KEY, "effect": effect, "keys_sent": false}),
+    );
+    if let Some(disposition) = chain.error_disposition(Postcondition::Indeterminate, false) {
+        result = result.with_disposition(disposition);
+    }
+    append_scope_disclosure(&mut result, error.entry, error.hand_back);
+    result
+}
+
+pub(super) async fn acquire_key_scope_with_evidence(
+    pid: i32,
+    window_id: Option<u32>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, ToolResult> {
+    use crate::input::skylight;
+    let Some(wid) = window_id else {
+        return Ok(None);
+    };
+    super::key_post_preflight(skylight::is_available)?;
+    let result = crate::goat::action_latency::spawn_blocking(move || {
+        let _span =
+            crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
+        if skylight::is_focus_without_raise_available() {
+            skylight::enter_exact_window_key_inline_detailed(pid, wid).map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(scope)) => Ok(scope),
+        Ok(Err(error)) => Err(key_scope_entry_failure(error)),
+        Err(error) => Err(key_scope_focus_failure(
+            KeyScopeFocusAttempt::WorkerFailed(error.to_string()),
+            cua_driver_core::mutation::PriorInput::MayHaveDelivered,
+        )
+        .expect("worker failure is uncertain")),
+    }
+}
+
+#[cfg(test)]
+mod key_scope_outcome_tests {
+    use super::*;
+    use crate::ax::bindings::{kAXErrorAPIDisabled, kAXErrorCannotComplete};
+    use crate::ax::write_outcome::Settable;
+    use cua_driver_core::mutation::PriorInput;
+
+    #[test]
+    fn uncertain_focus_prevents_all_character_posts() {
+        let mut posts = 0;
+        let failure = key_scope_focus_failure(
+            KeyScopeFocusAttempt::Native(Settable::Yes, kAXErrorCannotComplete),
+            PriorInput::None,
+        );
+        if failure.is_none() {
+            posts += 1;
+        }
+        assert_eq!(posts, 0, "uncertain focus must prevent all character posts");
+        assert_eq!(
+            failure.unwrap().structured_content.unwrap()["effect"],
+            "unverifiable"
+        );
+        let worker = key_scope_focus_failure(
+            KeyScopeFocusAttempt::WorkerFailed("join failed".into()),
+            PriorInput::None,
+        )
+        .unwrap();
+        assert_eq!(worker.structured_content.unwrap()["effect"], "unverifiable");
+        assert_eq!(
+            worker.disposition.unwrap(),
+            cua_driver_contract::ErrorDisposition::SUSPECTED_NOOP
+        );
+        assert!(key_scope_focus_failure(
+            KeyScopeFocusAttempt::Native(Settable::Yes, crate::ax::bindings::kAXErrorSuccess),
+            PriorInput::None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn focus_denied_after_key_entry_preserves_prior_input() {
+        let mut posts = 0;
+        let prior = key_scope_prior_for_entry(crate::input::skylight::KeyEntry {
+            records_posted: 1,
+            ..Default::default()
+        });
+        let failure = key_scope_focus_failure(
+            KeyScopeFocusAttempt::Native(Settable::Yes, kAXErrorAPIDisabled),
+            prior,
+        );
+        if failure.is_none() {
+            posts += 1;
+        }
+        assert_eq!(posts, 0, "denied focus must prevent all character posts");
+        assert_eq!(
+            failure.unwrap().structured_content.unwrap()["effect"],
+            "unverifiable"
+        );
+        let entry = crate::input::skylight::KeyEntry {
+            records_uncertain: true,
+            ..Default::default()
+        };
+        let result = key_scope_entry_failure(crate::input::skylight::ScopeEntryError {
+            reason: "denied".into(),
+            entry,
+            hand_back: Some(crate::input::skylight::HandBack::Deferred),
+        });
+        assert_eq!(result.structured_content.unwrap()["effect"], "unverifiable");
+        assert_eq!(
+            result.disposition.unwrap(),
+            cua_driver_contract::ErrorDisposition::SUSPECTED_NOOP
+        );
     }
 }

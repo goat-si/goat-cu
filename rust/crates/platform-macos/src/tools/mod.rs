@@ -70,7 +70,6 @@ pub(crate) mod px_frame;
 pub use px_frame::verify_retina_roundtrip;
 mod set_config;
 mod stray_popup;
-mod type_text_chars;
 pub(crate) mod window_points;
 mod zoom;
 
@@ -1903,6 +1902,7 @@ pub fn load_driver_config() -> DriverConfig {
             cfg.max_image_dimension = v32;
         }
     }
+    cua_driver_core::walk_defaults::load_active(get_window_state::WALK_LIMITS);
     cfg
 }
 
@@ -2498,6 +2498,9 @@ pub fn register_all(
     registry.register(Box::new(cursor_tools::SetAgentCursorThemeTool::new(
         state.clone(),
     )));
+    registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
+        state.clone(),
+    )));
     registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
         state.clone(),
     )));
@@ -2521,15 +2524,6 @@ pub fn register_all(
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
-    // `type_text_chars` is intentionally NOT registered — Swift treats it as
-    // a deprecated alias for `type_text` resolved at invoke time in
-    // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
-    // means it doesn't show up in `tools/list` either, matching Swift's
-    // ToolRegistry.swift (`type_text_chars` not in `handlers`) and the
-    // platform-windows::build_registry which uses the same convention.
-    // Touch the struct so it stays in this crate for the alias resolver.
-    let _: &type_text_chars::TypeTextCharsTool =
-        &type_text_chars::TypeTextCharsTool::new(state.clone());
     // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
     // its Apple-Events / CDP / AX-tree backend here.
     registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
@@ -2739,11 +2733,6 @@ mod security_prompt_target_tests {
                 "type_text",
                 Box::new(type_text::TypeTextTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "text": "x"}),
-            ),
-            (
-                "type_text_chars",
-                Box::new(type_text_chars::TypeTextCharsTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "text": "x"}),
             ),
             (
                 "press_key",

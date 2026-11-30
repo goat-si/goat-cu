@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -515,31 +515,19 @@ impl CdpConnection {
     }
 }
 
-/// How long a consented existing-profile socket may stay open with no session
-/// holding it. Matches the existing-profile grant idle bound.
-pub const SHARED_SOCKET_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Absolute bound measured from the browser consent that opened the socket.
 /// Matches the existing-profile grant absolute bound.
 pub const SHARED_SOCKET_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// How a grant gives up its hold on a shared existing-profile socket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SharedSocketRelease {
-    /// Normal session end. Consent-bound sockets are closed on release.
-    Park,
-    /// Security-relevant end (identity change, remote debugging being turned
-    /// back off, expiry): close the socket once no other session holds it.
-    Close,
-}
-
 /// Grant-owned state of one browser-level existing-profile socket.
+/// GOAT (#304): each grant generation owns its own socket; consented sockets
+/// are never parked or shared across grants.
 #[derive(Clone)]
 struct SharedSocket {
-    /// Live grant generations bound to this socket. Generations are unique
+    /// Live grant generation bound to this socket. Generations are unique
     /// per engine, so one holder can never release another holder's claim.
     holders: HashSet<u64>,
     opened_at: Instant,
-    last_used_at: Instant,
 }
 
 impl SharedSocket {
@@ -547,13 +535,11 @@ impl SharedSocket {
         Self {
             holders: HashSet::from([generation]),
             opened_at: now,
-            last_used_at: now,
         }
     }
 
-    fn expired(&self, now: Instant, ttl: &SharedSocketTtl) -> bool {
-        now.duration_since(self.opened_at) > ttl.absolute
-            || (self.holders.is_empty() && now.duration_since(self.last_used_at) > ttl.idle)
+    fn expired(&self, now: Instant, absolute_ttl: Duration) -> bool {
+        now.duration_since(self.opened_at) > absolute_ttl
     }
 }
 
@@ -564,20 +550,9 @@ struct PoolEntry {
     shared: Option<SharedSocket>,
 }
 
-#[derive(Clone, Copy)]
-struct SharedSocketTtl {
-    idle: Duration,
-    absolute: Duration,
-}
-
 fn claimed_ports() -> &'static StdMutex<HashMap<u16, usize>> {
     static CLAIMED: OnceLock<StdMutex<HashMap<u16, usize>>> = OnceLock::new();
     CLAIMED.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn live_pools() -> &'static StdMutex<Vec<Weak<PoolInner>>> {
-    static POOLS: OnceLock<StdMutex<Vec<Weak<PoolInner>>>> = OnceLock::new();
-    POOLS.get_or_init(|| StdMutex::new(Vec::new()))
 }
 
 fn loopback_port(url: &str) -> Option<u16> {
@@ -599,22 +574,6 @@ pub fn endpoint_port_is_grant_owned(url: &str) -> bool {
     loopback_port(url).is_some_and(|port| claimed_ports().lock().unwrap().contains_key(&port))
 }
 
-/// Close every parked (unheld) existing-profile socket in this process. Used
-/// when the person revokes all driver sessions: revocation must not leave an
-/// already-consented browser socket waiting for the next session.
-pub async fn close_parked_browser_sockets() -> usize {
-    let pools: Vec<Arc<PoolInner>> = {
-        let mut pools = live_pools().lock().unwrap();
-        pools.retain(|pool| pool.strong_count() > 0);
-        pools.iter().filter_map(Weak::upgrade).collect()
-    };
-    let mut closed = 0;
-    for pool in pools {
-        closed += pool.close_parked().await;
-    }
-    closed
-}
-
 /// Per-pool record of which endpoint URLs are grant-owned, so the global
 /// per-port marker is held exactly while at least one grant-owned entry for
 /// that port exists in this pool.
@@ -624,27 +583,27 @@ struct Markers {
     ports: HashMap<u16, usize>,
 }
 
+/// Which holders of an existing-profile socket still keep it in use.
+pub(crate) trait SharedSocketHolders: Send + Sync {
+    /// Whether any of `holders` keeps the socket usable at `now`.
+    fn keep_in_use(&self, holders: &HashSet<u64>, now: Instant) -> bool;
+}
+
 struct PoolInner {
     conns: Mutex<HashMap<String, PoolEntry>>,
     /// Serializes every browser-level dial for grant-owned sockets so two
     /// sessions can never open two sockets (and two consent prompts) at once.
     dial_gate: Mutex<()>,
     markers: StdMutex<Markers>,
-    ttl: SharedSocketTtl,
+    absolute_ttl: Duration,
+    holders: Option<Arc<dyn SharedSocketHolders>>,
 }
 
 impl PoolInner {
-    async fn close_parked(&self) -> usize {
-        let mut conns = self.conns.lock().await;
-        let parked: Vec<String> = conns
-            .iter()
-            .filter(|(_, entry)| entry.shared.as_ref().is_some_and(|s| s.holders.is_empty()))
-            .map(|(url, _)| url.clone())
-            .collect();
-        for url in &parked {
-            self.remove_entry(&mut conns, url);
-        }
-        parked.len()
+    fn in_use(&self, shared: &SharedSocket, now: Instant) -> bool {
+        self.holders
+            .as_ref()
+            .is_none_or(|holders| holders.keep_in_use(&shared.holders, now))
     }
 
     fn mark_shared(&self, url: &str) {
@@ -717,17 +676,29 @@ impl CdpPool {
     }
 
     pub fn new() -> Self {
-        Self::with_shared_socket_ttls(SHARED_SOCKET_IDLE_TTL, SHARED_SOCKET_ABSOLUTE_TTL)
+        Self::with_absolute_ttl_and_holders(SHARED_SOCKET_ABSOLUTE_TTL, None)
     }
 
-    pub(crate) fn with_shared_socket_ttls(idle: Duration, absolute: Duration) -> Self {
+    pub(crate) fn with_shared_socket_holders(holders: Arc<dyn SharedSocketHolders>) -> Self {
+        Self::with_absolute_ttl_and_holders(SHARED_SOCKET_ABSOLUTE_TTL, Some(holders))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_absolute_ttl(absolute_ttl: Duration) -> Self {
+        Self::with_absolute_ttl_and_holders(absolute_ttl, None)
+    }
+
+    fn with_absolute_ttl_and_holders(
+        absolute_ttl: Duration,
+        holders: Option<Arc<dyn SharedSocketHolders>>,
+    ) -> Self {
         let inner = Arc::new(PoolInner {
             conns: Mutex::new(HashMap::new()),
             dial_gate: Mutex::new(()),
             markers: StdMutex::new(Markers::default()),
-            ttl: SharedSocketTtl { idle, absolute },
+            absolute_ttl,
+            holders,
         });
-        live_pools().lock().unwrap().push(Arc::downgrade(&inner));
         Self { inner }
     }
 
@@ -773,11 +744,14 @@ impl CdpPool {
         let _dial = self.inner.dial_gate.lock().await;
         let stale = {
             let mut conns = self.inner.conns.lock().await;
+            let now = Instant::now();
             let stale = conns
                 .get(&key)
                 .filter(|entry| {
                     entry.shared.as_ref().is_some_and(|shared| {
-                        entry.conn.is_closed() || shared.expired(Instant::now(), &self.inner.ttl)
+                        entry.conn.is_closed()
+                            || shared.expired(now, self.inner.absolute_ttl)
+                            || !self.inner.in_use(shared, now)
                     })
                 })
                 .map(|entry| entry.conn.clone());
@@ -790,15 +764,17 @@ impl CdpPool {
             stale.close().await;
         }
         {
-            let now = Instant::now();
             let mut conns = self.inner.conns.lock().await;
+            let now = Instant::now();
             if let Some(entry) = conns.get_mut(&key).filter(|entry| entry.shared.is_some()) {
                 let shared = entry.shared.as_mut().expect("filtered grant-owned entry");
-                if entry.conn.is_closed() || shared.expired(now, &self.inner.ttl) {
+                if entry.conn.is_closed()
+                    || shared.expired(now, self.inner.absolute_ttl)
+                    || !self.inner.in_use(shared, now)
+                {
                     anyhow::bail!("the browser socket expired during claim");
                 }
                 shared.holders.insert(generation);
-                shared.last_used_at = now;
                 return Ok(entry.conn.clone());
             }
         }
@@ -823,7 +799,7 @@ impl CdpPool {
         Ok(conn)
     }
 
-    /// Reuse the shared socket only while `generation` still holds it.
+    /// Reuse the grant-owned socket only while `generation` still holds it.
     /// Closed sockets are not replaced here; reconnect is an explicit state
     /// transition owned by the browser engine.
     pub async fn get_existing(
@@ -846,10 +822,9 @@ impl CdpPool {
         if entry.conn.is_closed() {
             anyhow::bail!("the grant-owned browser socket is closed");
         }
-        if now.duration_since(shared.opened_at) > self.inner.ttl.absolute {
+        if shared.expired(now, self.inner.absolute_ttl) {
             anyhow::bail!("the grant-owned browser socket reached its absolute lifetime");
         }
-        shared.last_used_at = now;
         Ok(entry.conn.clone())
     }
 
@@ -860,9 +835,22 @@ impl CdpPool {
         old_generation: u64,
         _new_generation: u64,
     ) -> anyhow::Result<Arc<CdpConnection>> {
-        self.release_existing(ws_url, old_generation, SharedSocketRelease::Close)
-            .await;
+        self.release_existing(ws_url, old_generation).await;
         anyhow::bail!("reconnecting requires a fresh browser consent flow")
+    }
+
+    /// Whether any grant-owned socket for `ws_url` is open and within its
+    /// absolute bound.
+    pub async fn existing_socket_is_live(&self, ws_url: &str) -> bool {
+        let now = Instant::now();
+        let prefix = format!("{ws_url}/#cua-grant-");
+        let conns = self.inner.conns.lock().await;
+        conns.iter().any(|(key, entry)| {
+            key.starts_with(&prefix)
+                && entry.shared.as_ref().is_some_and(|shared| {
+                    !entry.conn.is_closed() && !shared.expired(now, self.inner.absolute_ttl)
+                })
+        })
     }
 
     /// Drop a (likely dead) unrestricted connection so the next call
@@ -878,12 +866,7 @@ impl CdpPool {
     }
 
     /// Release and close the grant's own socket even if clones remain.
-    pub async fn release_existing(
-        &self,
-        ws_url: &str,
-        generation: u64,
-        _mode: SharedSocketRelease,
-    ) {
+    pub async fn release_existing(&self, ws_url: &str, generation: u64) {
         let key = grant_socket_key(ws_url, generation);
         let mut conns = self.inner.conns.lock().await;
         let Some(entry) = conns.get(&key) else {
@@ -901,7 +884,7 @@ impl CdpPool {
         conn.close().await;
     }
 
-    /// Number of sessions holding the shared socket for `ws_url`, or `None`
+    /// Number of active grant-owned sockets for `ws_url`, or `None`
     /// when no grant-owned socket exists (diagnostics/tests).
     pub async fn shared_socket_holders(&self, ws_url: &str) -> Option<usize> {
         let conns = self.inner.conns.lock().await;
@@ -1000,8 +983,7 @@ mod tests {
         assert!(pool.get_existing(&url, 2).await.is_err());
         let reused = pool.get_existing(&url, 1).await.unwrap();
         assert!(Arc::ptr_eq(&claimed, &reused));
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert!(
             pool.get(&url).await.is_ok(),
             "closing the last holder releases ownership"
@@ -1056,8 +1038,7 @@ mod tests {
         assert_eq!(pool.shared_socket_holders(&url).await, Some(2));
 
         // A security close by one session leaves the other session's socket alone.
-        pool.release_existing(&url, 10, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 10).await;
         assert!(!b.is_closed());
         let still = pool.get_existing(&url, 11).await.unwrap();
         assert!(Arc::ptr_eq(&b, &still));
@@ -1067,8 +1048,7 @@ mod tests {
         );
 
         // Releasing a generation that never held the socket is a no-op.
-        pool.release_existing(&url, 99, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 99).await;
         assert_eq!(pool.shared_socket_holders(&url).await, Some(1));
         server.abort();
     }
@@ -1092,8 +1072,7 @@ mod tests {
             &first,
             &pool.claim_existing(&url, 1).await.unwrap()
         ));
-        pool.release_existing(&url, 1, SharedSocketRelease::Park)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert!(
             first.is_closed(),
             "release must close even while an Arc remains"
@@ -1108,8 +1087,7 @@ mod tests {
         let (url, dials, server) = counting_browser().await;
         let pool = CdpPool::new();
         let first = pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Park)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert_eq!(pool.shared_socket_holders(&url).await, None);
         assert!(
             !endpoint_port_is_grant_owned(&url),
@@ -1124,20 +1102,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_closes_socket_before_idle_bound() {
+    async fn release_closes_socket_immediately() {
         let (url, dials, server) = counting_browser().await;
-        let pool = CdpPool::with_shared_socket_ttls(
-            std::time::Duration::from_millis(50),
-            std::time::Duration::from_secs(3600),
-        );
+        let pool = CdpPool::with_absolute_ttl(std::time::Duration::from_secs(3600));
         pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Park)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        pool.release_existing(&url, 1).await;
         assert_eq!(
             pool.shared_socket_holders(&url).await,
             None,
-            "the reaper closes an idle parked socket"
+            "release closes the consented socket immediately"
         );
         assert!(!endpoint_port_is_grant_owned(&url));
 
@@ -1153,13 +1126,11 @@ mod tests {
     #[tokio::test]
     async fn socket_past_its_absolute_bound_is_not_joined() {
         let (url, dials, server) = counting_browser().await;
-        let pool = CdpPool::with_shared_socket_ttls(
-            std::time::Duration::from_secs(3600),
-            std::time::Duration::from_millis(50),
-        );
+        let pool = CdpPool::with_absolute_ttl(std::time::Duration::from_millis(50));
         let old = pool.claim_existing(&url, 1).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(pool.get_existing(&url, 1).await.is_err());
+        assert!(!pool.existing_socket_is_live(&url).await);
         let fresh = pool.claim_existing(&url, 2).await.unwrap();
         assert!(!Arc::ptr_eq(&old, &fresh));
         assert_eq!(dials.load(Ordering::SeqCst), 2);
@@ -1171,8 +1142,7 @@ mod tests {
         let (url, _dials, server) = counting_browser().await;
         let pool = CdpPool::new();
         pool.claim_existing(&url, 1).await.unwrap();
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert_eq!(pool.shared_socket_holders(&url).await, None);
         assert!(!endpoint_port_is_grant_owned(&url));
         server.abort();
@@ -1192,18 +1162,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_parked_preserves_live_sockets() {
+    async fn release_only_closes_the_released_endpoint() {
         let (parked_url, _d1, s1) = counting_browser().await;
         let (held_url, _d2, s2) = counting_browser().await;
         let pool = CdpPool::new();
         pool.claim_existing(&parked_url, 1).await.unwrap();
-        pool.release_existing(&parked_url, 1, SharedSocketRelease::Park)
-            .await;
+        pool.release_existing(&parked_url, 1).await;
         pool.claim_existing(&held_url, 2).await.unwrap();
 
-        assert_eq!(pool.inner.close_parked().await, 0);
         assert_eq!(pool.shared_socket_holders(&parked_url).await, None);
         assert_eq!(pool.shared_socket_holders(&held_url).await, Some(1));
+        assert!(pool.existing_socket_is_live(&held_url).await);
+        assert!(!pool.existing_socket_is_live(&parked_url).await);
         s1.abort();
         s2.abort();
     }
@@ -1280,8 +1250,7 @@ mod tests {
         let pool = CdpPool::new();
         let claimed = pool.claim_existing(&url, 1).await.unwrap();
         assert!(pool.reconnect_existing(&url, 1, 2).await.is_err());
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         assert!(claimed.is_closed());
         server.abort();
     }
@@ -1601,15 +1570,13 @@ mod tests {
             "each session gets its own flattened CDP session"
         );
 
-        pool.release_existing(&url, 1, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 1).await;
         log("session A: ended");
         let b = pool.get_existing(&url, 2).await.unwrap();
         attach_and_eval(b, target.clone()).await;
         log("session B: still working after A ended");
 
-        pool.release_existing(&url, 2, SharedSocketRelease::Park)
-            .await;
+        pool.release_existing(&url, 2).await;
         log("session B: ended (socket closed)");
         let c = pool.claim_existing(&url, 3).await.unwrap();
         assert!(
@@ -1618,8 +1585,7 @@ mod tests {
         );
         attach_and_eval(c, target).await;
         log("session C: working on its own socket");
-        pool.release_existing(&url, 3, SharedSocketRelease::Close)
-            .await;
+        pool.release_existing(&url, 3).await;
         log("session C: ended; socket closed");
     }
 }

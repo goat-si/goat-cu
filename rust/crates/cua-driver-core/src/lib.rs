@@ -115,6 +115,7 @@ pub mod delivery;
 pub mod deprecation;
 pub mod desktop_capture_scale;
 pub mod desktop_lease;
+pub mod dispatch_identity;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
@@ -131,6 +132,8 @@ pub mod input_resource;
 #[cfg(test)]
 mod input_resource_tests;
 pub mod interactive_input;
+#[cfg(any(unix, windows))]
+pub mod ipc;
 pub mod key_cancellation;
 pub mod key_pacing;
 pub mod launch_guard;
@@ -138,6 +141,7 @@ pub mod launch_guard;
 pub mod linux_sandbox;
 pub mod mcp_result;
 pub mod page;
+pub mod paths;
 pub mod perception_client;
 pub mod perception_tools;
 pub mod pointer_shape;
@@ -145,6 +149,7 @@ pub mod policy;
 pub mod post_action_wait;
 #[cfg(any(unix, windows))]
 mod private_artifact;
+pub mod process;
 mod protected_process;
 pub mod protocol;
 pub mod recording;
@@ -166,7 +171,6 @@ pub mod snapshot_compaction;
 pub mod snapshot_store;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
-pub mod socket_io;
 pub mod step_pacing;
 pub mod text_sanitize;
 pub mod timestamp;
@@ -177,9 +181,11 @@ pub mod tool_schema;
 pub mod tree_boundary;
 pub mod type_pacing;
 pub mod ui_tree_revision;
+pub mod unsupported_platform;
 pub mod video;
 pub mod video_ffmpeg;
 pub mod walk_budget;
+pub mod walk_defaults;
 pub mod window_basis;
 #[cfg(test)]
 mod window_basis_tests;

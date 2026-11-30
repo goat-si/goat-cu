@@ -56,12 +56,12 @@ pub use cursor::{
 };
 pub use inputs::{
     ActionTarget, CaptureScope, ClickButton, ClickInput, ClickPosition, ClipboardReadInput,
-    ClipboardWriteInput, CursorMotionSelection, DesktopScope, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput, LegacyClickInput,
-    ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
-    SetAgentCursorEnabledInput, SetAgentCursorMotionInput, SetAgentCursorThemeInput,
-    SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
+    ClipboardWriteInput, CursorBadgeSelection, CursorMotionSelection, DesktopScope, DragInput,
+    EndSessionInput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
+    GetScreenSizeInput, GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput,
+    LegacyClickInput, ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection,
+    ScrollInput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
     MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
@@ -71,14 +71,15 @@ pub use outputs::{
     ActionEscalationTarget, ActionEvidence, ActionEvidenceKind, ActionFocusRestoration,
     ActionFocusRestorationReason, ActionFocusRestorationStatus, ActionNextCall, ActionResult,
     ActionResultValidationError, ActionRoute, AgentOverlayCapture, AgentOverlayCaptureStatus,
-    ClipboardReadOutput, ClipboardWriteOutput, CursorMotionOutput, CursorPointOutput,
-    CursorPositionOutput, CursorThemeOutput, CursorVisualOutput, DesktopStateOutput,
-    EffectiveScope, EndSessionOutput, ErrorDisposition, GetAgentCursorStateOutput, InputDelivery,
-    ListSessionsOutput, OpenedSurface, OpenedSurfaceBounds, OpenedSurfaceKind, OpenedSurfaceTarget,
-    OpenedSurfacesStatus, RetrySafety, ScreenSizeOutput, SessionClientKindOutput,
+    ClipboardReadOutput, ClipboardWriteOutput, CursorBadgeOutput, CursorMotionOutput,
+    CursorPointOutput, CursorPositionOutput, CursorThemeOutput, CursorVisualOutput,
+    DesktopStateOutput, EffectiveScope, EndSessionOutput, ErrorDisposition,
+    GetAgentCursorStateOutput, InputDelivery, ListSessionsOutput, OpenedSurface,
+    OpenedSurfaceBounds, OpenedSurfaceKind, OpenedSurfaceTarget, OpenedSurfacesStatus, RetrySafety,
+    ScreenSizeOutput, SessionClientKindOutput,
     SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
-    SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput, SetAgentCursorThemeOutput,
-    StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
+    SetAgentCursorBadgeOutput, SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput,
+    SetAgentCursorThemeOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
 };
 pub use verification::{
     BoundsExpectation, ElementPredicate, ElementSelector, PredicateOutcome, StatePredicate,
