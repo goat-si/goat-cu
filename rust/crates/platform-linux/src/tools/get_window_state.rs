@@ -17,6 +17,7 @@ use super::impl_::{
     framed_elements_first, non_ax_escalation, popup_menu_elements, rects_intersect, ToolState,
     WindowOverlays,
 };
+use crate::routes::LinuxCapture as _;
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
@@ -1005,22 +1006,26 @@ impl Tool for GetWindowStateTool {
                         })
                         .map(|png| (png, None, crate::basis_eligibility::CapturePath::RootRegion))
                         .or_else(|_| {
-                            crate::wayland::screenshot_dispatch_with_pid(xid, pid).map(|png| {
-                                (
-                                    png,
-                                    None,
-                                    crate::basis_eligibility::CapturePath::WaylandDispatch,
-                                )
-                            })
+                            crate::routes::routes()
+                                .capture_window(xid, Some(pid))
+                                .map(|png| {
+                                    (
+                                        png,
+                                        None,
+                                        crate::basis_eligibility::CapturePath::WaylandDispatch,
+                                    )
+                                })
                         })
                 } else if wayland {
-                    crate::wayland::screenshot_dispatch_with_pid(xid, pid).map(|png| {
-                        (
-                            png,
-                            None,
-                            crate::basis_eligibility::CapturePath::WaylandDispatch,
-                        )
-                    })
+                    crate::routes::routes()
+                        .capture_window(xid, Some(pid))
+                        .map(|png| {
+                            (
+                                png,
+                                None,
+                                crate::basis_eligibility::CapturePath::WaylandDispatch,
+                            )
+                        })
                 } else {
                     crate::capture::screenshot_window_with_geometry(xid).map(|(png, geometry)| {
                         let path = if geometry.is_some() {

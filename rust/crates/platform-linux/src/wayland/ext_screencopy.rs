@@ -104,8 +104,8 @@ fn connect_capture_state(
 
 /// Capture the first `wl_output` via ext-image-copy-capture-v1, return raw
 /// PNG bytes. Falls back to the caller's next tier when the compositor
-/// doesn't expose the protocol — surface a typed anyhow::Error so the
-/// cascade in `screenshot_display_dispatch` can branch.
+/// doesn't expose the protocol — surface a typed anyhow::Error so
+/// `DisplayRoute::ExtImageCopy` can pass on to the portal.
 pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
     let (_conn, mut queue, mut state) = connect_capture_state(false)?;
     let qh = queue.handle();
