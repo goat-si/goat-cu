@@ -4231,7 +4231,10 @@ fn prepare_native_focus(
         Evidence::Known(role) if !role.is_empty() && role != "AXUnknown" => role,
         _ => return NativeFocusRoute::Refused("AXRole is unknown".into()),
     };
-    if !text_input_click_role(&role) || unsafe { super::set_value::file_name_cell(ptr) } {
+    if !text_input_click_role(&role)
+        || unsafe { super::set_value::file_name_cell(ptr) }
+        || crate::input::ax_actions::nearest_container_selection_state(leaf.as_ptr()).is_some()
+    {
         return NativeFocusRoute::Next;
     }
     use super::type_text::WebAreaClassification;
@@ -7764,7 +7767,8 @@ fn perform_ax_click(
         && ax_action == "AXPress"
         && modifiers.is_empty()
         && text_input_click_role(&role)
-        && !unsafe { super::set_value::file_name_cell(element) };
+        && !unsafe { super::set_value::file_name_cell(element) }
+        && crate::input::ax_actions::nearest_container_selection_state(element_ptr).is_none();
     let text_in_web_area = text_input_press
         && super::type_text::target_requires_pointer_focus(
             pid,
@@ -8100,7 +8104,13 @@ fn background_hit_uses_ax(focus_only: bool) -> bool {
 fn text_input_click_role(role: &str) -> bool {
     matches!(
         role,
-        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXSecureTextField" | "AXComboBox"
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXSecureTextField"
+            | "AXComboBox"
+            | "AXDateField"
+            | "AXTimeField"
     )
 }
 
@@ -8571,6 +8581,8 @@ mod text_and_web_routing_tests {
             "AXSearchField",
             "AXSecureTextField",
             "AXComboBox",
+            "AXDateField",
+            "AXTimeField",
         ] {
             assert!(text_input_click_role(role), "{role}");
         }
