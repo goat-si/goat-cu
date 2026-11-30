@@ -115,6 +115,7 @@ pub mod delivery;
 pub mod deprecation;
 pub mod desktop_capture_scale;
 pub mod desktop_lease;
+pub mod dispatch_identity;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
@@ -180,6 +181,7 @@ pub mod ui_tree_revision;
 pub mod video;
 pub mod video_ffmpeg;
 pub mod walk_budget;
+pub mod walk_defaults;
 pub mod window_basis;
 #[cfg(test)]
 mod window_basis_tests;

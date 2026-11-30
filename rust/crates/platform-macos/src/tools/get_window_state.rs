@@ -83,6 +83,13 @@ static HUNG_TARGET_BREAKER: std::sync::LazyLock<
 /// call may still be waiting on its messaging timeout.
 const AX_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The AX walker's own caps, which bound the saved walk defaults.
+pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
+    cua_driver_core::walk_defaults::WalkLimits {
+        max_elements: crate::ax::tree::DEFAULT_MAX_ELEMENTS,
+        max_depth: Some(crate::ax::tree::DEFAULT_MAX_DEPTH),
+    };
+
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "get_window_state".into(),
@@ -91,7 +98,8 @@ fn def() -> &'static ToolDef {
             `<snapshot_id>:N`, with `snapshot_id` in the header and structuredContent; \
             `tree_format:\"elements\"` returns the structured `elements` array instead, `\"both\"` both. \
             Actionable links may include their destination `url`, which can contain tokens. A \
-            read walks at most 250 nodes by default and says `truncated:true` when cut; raise \
+            read walks at most 250 nodes by default (or the saved `get_window_state.max_elements` \
+            from `set_config`; `get_config` shows it) and says `truncated:true` when cut; raise \
             `max_elements`, or narrow with `query` and `max_depth`. Query accepts `a|b` for either \
             alternative and reports zero matches. Long lists and tables are read last, \
             on-screen rows first; skipped off-screen rows show as one \"(offscreen rows: N ...)\" line \
@@ -157,12 +165,12 @@ fn def() -> &'static ToolDef {
                 "max_elements": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250 (2 000 with full_output:true); the response states when the tree was cut."
+                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with query or full_output:true); the response states when the tree was cut."
                 },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Cap on walk depth. Default 25."
+                    "description": "Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true)."
                 },
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_dimension": {
@@ -578,19 +586,12 @@ impl Tool for GetWindowStateTool {
             .and_then(|value| value.as_bool())
             == Some(true);
         let observation_only = display_only || verify_read;
-        // Optional caps — when omitted, fall back to the defaults baked into
-        // the AX walker. minimum:1 is keyed in the schema, but defend
-        // against 0 here as well so a misbehaving client can't disable the
-        // walk entirely.
-        let max_elements = view.max_elements(
-            &args,
-            crate::ax::tree::DEFAULT_MAX_ELEMENTS,
-            observation_only,
-        );
-        let max_depth = args
-            .get("max_depth")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as usize)
+        // Optional caps — when omitted, fall back to the saved defaults or
+        // the AX walker's own.
+        let walk_defaults = cua_driver_core::walk_defaults::active();
+        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        let max_depth = view
+            .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
@@ -1355,10 +1356,7 @@ impl Tool for GetWindowStateTool {
                     key: cua_driver_core::window_state_view::ViewKey {
                         query: query.clone(),
                         max_elements,
-                        max_depth: args
-                            .get("max_depth")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as usize),
+                        max_depth: Some(max_depth),
                     },
                     focus_probe: Some(&focus_probe),
                 },

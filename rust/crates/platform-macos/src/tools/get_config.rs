@@ -82,6 +82,9 @@ impl Tool for GetConfigTool {
             },
             "cursor": cursor_overlay::cursor_options::saved_config_json(),
             "capability_manifest": cua_driver_core::session_manifest::applied_capability_manifest_json(),
+            "get_window_state": cua_driver_core::walk_defaults::config_json(
+                super::get_window_state::WALK_LIMITS,
+            ),
             "fast_path": cua_driver_core::fast_path::wire::config_value(),
         }))
     }
