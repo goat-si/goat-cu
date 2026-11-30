@@ -200,6 +200,20 @@ impl Lane {
 /// A call's admission to the input lanes it needs. It is taken after
 /// consent, so a call still being authorized holds no lane, and released
 /// as one once the call's physical action returns.
+///
+/// The order is fixed so no two calls can wait on each other:
+///
+/// 1. [`Lane::Pid`] first. Claiming it never waits for its holder: a busy
+///    pid is refused at once.
+/// 2. [`Lane::Desktop`] last. It is the only lane that waits, and a call may
+///    wait for it while holding a pid lane. That cannot deadlock, because
+///    no call ever waits for a pid lane.
+///
+/// Browser tools take neither lane: they are not physical desktop actions,
+/// so [`requires_desktop_coordination`] is false for them. The browser
+/// operations that mutate a tab serialize on the browser engine's
+/// `MutationGates` instead. Nothing takes the desktop lane and then a
+/// browser gate.
 #[derive(Default)]
 struct InputAdmission {
     pid: Option<PidLane>,
@@ -1022,7 +1036,7 @@ fn deprecated_name_note(old: &str, new: &str) -> String {
 ///   `session.capture_scope.escalate` compatibility tokens
 /// - `agent_cursor.move`, `agent_cursor.set_enabled`,
 ///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
-///   `agent_cursor.state`
+///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`,
 ///   `recording.replay`, `recording.install_dependency`
 /// - `page.action`
@@ -1142,6 +1156,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "set_agent_cursor_enabled" => &["agent_cursor.set_enabled"],
         "set_agent_cursor_motion" => &["agent_cursor.set_motion"],
         "set_agent_cursor_theme" => &["agent_cursor.set_theme"],
+        "set_agent_cursor_badge" => &["agent_cursor.set_badge"],
         "get_agent_cursor_state" => &["agent_cursor.state"],
 
         // ── recording / replay ───────────────────────────────────────
@@ -2016,6 +2031,11 @@ impl ToolRegistry {
     /// Get a tool's ToolDef by name, or None if unknown.
     pub fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.tools.get(name).map(|t| t.def())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_tool(&self, name: &str) -> Option<&dyn Tool> {
+        self.tools.get(name).map(|tool| tool.as_ref())
     }
 
     /// List all tool names in registration order.
@@ -2981,16 +3001,15 @@ impl ToolRegistry {
                     | "browser_fill_secret"
             );
         let private_consent_turn = is_existing_profile_prepare(resolved_name, &args);
-        // GOAT: every app- or desktop-changing call coordinates (fail closed), across
-        // processes through the file lease and in process through the coordinator
-        // and the upstream desktop lane, whose lease platform workers clone.
-        let coordinate = changes_app_or_desktop_state(tool.def(), resolved_name, &args)
-            && requires_desktop_coordination(
-                resolved_name,
-                &args,
-                tool.has_independent_input_lane(&args),
-            );
-        let file_lease = if coordinate {
+        // GOAT: every app- or desktop-changing call coordinates (fail closed)
+        // across processes through the file lease and in process through the
+        // coordinator; the upstream desktop lane only gates physical desktop
+        // actions (keeping browser tools off the desktop lane, #8450).
+        let independent_lane = tool.has_independent_input_lane(&args);
+        let coordinate_lease = changes_app_or_desktop_state(tool.def(), resolved_name, &args)
+            && !uses_independent_background_lane(&args, independent_lane);
+        let coordinate_lane = requires_desktop_coordination(resolved_name, &args, independent_lane);
+        let file_lease = if coordinate_lease {
             let owner = runtime_session.clone().unwrap_or_else(|| {
                 crate::desktop_lease::runtime_owner(&context.runtime_scope_key())
             });
@@ -3033,7 +3052,7 @@ impl ToolRegistry {
         } else {
             None
         };
-        let lane_refusal = if coordinate {
+        let lane_refusal = if coordinate_lane {
             match self.desktop_lane.acquire().await {
                 Ok(call) => {
                     input_admission.desktop = Some(call);
@@ -4211,6 +4230,7 @@ fn changes_app_or_desktop_state(def: &ToolDef, tool: &str, args: &Value) -> bool
                 | "set_agent_cursor_enabled"
                 | "set_agent_cursor_motion"
                 | "set_agent_cursor_theme"
+                | "set_agent_cursor_badge"
                 | "replay_trajectory"
                 | "history_status"
                 | "history_query"
@@ -4228,7 +4248,7 @@ fn changes_app_or_desktop_state(def: &ToolDef, tool: &str, args: &Value) -> bool
     }
 }
 
-fn requires_desktop_coordination(_tool: &str, args: &Value, independent_lane: bool) -> bool {
+fn uses_independent_background_lane(args: &Value, independent_lane: bool) -> bool {
     // Only an implementation-attested, exact-window background route can
     // leave the shared lane. Explicit desktop and foreground calls never do.
     let exact_background_window = args["pid"].as_u64().is_some_and(|pid| pid > 0)
@@ -4237,7 +4257,18 @@ fn requires_desktop_coordination(_tool: &str, args: &Value, independent_lane: bo
         && args.pointer("/target/kind").and_then(Value::as_str) != Some("desktop")
         && args["delivery_mode"] != "foreground"
         && args["dispatch"] != "foreground";
-    !(independent_lane && exact_background_window)
+    independent_lane && exact_background_window
+}
+
+pub(crate) fn requires_desktop_coordination(
+    tool: &str,
+    args: &Value,
+    independent_lane: bool,
+) -> bool {
+    if !is_physical_desktop_action(tool) {
+        return false;
+    }
+    !uses_independent_background_lane(args, independent_lane)
 }
 
 /// Bucket that owns the processes a call is allowed to terminate.
@@ -10272,6 +10303,7 @@ resources:
             ("set_agent_cursor_enabled", serde_json::json!({}), false),
             ("set_agent_cursor_motion", serde_json::json!({}), false),
             ("set_agent_cursor_theme", serde_json::json!({}), false),
+            ("set_agent_cursor_badge", serde_json::json!({}), false),
         ] {
             assert_eq!(
                 super::changes_app_or_desktop_state(&def, tool, &args),
@@ -10431,20 +10463,16 @@ resources:
     #[test]
     fn every_native_action_result_tool_takes_the_desktop_lane() {
         use super::is_physical_desktop_action;
-        for name in cua_driver_contract::ACTION_RESULT_TOOLS {
-            assert_eq!(
-                is_physical_desktop_action(name),
-                !name.starts_with("browser_"),
-                "{name}"
-            );
+        // Browser tools are exempt; the browser engine's registration test
+        // owns that contract.
+        for name in cua_driver_contract::ACTION_RESULT_TOOLS
+            .iter()
+            .filter(|name| !name.starts_with("browser_"))
+        {
+            assert!(is_physical_desktop_action(name), "{name}");
         }
         assert!(is_physical_desktop_action("bring_to_front"));
-        for name in [
-            "get_window_state",
-            "screenshot",
-            "launch_app",
-            "browser_click",
-        ] {
+        for name in ["get_window_state", "screenshot", "launch_app"] {
             assert!(!is_physical_desktop_action(name), "{name}");
         }
     }
@@ -11269,6 +11297,7 @@ mod capability_tests {
         "set_agent_cursor_enabled",
         "set_agent_cursor_motion",
         "set_agent_cursor_theme",
+        "set_agent_cursor_badge",
         "get_agent_cursor_state",
         // recording / replay
         "start_recording",
@@ -11365,6 +11394,7 @@ mod capability_tests {
         "agent_cursor.set_enabled",
         "agent_cursor.set_motion",
         "agent_cursor.set_theme",
+        "agent_cursor.set_badge",
         "agent_cursor.state",
         // recording
         "recording.start",

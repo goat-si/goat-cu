@@ -962,6 +962,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
         | "set_agent_cursor_theme"
+        | "set_agent_cursor_badge"
         | "select_text"
         | "menu_bar_extras" => RiskClass::R1,
 
@@ -2343,6 +2344,12 @@ mod wave400f2_tests {
         let select = classify_tool_call("select_text", &serde_json::json!({}));
         assert_eq!(select.class, RiskClass::R1);
         assert_eq!(select.enforcement, RiskEnforcement::Active);
+        let badge = classify_tool_call(
+            "set_agent_cursor_badge",
+            &serde_json::json!({"show_session_label": false}),
+        );
+        assert_eq!(badge.class, RiskClass::R1);
+        assert_eq!(badge.enforcement, RiskEnforcement::MetadataOnly);
         for (operation, class, adapter) in [
             ("system", RiskClass::R0, None),
             ("list", RiskClass::R2, Some("private_observation")),
