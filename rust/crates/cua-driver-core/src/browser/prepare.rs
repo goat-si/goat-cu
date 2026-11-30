@@ -41,13 +41,7 @@ struct PendingSocketProbe {
 impl PendingSocketProbe {
     async fn release(&mut self) {
         if let Some(generation) = self.generation {
-            self.pool
-                .release_existing(
-                    &self.ws_url,
-                    generation,
-                    super::cdp_ws::SharedSocketRelease::Close,
-                )
-                .await;
+            self.pool.release_existing(&self.ws_url, generation).await;
             self.generation = None;
         }
     }
@@ -62,12 +56,7 @@ impl Drop for PendingSocketProbe {
         let ws_url = self.ws_url.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                pool.release_existing(
-                    &ws_url,
-                    generation,
-                    super::cdp_ws::SharedSocketRelease::Close,
-                )
-                .await;
+                pool.release_existing(&ws_url, generation).await;
             });
         }
     }
@@ -2128,13 +2117,11 @@ impl BrowserEngine {
             cleanup_remote_debugging,
             protected_consent,
         );
+        // GOAT (#304): consented CDP sockets are never parked or shared across
+        // grants. Close the replaced grant's socket and revoke its consent.
         if let Some(previous) = previous_grant {
             self.pool
-                .release_existing(
-                    &previous.endpoint_ws_url,
-                    previous.generation,
-                    super::cdp_ws::SharedSocketRelease::Park,
-                )
+                .release_existing(&previous.endpoint_ws_url, previous.generation)
                 .await;
             if let Some(protected) = previous.protected_consent.as_ref() {
                 self.approval_broker.revoke(protected).await;
