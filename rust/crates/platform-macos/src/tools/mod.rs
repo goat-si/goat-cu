@@ -337,9 +337,10 @@ fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
 ) -> Box<dyn Tool> {
-    Box::new(stray_popup::StrayPopupSweep::new(Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone()),
-    )))
+    Box::new(PidOnlyWindowTargetGuard::new(
+        Box::new(stray_popup::StrayPopupSweep::new(Box::new(tool))),
+        candidates.clone(),
+    ))
 }
 
 /// [`pid_window_guarded`] for keyboard tools: when several visible windows
@@ -349,10 +350,13 @@ fn pid_keyboard_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
 ) -> Box<dyn Tool> {
-    Box::new(stray_popup::StrayPopupSweep::new(Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_fallback_resolver(Arc::new(pid_focused_window)),
-    )))
+    Box::new(
+        PidOnlyWindowTargetGuard::new(
+            Box::new(stray_popup::StrayPopupSweep::new(Box::new(tool))),
+            candidates.clone(),
+        )
+        .with_fallback_resolver(Arc::new(pid_focused_window)),
+    )
 }
 
 /// Runs a tool's pure argument check before `inner` (a window guard), so a

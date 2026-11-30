@@ -1976,12 +1976,6 @@ impl ClickTool {
         // delivery_mode: per-call ladder rung. Foreground briefly activates the
         // target for both AX and pixel paths, then restores the prior app.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
-        // The person is working in this app: nothing is sent.
-        if !delivery_mode.is_foreground() {
-            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
-                return refusal;
-            }
-        }
         // Reject unknown buttons explicitly so silent left-click fall-through can't
         // mask a typo. Keep "" → default left for old clients that never sent the field.
         if !matches!(button_str.as_str(), "" | "left" | "right" | "middle") {
@@ -2018,6 +2012,13 @@ impl ClickTool {
                 }
             };
             if let Err(refusal) = crate::save_panel::guard_target_action(pid, window_id, action) {
+                return refusal;
+            }
+        }
+
+        // The person is working in this app: nothing is sent.
+        if !delivery_mode.is_foreground() {
+            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
                 return refusal;
             }
         }

@@ -1119,6 +1119,10 @@ pub(crate) mod fixture {
     pub(super) fn shown() -> Option<PanelShown> {
         SHOWN.with(|slot| slot.borrow().clone())
     }
+
+    pub(crate) fn is_active_for_pid(pid: i32) -> bool {
+        SHOWN.with(|slot| slot.borrow().as_ref().is_some_and(|s| s.pid == pid))
+    }
 }
 
 #[cfg(test)]
@@ -1534,6 +1538,12 @@ mod tests {
             ),
         ];
 
+        let is_xpc_panel = |w: &crate::windows::WindowInfo| {
+            crate::windows::is_open_or_save_panel_window_with(w, |pid| {
+                (pid == xpc_pid).then(|| SAVE_PANEL_SERVICE_BUNDLE.to_string())
+            })
+        };
+
         // Even when probe_ax_panel(host_pid) misses the out-of-process XPC sheet
         // (direct_probe returns None), targeting (host_pid, host_wid) must cross-scan
         // the XPC panel window and fail closed.
@@ -1548,7 +1558,7 @@ mod tests {
             |_, _| None,
             || windows.clone(),
             || Some(other_pid),
-            crate::windows::is_open_or_save_panel_window,
+            is_xpc_panel,
             |_, _| LivePanelContext {
                 panel_dir: None,
                 proposed_filename: None,
@@ -1592,7 +1602,7 @@ mod tests {
             |_, _| None,
             || standalone_windows,
             || Some(host_pid),
-            crate::windows::is_open_or_save_panel_window,
+            is_xpc_panel,
             |_, _| LivePanelContext {
                 panel_dir: Some(PathBuf::from("/Users/alice/.ssh")),
                 proposed_filename: Some("id_rsa".into()),
@@ -1615,7 +1625,7 @@ mod tests {
             |_, _| None,
             || windows,
             || Some(host_pid),
-            crate::windows::is_open_or_save_panel_window,
+            is_xpc_panel,
             |_, _| LivePanelContext {
                 panel_dir: None,
                 proposed_filename: None,
