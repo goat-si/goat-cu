@@ -58,6 +58,10 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), ToolResult> {
     if let Some(shown) = fixture::shown().filter(|shown| shown.owned_by(pid)) {
         return Err(shown.refusal().result());
     }
+    #[cfg(test)]
+    if crate::save_panel::fixture::is_active_for_pid(pid) {
+        return Ok(());
+    }
     let owner = Owner::of(pid);
     let protected = match owner.kind {
         PromptOwner::None => false,

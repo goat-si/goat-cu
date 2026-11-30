@@ -8,10 +8,15 @@
 //! `effect_started: false` instead of stalling against empty accessibility
 //! trees while the login session is locked.
 
+#[cfg(not(test))]
 use core_foundation::base::{CFType, TCFType};
+#[cfg(not(test))]
 use core_foundation::boolean::CFBoolean;
+#[cfg(not(test))]
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+#[cfg(not(test))]
 use core_foundation::number::CFNumber;
+#[cfg(not(test))]
 use core_foundation::string::CFString;
 use cua_driver_contract::ErrorDisposition;
 use cua_driver_core::protocol::ToolResult;
@@ -19,6 +24,7 @@ use cua_driver_core::protocol::ToolResult;
 /// Machine-readable refusal code when the macOS session screen is locked.
 pub const SCREEN_LOCKED_CODE: &str = "screen_locked";
 
+#[cfg(not(test))]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
@@ -39,9 +45,10 @@ pub(crate) fn parse_lock_flag(boolean: Option<bool>, number: Option<i64>) -> boo
 /// non-GUI session) or when the key is absent/false.
 pub fn is_screen_locked() -> bool {
     #[cfg(test)]
-    if let Some(override_locked) = fixture::locked() {
-        return override_locked;
+    {
+        fixture::locked().unwrap_or(false)
     }
+    #[cfg(not(test))]
     unsafe {
         let raw = CGSessionCopyCurrentDictionary();
         if raw.is_null() {

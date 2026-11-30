@@ -348,18 +348,18 @@ impl RightClickTool {
             );
         }
 
-        // The person is working in this app: nothing is sent.
-        if !delivery_mode.is_foreground() {
-            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
-                return refusal;
-            }
-        }
         if let Err(refusal) = crate::save_panel::guard_target_action(
             pid,
             window_id,
             crate::save_panel::SavePanelAction::RightClick,
         ) {
             return refusal;
+        }
+        // The person is working in this app: nothing is sent.
+        if !delivery_mode.is_foreground() {
+            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
+                return refusal;
+            }
         }
 
         // ── AX element path ──────────────────────────────────────────────────

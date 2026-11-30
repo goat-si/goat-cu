@@ -344,18 +344,18 @@ impl DragTool {
             return window_id_required(fg);
         };
         let window_id = Some(wid);
-        // The person is working in this app: nothing is sent.
-        if !fg {
-            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
-                return refusal;
-            }
-        }
         if let Err(refusal) = crate::save_panel::guard_target_action(
             pid,
             window_id,
             crate::save_panel::SavePanelAction::Drag,
         ) {
             return refusal;
+        }
+        // The person is working in this app: nothing is sent.
+        if !fg {
+            if let Err(refusal) = super::gate_user_takeover(pid, window_id) {
+                return refusal;
+            }
         }
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);

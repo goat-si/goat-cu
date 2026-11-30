@@ -1178,11 +1178,22 @@ pub fn is_open_or_save_panel_owner(owner: &WindowOwner) -> bool {
     )
 }
 
+/// Pure form of [`is_open_or_save_panel_window`] with an injectable bundle-id lookup.
+pub(crate) fn is_open_or_save_panel_window_with<F>(
+    window: &WindowInfo,
+    bundle_id_for_pid: F,
+) -> bool
+where
+    F: FnOnce(i32) -> Option<String>,
+{
+    is_open_or_save_panel_app_name(&window.app_name)
+        || bundle_id_for_pid(window.pid).as_deref()
+            == Some(crate::save_panel::SAVE_PANEL_SERVICE_BUNDLE)
+}
+
 /// Whether `window` is owned by macOS's out-of-process Open/Save panel service.
 pub fn is_open_or_save_panel_window(window: &WindowInfo) -> bool {
-    is_open_or_save_panel_app_name(&window.app_name)
-        || crate::apps::bundle_id_for_pid(window.pid).as_deref()
-            == Some(crate::save_panel::SAVE_PANEL_SERVICE_BUNDLE)
+    is_open_or_save_panel_window_with(window, crate::apps::bundle_id_for_pid)
 }
 
 /// Pure form of [`resolve_window_owner`] over an already-enumerated window
