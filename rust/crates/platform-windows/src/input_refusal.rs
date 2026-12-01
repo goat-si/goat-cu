@@ -249,6 +249,18 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
     if !refused {
         return result;
     }
+    // Already reported (the refusal recorded this input itself).
+    let listed = |value: Option<&Value>| {
+        value
+            .and_then(|value| value.get("prepared_side_effects"))
+            .and_then(Value::as_array)
+            .is_some_and(|effects| effects.iter().any(|listed| listed == effect))
+    };
+    if let Some(structured) = result.structured_content.as_ref() {
+        if listed(Some(structured)) || listed(structured.get("refusal")) {
+            return result;
+        }
+    }
     let label = effect.replace('_', " ");
     let corrected = |text: &str| sent_before_refusal(text, &label);
     for content in &mut result.content {
@@ -269,6 +281,13 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
     }
     if let Some(Value::String(message)) = structured.get_mut("message") {
         *message = corrected(message);
+    }
+    // A result with a refusal object that also lists prepared side effects at
+    // the top level (the cancellation result) gets the input in both places.
+    if structured.get("refusal").is_some_and(Value::is_object) {
+        if let Some(Value::Array(effects)) = structured.get_mut("prepared_side_effects") {
+            effects.push(json!(effect));
+        }
     }
     let holder = match structured.get_mut("refusal") {
         Some(refusal) if refusal.is_object() => refusal,
@@ -698,5 +717,22 @@ mod tests {
             error.to_string(),
             "typed 2 of 5 units; the focus click was already sent, but the requested input was not after the foreground changed"
         );
+    }
+
+    #[test]
+    fn reporting_a_sent_input_twice_changes_nothing() {
+        let refused = InputRefused::new(WINDOW_OCCLUDED, "covered", "Covered. Nothing was sent.")
+            .after_prior_input("focus_click")
+            .tool_result();
+        let before = refused.structured_content.clone();
+        let again = after_sent_input(refused, "focus_click");
+        assert_eq!(again.structured_content, before);
+        match &again.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
+                text,
+                "Covered. The focus click was already sent, but the requested input was not."
+            ),
+            other => panic!("unexpected content {other:?}"),
+        }
     }
 }
