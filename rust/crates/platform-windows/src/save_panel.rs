@@ -118,6 +118,45 @@ fn is_single_click(input: &DialogInput<'_>) -> bool {
     matches!(input, DialogInput::Click { double: false, .. })
 }
 
+/// Whether this input can commit the dialog (save or open its destination).
+/// Edits that cannot commit stay allowed while the name is still incomplete,
+/// so a prefilled or half-typed name without an extension can be finished.
+/// `click_misses_commit_targets`: a hit test showed a single click lands
+/// inside the dialog, off its OK button and off the item list (which can
+/// open an item on a single click).
+pub fn may_commit(input: &DialogInput<'_>, click_misses_commit_targets: bool) -> bool {
+    let commits = |key: &str| {
+        ["enter", "return", "space", "spacebar"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            // Alt chords reach button accelerators such as Save.
+            || key.eq_ignore_ascii_case("alt")
+    };
+    match input {
+        DialogInput::Click { double, .. } => *double || !click_misses_commit_targets,
+        DialogInput::Key { key, modifiers } => {
+            commits(key) || modifiers.iter().any(|modifier| commits(modifier))
+        }
+        DialogInput::Hotkey { keys } => keys.iter().any(|key| commits(key)),
+        DialogInput::TypeText { text } => text.contains(['\r', '\n']),
+        DialogInput::SetValue { .. } => false,
+        DialogInput::Generic => true,
+    }
+}
+
+/// The file names a committing input would commit: the current name, or for
+/// typed text with a line break, the text before it (appended to the current
+/// name or replacing a selection).
+pub fn committed_names(input: &DialogInput<'_>, current: &str) -> Vec<String> {
+    if let DialogInput::TypeText { text } = input {
+        let first = text.split(['\r', '\n']).next().unwrap_or("").trim();
+        if !first.is_empty() {
+            return vec![format!("{current}{first}"), first.to_owned()];
+        }
+    }
+    vec![current.to_owned()]
+}
+
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
     match input {
         DialogInput::Key { key, modifiers } => {
@@ -594,6 +633,7 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         }
         let mut cancel_hit = false;
         let mut item_list_hit = false;
+        let mut click_misses_commit_targets = false;
         if let DialogInput::Click {
             screen_point: Some((x, y)),
             ..
@@ -611,6 +651,9 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     &class(first),
                     GetParent(first).ok() == Some(root),
                 );
+                // Any button with the OK id (Save, Open) commits.
+                let ok_button = GetDlgCtrlID(first) == 1 && class(first) == "Button";
+                click_misses_commit_targets = !ok_button && !item_list_hit;
             }
         }
         let facts = DialogFacts {
@@ -678,8 +721,11 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             });
         let selected = filter.and_then(|w| selected_filter(w));
         let candidates = candidate_names(input, &state.filename);
-        for candidate in &candidates {
-            check_file_type(selected.as_deref(), candidate)?;
+        // The extension and file-type rules apply to what the input commits.
+        if may_commit(input, click_misses_commit_targets) {
+            for name in committed_names(input, &state.filename) {
+                check_file_type(selected.as_deref(), &name)?;
+            }
         }
         let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
         let resolved_folders = KnownFolders {
@@ -1186,5 +1232,80 @@ mod tests {
             Some(&folders())
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_committing_input_needs_an_explicit_extension() {
+        let none: &[String] = &[];
+        let key =
+            |key: &'static str, modifiers: &'static [String]| DialogInput::Key { key, modifiers };
+        // Typing, Backspace and value writes into a prefilled "Untitled" or a
+        // half-typed "report" do not commit, so the name can be finished.
+        assert!(!may_commit(
+            &DialogInput::TypeText { text: "report" },
+            false
+        ));
+        assert!(!may_commit(&DialogInput::TypeText { text: ".txt" }, false));
+        assert!(!may_commit(&key("backspace", none), false));
+        assert!(!may_commit(
+            &DialogInput::SetValue { value: "report" },
+            false
+        ));
+        // A click known to land off the OK button and the item list.
+        assert!(!may_commit(
+            &DialogInput::Click {
+                screen_point: Some((1, 1)),
+                double: false
+            },
+            true
+        ));
+        // These can commit.
+        assert!(may_commit(&key("enter", none), false));
+        assert!(may_commit(&key("space", none), false));
+        assert!(may_commit(
+            &DialogInput::TypeText { text: "report\n" },
+            false
+        ));
+        assert!(may_commit(
+            &DialogInput::Click {
+                screen_point: None,
+                double: false
+            },
+            false
+        ));
+        assert!(may_commit(&DialogInput::Generic, true));
+        let alt_s = vec!["alt".to_string(), "s".to_string()];
+        assert!(may_commit(&DialogInput::Hotkey { keys: &alt_s }, false));
+    }
+
+    #[test]
+    fn committed_names_follow_typed_text() {
+        assert_eq!(
+            committed_names(&DialogInput::TypeText { text: ".txt\n" }, "report"),
+            vec!["report.txt".to_string(), ".txt".to_string()]
+        );
+        assert_eq!(
+            committed_names(&DialogInput::TypeText { text: "\n" }, "Untitled"),
+            vec!["Untitled".to_string()]
+        );
+        let none: &[String] = &[];
+        assert_eq!(
+            committed_names(
+                &DialogInput::Key {
+                    key: "enter",
+                    modifiers: none
+                },
+                "report.txt"
+            ),
+            vec!["report.txt".to_string()]
+        );
+        // Finishing a half-typed name passes the extension rule once committed.
+        for name in committed_names(&DialogInput::TypeText { text: ".txt\n" }, "report")
+            .iter()
+            .take(1)
+        {
+            assert!(check_file_type(None, name).is_ok());
+        }
+        assert!(check_file_type(None, "Untitled").is_err());
     }
 }

@@ -152,6 +152,17 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
         return result;
     }
     structured["nothing_sent"] = Value::Bool(false);
+    let label = effect.replace('_', " ");
+    let corrected = |text: &str| sent_before_refusal(text, &label);
+    if let Some(Value::String(message)) = structured
+        .get_mut("refusal")
+        .and_then(|refusal| refusal.get_mut("message"))
+    {
+        *message = corrected(message);
+    }
+    if let Some(Value::String(message)) = structured.get_mut("message") {
+        *message = corrected(message);
+    }
     let holder = match structured.get_mut("refusal") {
         Some(refusal) if refusal.is_object() => refusal,
         _ => structured,
@@ -160,7 +171,26 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
         Some(Value::Array(effects)) => effects.push(json!(effect)),
         _ => holder["prepared_side_effects"] = json!([effect]),
     }
+    for content in &mut result.content {
+        if let cua_driver_core::protocol::Content::Text { text, .. } = content {
+            *text = corrected(text);
+        }
+    }
     result
+}
+
+/// A refusal sentence corrected for input that was already sent: "Nothing
+/// was sent" becomes what was, and any other text gains a note saying so.
+fn sent_before_refusal(text: &str, label: &str) -> String {
+    for claim in ["Nothing was sent", "nothing was sent"] {
+        if text.contains(claim) {
+            return text.replace(
+                claim,
+                &format!("The {label} was already sent, but nothing else was"),
+            );
+        }
+    }
+    format!("{text} The {label} was already sent before this refusal.")
 }
 
 #[cfg(test)]
@@ -229,6 +259,27 @@ mod tests {
 
     #[test]
     fn a_refusal_after_a_focus_click_says_the_click_was_sent() {
+        let refused = InputRefused::new(
+            SAVE_PANEL_RESTRICTED,
+            "restricted",
+            "This destination is restricted. Nothing was sent.",
+        )
+        .tool_result();
+        let corrected = after_sent_input(refused, "focus_click");
+        let expected =
+            "This destination is restricted. The focus click was already sent, but nothing else was.";
+        match &corrected.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(text, expected),
+            other => panic!("unexpected content {other:?}"),
+        }
+        let structured = corrected.structured_content.unwrap();
+        assert_eq!(structured["refusal"]["message"], expected);
+        // Text without the claim gains a note instead.
+        assert_eq!(
+            sent_before_refusal("Refused.", "focus click"),
+            "Refused. The focus click was already sent before this refusal."
+        );
+
         let refused = InputRefused::new(SAVE_PANEL_RESTRICTED, "restricted", "no").tool_result();
         let structured = after_sent_input(refused, "focus_click")
             .structured_content
