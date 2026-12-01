@@ -255,45 +255,16 @@ fn replace_nothing_sent_claims(text: &str, replacement: impl Fn(&str) -> String)
     found.then_some(corrected)
 }
 
-/// A refusal sentence corrected for input that was already sent. A narrow
-/// claim ("no key was sent") stays true and gains a note; "nothing was sent"
-/// does not, and becomes what was. Neither form claims the sent input was the
-/// only one: window activation may also have sent an assist key press.
+/// A refusal sentence corrected for input that was already sent: every claim
+/// that nothing, no input or no key went out becomes "the {label} was
+/// already sent, but the requested input was not". That stays true whatever
+/// else went out, such as an assist key press that window activation sent,
+/// which is never the requested input. Text without a claim gains a note.
 fn sent_before_refusal(text: &str, label: &str) -> String {
-    let mut corrected = String::with_capacity(text.len() + 64);
-    let mut rest = text;
-    let mut found = false;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let earliest = NOTHING_SENT_CLAIMS
-            .iter()
-            .filter_map(|claim| lower.find(claim).map(|at| (at, *claim)))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, claim)) = earliest else {
-            break;
-        };
-        found = true;
-        corrected.push_str(&rest[..at]);
-        let original = &rest[at..at + claim.len()];
-        if claim == "nothing was sent" {
-            let article = if original.starts_with(|c: char| c.is_ascii_uppercase()) {
-                "The"
-            } else {
-                "the"
-            };
-            corrected.push_str(&format!(
-                "{article} {label} was already sent, but the requested input was not"
-            ));
-        } else {
-            corrected.push_str(&format!("{original} (the {label} was already sent)"));
-        }
-        rest = &rest[at + claim.len()..];
-    }
-    if !found {
-        return format!("{text} The {label} was already sent before this refusal.");
-    }
-    corrected.push_str(rest);
-    corrected
+    replace_nothing_sent_claims(text, |article| {
+        format!("{article} {label} was already sent, but the requested input was not")
+    })
+    .unwrap_or_else(|| format!("{text} The {label} was already sent before this refusal."))
 }
 
 #[cfg(test)]
@@ -433,7 +404,7 @@ mod tests {
         match &corrected.content[0] {
             cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
                 text,
-                "foreground_unavailable: Windows refused the foreground change; no input was sent (the focus click was already sent). Retry."
+                "foreground_unavailable: Windows refused the foreground change; the focus click was already sent, but the requested input was not. Retry."
             ),
             other => panic!("unexpected content {other:?}"),
         }
@@ -443,7 +414,7 @@ mod tests {
         // Every phrasing of the claim is corrected, including repeats.
         assert_eq!(
             sent_before_refusal("No key was sent; no keyboard input was sent.", "focus click"),
-            "No key was sent (the focus click was already sent); no keyboard input was sent (the focus click was already sent)."
+            "The focus click was already sent, but the requested input was not; the focus click was already sent, but the requested input was not."
         );
         // A successful result is left alone.
         let ok = ToolResult::text("sent");
@@ -545,9 +516,11 @@ mod tests {
         };
         assert_eq!(
             text,
-            "foreground_unavailable: the foreground changed while waiting for activation; no key was sent (the focus click was already sent) and the foreign foreground was left unchanged"
+            "foreground_unavailable: the foreground changed while waiting for activation; the focus click was already sent, but the requested input was not and the foreign foreground was left unchanged"
         );
-        assert!(!text.contains("nothing else"), "{text}");
+        for claim in NOTHING_SENT_CLAIMS {
+            assert!(!text.to_ascii_lowercase().contains(claim), "{text}");
+        }
         let structured = corrected.structured_content.unwrap();
         assert_eq!(structured["nothing_sent"], false);
     }
