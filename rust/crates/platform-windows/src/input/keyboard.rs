@@ -1157,6 +1157,37 @@ fn with_confirmed_foreground<T>(
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
+    // The focus step notes a click it sends (an element's fallback focus
+    // click). Clear a stale note, run the whole transaction, then report the
+    // click on whatever error finally comes out: a refusal, a stalled drain,
+    // a cancellation or a lost foreground.
+    crate::input_refusal::take_focus_step_click();
+    let result = confirmed_foreground_transaction(target, operation, focus, body);
+    if !crate::input_refusal::take_focus_step_click() {
+        return result;
+    }
+    result.map_err(
+        |error| match error.downcast::<crate::input_refusal::InputRefused>() {
+            Ok(refusal) => refusal.after_prior_input("focus_click").into(),
+            // Other failures keep their type (partial-delivery reports stay as
+            // they are) and say in their text that the click went.
+            Err(error) => {
+                let message = crate::input_refusal::note_prior_input_in_text(
+                    &error.to_string(),
+                    "focus click",
+                );
+                error.context(message)
+            }
+        },
+    )
+}
+
+fn confirmed_foreground_transaction<T>(
+    target: HWND,
+    operation: &str,
+    focus: impl FnOnce() -> Result<()>,
+    body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
+) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
     // Whether activation had to send an assist key press: a later refusal
     // must not claim that nothing was sent.
@@ -1226,8 +1257,6 @@ fn with_confirmed_foreground<T>(
             turn = crate::typing_turn::unproven_target_foreground(current == target);
             bail!("foreground_unavailable: exact target or its identity was not proven before focus; no key was sent and the current foreground was left unchanged");
         }
-        // A focus step that clicks notes it; clear any stale note first.
-        crate::input_refusal::take_focus_step_click();
         focus()?;
         let deadline = Instant::now() + Duration::from_millis(250);
         let actual = loop {
@@ -1305,30 +1334,13 @@ fn with_confirmed_foreground<T>(
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
     // A typed refusal from any step after activation (the focus step, the
-    // confirmed-recipient check) reports input that activation's assist or the
-    // focus step's click already sent.
-    let focus_clicked = crate::input_refusal::take_focus_step_click();
+    // confirmed-recipient check) reports an assist key press activation sent.
+    // The focus step's click is reported by the caller on any final error.
     let mut result =
         result.map_err(
             |error| match error.downcast::<crate::input_refusal::InputRefused>() {
-                Ok(mut refusal) => {
-                    if assist_emitted {
-                        refusal = refusal.after_activation_assist("input");
-                    }
-                    if focus_clicked {
-                        refusal = refusal.after_prior_input("focus_click");
-                    }
-                    refusal.into()
-                }
-                // Other failures keep their type (partial-delivery reports
-                // stay as they are) and say in their text that the click went.
-                Err(error) if focus_clicked => {
-                    let message = crate::input_refusal::note_prior_input_in_text(
-                        &error.to_string(),
-                        "focus click",
-                    );
-                    error.context(message)
-                }
+                Ok(refusal) if assist_emitted => refusal.after_activation_assist("input").into(),
+                Ok(refusal) => refusal.into(),
                 Err(error) => error,
             },
         );
