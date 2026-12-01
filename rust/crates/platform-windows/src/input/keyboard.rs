@@ -921,7 +921,16 @@ pub fn send_text_synthesized_paced_after_focus(
                     let k = range.start;
                     let batch = &units[range.clone()];
                     let actual = GetForegroundWindow();
-                    if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
+                    // An owned prompt or file dialog that comes to the front
+                    // mid-text counts as a lost foreground: the rest is not
+                    // sent and the inserted count is reported.
+                    if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64)
+                        || crate::input_preflight::refuse_unchecked_owned_recipient(
+                            target.0 as usize as u64,
+                            actual.0 as usize as u64,
+                        )
+                        .is_err()
+                    {
                         *turn = TypingTurn::Lost;
                         return Err(crate::keyboard_dispatch::text_unit_failure(
                             k,
@@ -1271,6 +1280,14 @@ fn with_confirmed_foreground<T>(
         }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
+        // The confirmed recipient may be an owned window that came to the
+        // front during activation or focus, after the preflight: refuse it if
+        // it is a prompt, unreachable or a file dialog. Nothing was sent yet,
+        // so the turn stays NotSent and the previous foreground is restored.
+        crate::input_preflight::refuse_unchecked_owned_recipient(
+            target.0 as usize as u64,
+            current.0 as usize as u64,
+        )?;
         attachment = InputQueueAttachment::attach(actual);
         if crate::input::escape_abort::current_aborted() {
             return Err(crate::input::escape_abort::StrokeAborted {

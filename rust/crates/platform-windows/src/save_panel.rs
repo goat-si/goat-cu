@@ -488,6 +488,48 @@ pub fn decide(
     Ok(())
 }
 
+/// Whether `hwnd`'s top-level window is a file dialog, by the same test as
+/// [`refuse_input`]. A window whose class cannot be read counts as one.
+#[cfg(target_os = "windows")]
+pub fn is_file_dialog(hwnd: u64) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, GA_ROOT,
+    };
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        (*(data.0 as *mut Vec<HWND>)).push(hwnd);
+        BOOL(1)
+    }
+    unsafe fn class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    }
+    unsafe {
+        let root = GetAncestor(HWND(hwnd as usize as *mut _), GA_ROOT);
+        if root.0.is_null() {
+            return true;
+        }
+        let root_class = class(root);
+        if root_class.is_empty() {
+            return true;
+        }
+        if root_class != "#32770" {
+            return false;
+        }
+        let mut children = Vec::new();
+        let _ = EnumChildWindows(
+            Some(root),
+            Some(collect),
+            LPARAM(&mut children as *mut _ as isize),
+        );
+        children.iter().any(|&child| {
+            class(child) == "SHELLDLL_DefView" || [1148, 1152, 1120].contains(&GetDlgCtrlID(child))
+        })
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefused> {
     use windows::core::{BOOL, GUID, PCWSTR};

@@ -75,6 +75,42 @@ fn check_target(args: &Value, hwnd: u64) -> Result<(), ToolResult> {
     Ok(())
 }
 
+/// The last check of foreground keyboard delivery, on the window it actually
+/// confirmed as recipient. That path accepts a window the target owns, and an
+/// owned window can come to the front during its own activation and focus
+/// steps, after the preflight ran. Such a window is refused if it is a
+/// security prompt, a window Windows would drop the input for, or a file
+/// dialog: those need their own checks, which run when the dialog itself is
+/// the target. The trusted host's unrestricted-mode decision is not known
+/// here, so a prompt is refused in every mode.
+pub(crate) fn refuse_unchecked_owned_recipient(
+    target: u64,
+    recipient: u64,
+) -> Result<(), crate::input_refusal::InputRefused> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let (target_root, recipient_root) = unsafe {
+        (
+            GetAncestor(HWND(target as *mut _), GA_ROOT).0 as u64,
+            GetAncestor(HWND(recipient as *mut _), GA_ROOT).0 as u64,
+        )
+    };
+    if recipient_root == 0 || recipient_root == target_root {
+        return Ok(());
+    }
+    crate::security_prompt::refuse_target(PromptInput::Refuse, recipient_root)?;
+    crate::input::uipi::preflight_target(recipient_root)?;
+    if crate::save_panel::is_file_dialog(recipient_root) {
+        return Err(crate::input_refusal::InputRefused::new(
+            crate::input_refusal::SAVE_PANEL_RESTRICTED,
+            "owned_file_dialog_unchecked",
+            "A file dialog of the target came to the front while the input was being prepared. Nothing was sent. Target the dialog's own window to type into it, so its destination is checked.",
+        )
+        .with("dialog_window", recipient_root));
+    }
+    Ok(())
+}
+
 /// The top-level window a screen-absolute action reaches: the window a real
 /// click at the point would hit, else the foreground window.
 pub fn desktop_target(point: Option<(i32, i32)>) -> u64 {
