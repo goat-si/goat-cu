@@ -294,6 +294,12 @@ fn replace_nothing_sent_claims(text: &str, replacement: impl Fn(&str) -> String)
     found.then_some(corrected)
 }
 
+/// Error text corrected for input (\`label\`, such as "focus click") that was
+/// already sent before the failure.
+pub fn note_prior_input_in_text(text: &str, label: &str) -> String {
+    sent_before_refusal(text, label)
+}
+
 /// A refusal sentence corrected for input that was already sent: every claim
 /// that nothing, no input or no key went out becomes "the {label} was
 /// already sent, but the requested input was not". That stays true whatever
@@ -616,6 +622,29 @@ mod tests {
         assert_eq!(
             structured["refusal"]["prepared_side_effects"],
             json!(["activation_input_assist", "focus_click"])
+        );
+    }
+
+    #[test]
+    fn a_typed_failure_after_a_focus_click_keeps_its_type_and_reports_the_click() {
+        #[derive(Debug)]
+        struct Partial;
+        impl std::fmt::Display for Partial {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("typed 2 of 5 units; no key was sent after the foreground changed")
+            }
+        }
+        impl std::error::Error for Partial {}
+        let error = anyhow::Error::new(Partial);
+        let message = note_prior_input_in_text(&error.to_string(), "focus click");
+        let error = error.context(message);
+        assert!(
+            error.downcast_ref::<Partial>().is_some(),
+            "the type survives"
+        );
+        assert_eq!(
+            error.to_string(),
+            "typed 2 of 5 units; the focus click was already sent, but the requested input was not after the foreground changed"
         );
     }
 }

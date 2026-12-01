@@ -1254,16 +1254,18 @@ pub(crate) fn focus_cached_element_for_foreground(
         crate::uia_mutation::FocusRoute::ClickBeforeSend => {}
     }
     if let Some((x, y)) = click_point {
-        // In a file dialog this click could press a commit button: check it
-        // as a click at its exact point first. It focuses only the target
-        // element, so the key checked before the transaction still applies.
-        crate::save_panel::refuse_input(
-            hwnd,
-            &crate::save_panel::DialogInput::Click {
-                screen_point: Some((x, y)),
-                double: false,
-            },
-        )?;
+        // In a file dialog this click could press a button or change the
+        // folder or selection after the key was checked against them, so it
+        // is refused: click the element first (that click is checked), then
+        // send the key (checked against the new state).
+        if crate::save_panel::is_file_dialog(hwnd) {
+            return Err(crate::input_refusal::InputRefused::new(
+                crate::input_refusal::SAVE_PANEL_RESTRICTED,
+                "element_focus_click_in_file_dialog",
+                "Focusing this file-dialog element needs a click, which could change the dialog after the input was checked. Nothing was sent. Click the element first, then send the input.",
+            )
+            .into());
+        }
         crate::input::mouse::send_click_synthesized_no_assist(hwnd, x, y)?;
         // A later refusal in the keyboard transaction must report this click.
         crate::input_refusal::note_focus_step_click();

@@ -1320,6 +1320,15 @@ fn with_confirmed_foreground<T>(
                     }
                     refusal.into()
                 }
+                // Other failures keep their type (partial-delivery reports
+                // stay as they are) and say in their text that the click went.
+                Err(error) if focus_clicked => {
+                    let message = crate::input_refusal::note_prior_input_in_text(
+                        &error.to_string(),
+                        "focus click",
+                    );
+                    error.context(message)
+                }
                 Err(error) => error,
             },
         );
