@@ -131,6 +131,32 @@ async fn every_mutating_tool_refuses_before_any_input() {
             with(json!({"key": "f1"})),
             "key",
         ),
+        // The px forms check their own input before the focus click, so a
+        // refusal sends nothing, not even the click.
+        (
+            "press_key (px)",
+            Box::new(PressKeyTool {
+                state: state.clone(),
+            }),
+            with(json!({"key": "f1", "x": 15, "y": 15})),
+            "key",
+        ),
+        (
+            "hotkey (px)",
+            Box::new(HotkeyTool {
+                state: state.clone(),
+            }),
+            with(json!({"keys": ["ctrl", "a"], "x": 15, "y": 15})),
+            "hotkey",
+        ),
+        (
+            "type_text (px)",
+            Box::new(TypeTextTool {
+                state: state.clone(),
+            }),
+            with(json!({"text": "Hi", "x": 15, "y": 15})),
+            "type_text",
+        ),
         (
             "hotkey",
             Box::new(HotkeyTool {

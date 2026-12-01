@@ -295,20 +295,6 @@ impl PressKeyTool {
                 "Pass either element_token (ax) or x,y (px) to press_key, not both.",
             );
         }
-        if px_point.is_some() {
-            // The focus click's final point is computed later; without it the
-            // dialog guard treats the click as one that may commit.
-            if let Err(refusal) = crate::input_preflight::check(
-                &args,
-                hwnd,
-                &crate::save_panel::DialogInput::Click {
-                    screen_point: None,
-                    double: false,
-                },
-            ) {
-                return refusal;
-            }
-        }
         if let Err(refusal) = crate::input_preflight::check(
             &args,
             hwnd,

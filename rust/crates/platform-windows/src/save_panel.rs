@@ -121,9 +121,9 @@ fn is_single_click(input: &DialogInput<'_>) -> bool {
 /// Whether this input can commit the dialog (save or open its destination).
 /// Edits that cannot commit stay allowed while the name is still incomplete,
 /// so a prefilled or half-typed name without an extension can be finished.
-/// `click_misses_commit_targets`: a hit test showed a single click lands
-/// inside the dialog, off its OK button and off the item list (which can
-/// open an item on a single click).
+/// `click_misses_commit_targets`: a hit test showed a single click lands on
+/// a control that cannot commit ([`click_cannot_commit`]), or on the item
+/// list while items open only on a double click.
 pub fn may_commit(input: &DialogInput<'_>, click_misses_commit_targets: bool) -> bool {
     let commits = |key: &str| {
         ["enter", "return", "space", "spacebar"]
@@ -155,6 +155,29 @@ pub fn committed_names(input: &DialogInput<'_>, current: &str) -> Vec<String> {
         }
     }
     vec![current.to_owned()]
+}
+
+/// Controls a click cannot commit through: the name and file-type boxes, the
+/// navigation tree, toolbars (the address bar), labels and scroll bars. Any
+/// button or other control may save or open, whatever its id.
+pub fn click_cannot_commit(class: &str) -> bool {
+    matches!(
+        class,
+        "Edit"
+            | "ComboBox"
+            | "ComboBoxEx32"
+            | "SysTreeView32"
+            | "ToolbarWindow32"
+            | "Static"
+            | "ScrollBar"
+    )
+}
+
+/// Whether the shell opens items on a double click, from the bit field
+/// `SHGetSettings` fills (the sixth flag). Otherwise a single click on an
+/// item opens it. A read that fails leaves the field zero: single click.
+pub fn double_click_opens(flags: i32) -> bool {
+    flags & (1 << 5) != 0
 }
 
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
@@ -472,7 +495,7 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
         FOLDERID_CommonStartup, FOLDERID_Startup, FOLDERID_Windows, SHGetKnownFolderPath,
-        KF_FLAG_DEFAULT,
+        SHGetSettings, KF_FLAG_DEFAULT, SHELLFLAGSTATE, SSF_DOUBLECLICKINWEBVIEW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID,
@@ -651,9 +674,18 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     &class(first),
                     GetParent(first).ok() == Some(root),
                 );
-                // Any button with the OK id (Save, Open) commits.
-                let ok_button = GetDlgCtrlID(first) == 1 && class(first) == "Button";
-                click_misses_commit_targets = !ok_button && !item_list_hit;
+                if item_list_hit && is_single_click(input) {
+                    // A single click on an item opens it in single-click mode,
+                    // committing a name the guard has not seen.
+                    let mut shell = SHELLFLAGSTATE::default();
+                    SHGetSettings(&mut shell, SSF_DOUBLECLICKINWEBVIEW.0);
+                    if !double_click_opens(shell._bitfield) {
+                        return Err(refusal("item_list_single_click_opens"));
+                    }
+                    click_misses_commit_targets = true;
+                } else {
+                    click_misses_commit_targets = click_cannot_commit(&class(first));
+                }
             }
         }
         let facts = DialogFacts {
@@ -1307,5 +1339,34 @@ mod tests {
             assert!(check_file_type(None, name).is_ok());
         }
         assert!(check_file_type(None, "Untitled").is_err());
+    }
+
+    #[test]
+    fn only_controls_that_cannot_commit_exempt_a_click() {
+        for class in [
+            "Edit",
+            "ComboBox",
+            "SysTreeView32",
+            "ToolbarWindow32",
+            "Static",
+        ] {
+            assert!(click_cannot_commit(class), "{class}");
+        }
+        // Any button may save or open, whatever its control id, and so may an
+        // unknown control.
+        for class in ["Button", "DirectUIHWND", "SHELLDLL_DefView", ""] {
+            assert!(!click_cannot_commit(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn item_clicks_select_only_in_double_click_mode() {
+        assert!(double_click_opens(1 << 5));
+        assert!(double_click_opens(0b10_0011));
+        assert!(
+            !double_click_opens(0),
+            "an unread setting counts as single click"
+        );
+        assert!(!double_click_opens(!(1 << 5)));
     }
 }
