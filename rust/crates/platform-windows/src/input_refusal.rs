@@ -255,14 +255,45 @@ fn replace_nothing_sent_claims(text: &str, replacement: impl Fn(&str) -> String)
     found.then_some(corrected)
 }
 
-/// A refusal sentence corrected for input that was already sent: each claim
-/// that nothing went out becomes what did, and text without such a claim
-/// gains a note saying so.
+/// A refusal sentence corrected for input that was already sent. A narrow
+/// claim ("no key was sent") stays true and gains a note; "nothing was sent"
+/// does not, and becomes what was. Neither form claims the sent input was the
+/// only one: window activation may also have sent an assist key press.
 fn sent_before_refusal(text: &str, label: &str) -> String {
-    replace_nothing_sent_claims(text, |article| {
-        format!("{article} {label} was already sent, but nothing else was")
-    })
-    .unwrap_or_else(|| format!("{text} The {label} was already sent before this refusal."))
+    let mut corrected = String::with_capacity(text.len() + 64);
+    let mut rest = text;
+    let mut found = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let earliest = NOTHING_SENT_CLAIMS
+            .iter()
+            .filter_map(|claim| lower.find(claim).map(|at| (at, *claim)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, claim)) = earliest else {
+            break;
+        };
+        found = true;
+        corrected.push_str(&rest[..at]);
+        let original = &rest[at..at + claim.len()];
+        if claim == "nothing was sent" {
+            let article = if original.starts_with(|c: char| c.is_ascii_uppercase()) {
+                "The"
+            } else {
+                "the"
+            };
+            corrected.push_str(&format!(
+                "{article} {label} was already sent, but the requested input was not"
+            ));
+        } else {
+            corrected.push_str(&format!("{original} (the {label} was already sent)"));
+        }
+        rest = &rest[at + claim.len()..];
+    }
+    if !found {
+        return format!("{text} The {label} was already sent before this refusal.");
+    }
+    corrected.push_str(rest);
+    corrected
 }
 
 #[cfg(test)]
@@ -339,7 +370,7 @@ mod tests {
         .tool_result();
         let corrected = after_sent_input(refused, "focus_click");
         let expected =
-            "This destination is restricted. The focus click was already sent, but nothing else was.";
+            "This destination is restricted. The focus click was already sent, but the requested input was not.";
         match &corrected.content[0] {
             cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(text, expected),
             other => panic!("unexpected content {other:?}"),
@@ -384,7 +415,7 @@ mod tests {
         match &corrected.content[0] {
             cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
                 text,
-                "background delivery is unavailable; the focus click was already sent, but nothing else was"
+                "background delivery is unavailable; the focus click was already sent, but the requested input was not"
             ),
             other => panic!("unexpected content {other:?}"),
         }
@@ -402,7 +433,7 @@ mod tests {
         match &corrected.content[0] {
             cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
                 text,
-                "foreground_unavailable: Windows refused the foreground change; the focus click was already sent, but nothing else was. Retry."
+                "foreground_unavailable: Windows refused the foreground change; no input was sent (the focus click was already sent). Retry."
             ),
             other => panic!("unexpected content {other:?}"),
         }
@@ -412,7 +443,7 @@ mod tests {
         // Every phrasing of the claim is corrected, including repeats.
         assert_eq!(
             sent_before_refusal("No key was sent; no keyboard input was sent.", "focus click"),
-            "The focus click was already sent, but nothing else was; the focus click was already sent, but nothing else was."
+            "No key was sent (the focus click was already sent); no keyboard input was sent (the focus click was already sent)."
         );
         // A successful result is left alone.
         let ok = ToolResult::text("sent");
@@ -498,5 +529,26 @@ mod tests {
             plain.message,
             "Covered. Note: activating the window first sent an assist key press."
         );
+    }
+
+    #[test]
+    fn a_focus_click_then_an_assist_then_a_failure_claims_neither_alone() {
+        // The pixel form sent its focus click; activation then sent an assist
+        // key press and the foreground path failed with its own wording.
+        let error = ToolResult::error(
+            "foreground_unavailable: the foreground changed while waiting for activation; no key was sent and the foreign foreground was left unchanged",
+        );
+        let corrected = after_sent_input(error, "focus_click");
+        let text = match &corrected.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            other => panic!("unexpected content {other:?}"),
+        };
+        assert_eq!(
+            text,
+            "foreground_unavailable: the foreground changed while waiting for activation; no key was sent (the focus click was already sent) and the foreign foreground was left unchanged"
+        );
+        assert!(!text.contains("nothing else"), "{text}");
+        let structured = corrected.structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
     }
 }
