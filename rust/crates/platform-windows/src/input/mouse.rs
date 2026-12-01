@@ -961,20 +961,17 @@ fn send_click_guarded_impl(
                 // Activation may have emitted assist input before the hit
                 // test; the click itself was never sent, but say so.
                 if !outcome.prepared_side_effects.is_empty() {
+                    refusal = refusal.with(
+                        "prepared_side_effects",
+                        json!(outcome.prepared_side_effects),
+                    );
                     if outcome
                         .prepared_side_effects
                         .iter()
                         .any(|effect| effect == "activation_input_assist")
                     {
-                        refusal.message = refusal.message.replace(
-                            "Nothing was sent.",
-                            "The click was not sent, but activating the window first sent an assist key press.",
-                        );
+                        refusal = refusal.after_activation_assist("click");
                     }
-                    refusal = refusal.with(
-                        "prepared_side_effects",
-                        json!(outcome.prepared_side_effects),
-                    );
                 }
                 return Err(anyhow::Error::new(refusal));
             }

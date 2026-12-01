@@ -66,12 +66,11 @@ impl InputRefused {
     /// refusal: `what` (the click, the input) was not sent, but that key
     /// press was, so the result no longer says nothing was sent.
     pub fn after_activation_assist(mut self, what: &str) -> Self {
-        self.message = self.message.replace(
-            "Nothing was sent.",
-            &format!(
-                "The {what} was not sent, but activating the window first sent an assist key press."
-            ),
-        );
+        let note = "activating the window first sent an assist key press";
+        self.message = replace_nothing_sent_claims(&self.message, |article| {
+            format!("{article} {what} was not sent, but {note}")
+        })
+        .unwrap_or_else(|| format!("{} Note: {note}.", self.message));
         let mut effects = match self.detail.remove("prepared_side_effects") {
             Some(Value::Array(effects)) => effects,
             _ => Vec::new(),
@@ -224,12 +223,14 @@ const NOTHING_SENT_CLAIMS: &[&str] = &[
     "nothing was sent",
 ];
 
-/// A refusal sentence corrected for input that was already sent: each claim
-/// that nothing went out becomes what did, and text without such a claim
-/// gains a note saying so.
-fn sent_before_refusal(text: &str, label: &str) -> String {
+/// Replace every claim that nothing went out ([\`NOTHING_SENT_CLAIMS\`], in
+/// any case and followed by any punctuation) with \`replacement\`, which gets
+/// "The" or "the" to match the claim's capitalization. None when the text
+/// makes no such claim.
+fn replace_nothing_sent_claims(text: &str, replacement: impl Fn(&str) -> String) -> Option<String> {
     let mut corrected = String::with_capacity(text.len() + 64);
     let mut rest = text;
+    let mut found = false;
     loop {
         // Lowercasing keeps byte offsets: the claims are ASCII.
         let lower = rest.to_ascii_lowercase();
@@ -240,22 +241,28 @@ fn sent_before_refusal(text: &str, label: &str) -> String {
         let Some((at, len)) = earliest else {
             break;
         };
+        found = true;
         let article = if rest[at..].starts_with(|c: char| c.is_ascii_uppercase()) {
             "The"
         } else {
             "the"
         };
         corrected.push_str(&rest[..at]);
-        corrected.push_str(&format!(
-            "{article} {label} was already sent, but nothing else was"
-        ));
+        corrected.push_str(&replacement(article));
         rest = &rest[at + len..];
     }
-    if corrected.is_empty() {
-        return format!("{text} The {label} was already sent before this refusal.");
-    }
     corrected.push_str(rest);
-    corrected
+    found.then_some(corrected)
+}
+
+/// A refusal sentence corrected for input that was already sent: each claim
+/// that nothing went out becomes what did, and text without such a claim
+/// gains a note saying so.
+fn sent_before_refusal(text: &str, label: &str) -> String {
+    replace_nothing_sent_claims(text, |article| {
+        format!("{article} {label} was already sent, but nothing else was")
+    })
+    .unwrap_or_else(|| format!("{text} The {label} was already sent before this refusal."))
 }
 
 #[cfg(test)]
@@ -440,6 +447,56 @@ mod tests {
         assert_eq!(
             twice.detail["prepared_side_effects"],
             json!(["activation_input_assist"])
+        );
+    }
+
+    #[test]
+    fn the_assist_correction_handles_the_security_prompt_wording() {
+        use cua_driver_core::security_prompt::PromptInput;
+        let refused = crate::security_prompt::decide(
+            PromptInput::Refuse,
+            Some("Default"),
+            Some("consent.exe"),
+            None,
+        )
+        .unwrap_err()
+        .after_activation_assist("input");
+        assert!(
+            !refused
+                .message
+                .to_ascii_lowercase()
+                .contains("nothing was sent"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains("The input was not sent"),
+            "{}",
+            refused.message
+        );
+        let result = refused.tool_result();
+        match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => {
+                assert!(
+                    !text.to_ascii_lowercase().contains("nothing was sent"),
+                    "{text}"
+                )
+            }
+            other => panic!("unexpected content {other:?}"),
+        }
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert!(!structured["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("nothing was sent"));
+        // A message without the claim gains a note.
+        let plain = InputRefused::new(WINDOW_OCCLUDED, "covered", "Covered.")
+            .after_activation_assist("click");
+        assert_eq!(
+            plain.message,
+            "Covered. Note: activating the window first sent an assist key press."
         );
     }
 }
