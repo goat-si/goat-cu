@@ -141,6 +141,28 @@ pub fn error_result(error: &anyhow::Error) -> ToolResult {
     refusal_from_error(error).unwrap_or_else(|| ToolResult::error(error.to_string()))
 }
 
+/// Correct a result produced after the tool already sent `effect` (a focus
+/// click, say): a refusal that says nothing was sent no longer holds, so it
+/// says what was. Other results pass through unchanged.
+pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
+    let Some(structured) = result.structured_content.as_mut() else {
+        return result;
+    };
+    if structured.get("nothing_sent") != Some(&Value::Bool(true)) {
+        return result;
+    }
+    structured["nothing_sent"] = Value::Bool(false);
+    let holder = match structured.get_mut("refusal") {
+        Some(refusal) if refusal.is_object() => refusal,
+        _ => structured,
+    };
+    match holder.get_mut("prepared_side_effects") {
+        Some(Value::Array(effects)) => effects.push(json!(effect)),
+        _ => holder["prepared_side_effects"] = json!([effect]),
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +225,31 @@ mod tests {
         assert_eq!(structured["effect"], "partial");
         assert_eq!(structured["inserted"], 2);
         assert_eq!(structured["released_inputs"][0], "Shift");
+    }
+
+    #[test]
+    fn a_refusal_after_a_focus_click_says_the_click_was_sent() {
+        let refused = InputRefused::new(SAVE_PANEL_RESTRICTED, "restricted", "no").tool_result();
+        let structured = after_sent_input(refused, "focus_click")
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(
+            structured["refusal"]["prepared_side_effects"][0],
+            "focus_click"
+        );
+
+        let plain = ToolResult::error("x").with_structured(json!({"nothing_sent": true}));
+        let structured = after_sent_input(plain, "focus_click")
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["prepared_side_effects"][0], "focus_click");
+
+        let sent = ToolResult::text("ok").with_structured(json!({"effect": "unverifiable"}));
+        let structured = after_sent_input(sent, "focus_click")
+            .structured_content
+            .unwrap();
+        assert!(structured.get("nothing_sent").is_none());
     }
 }

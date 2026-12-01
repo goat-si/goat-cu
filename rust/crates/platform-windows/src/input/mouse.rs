@@ -1091,13 +1091,21 @@ impl InputSink for ForegroundClick {
             crate::input::GetWindowThreadProcessId(self.target, Some(&mut target_pid));
             let (hit_root, hit_pid, hit_is_dialog) =
                 crate::input::uipi::click_recipient(self.sx, self.sy);
-            if !crate::input::uipi::point_hits_target(
-                target_root.0 as u64,
-                target_pid,
-                hit_root,
-                hit_pid,
-                hit_is_dialog,
-            ) {
+            // A desktop-scope target was checked as the exact window under
+            // the point before the glide; any other window now, even one of
+            // the same process, was never checked.
+            let reaches_target = if self.mode == ClickMode::Desktop {
+                crate::input::uipi::same_recipient(target_root.0 as u64, hit_root)
+            } else {
+                crate::input::uipi::point_hits_target(
+                    target_root.0 as u64,
+                    target_pid,
+                    hit_root,
+                    hit_pid,
+                    hit_is_dialog,
+                )
+            };
+            if !reaches_target {
                 let (reason, message) = if self.mode == ClickMode::Desktop {
                     (
                         "point_recipient_changed",

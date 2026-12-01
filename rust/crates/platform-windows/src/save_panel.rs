@@ -312,31 +312,41 @@ fn filter_has_restricted_extension(filter: &str) -> bool {
     })
 }
 
-// None means no filter applies; Some(None) means the filter control was not
-// found or its selection could not be read. An empty name commits nothing.
-fn check_file_type(filter: Option<Option<&str>>, filename: &str) -> Result<(), InputRefused> {
-    match filter {
-        Some(Some(value)) if filter_has_restricted_extension(value) => {
-            Err(refusal("restricted_destination").with("rule", "restricted_file_type"))
-        }
-        Some(None)
-            if names(filename).is_none_or(|names| {
-                names.iter().any(|name| {
-                    let last = name
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches(['.', ' ']);
-                    !last.is_empty()
-                        && !last
-                            .rsplit_once('.')
-                            .is_some_and(|(_, ext)| !ext.is_empty())
-                })
-            }) =>
+fn check_file_type(filter: Option<&str>, filename: &str) -> Result<(), InputRefused> {
+    let names = names(filename).ok_or_else(|| refusal("folder_unreadable"))?;
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        let last = name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ']);
+        if !last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| !ext.is_empty())
         {
-            Err(refusal("file_type_unreadable"))
+            return Err(refusal("restricted_destination").with("rule", "extension_required"));
         }
-        _ => Ok(()),
+    }
+    if names.iter().any(|name| !name.is_empty())
+        && filter.is_some_and(filter_has_restricted_extension)
+    {
+        return Err(refusal("restricted_destination").with("rule", "restricted_file_type"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DestinationAttributes {
+    Exists,
+    Missing,
+    Unverifiable,
+}
+
+fn classify_destination_attributes(error: Option<u32>) -> DestinationAttributes {
+    match error {
+        None => DestinationAttributes::Exists,
+        Some(2 | 3) => DestinationAttributes::Missing,
+        Some(_) => DestinationAttributes::Unverifiable,
     }
 }
 
@@ -413,12 +423,12 @@ pub fn decide(
 #[cfg(target_os = "windows")]
 pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefused> {
     use windows::core::{BOOL, GUID, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
-        OPEN_EXISTING, VOLUME_NAME_DOS,
+        CreateFileW, GetFileAttributesW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GETFINALPATHNAMEBYHANDLE_FLAGS, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, VOLUME_NAME_DOS,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -666,12 +676,10 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     .copied()
                     .find(|&w| class(w) == "ComboBox" && looks_like_filter(w))
             });
-        // A filter control that cannot be identified may still append an
-        // extension, so it counts as unreadable.
         let selected = filter.and_then(|w| selected_filter(w));
         let candidates = candidate_names(input, &state.filename);
         for candidate in &candidates {
-            check_file_type(Some(selected.as_deref()), candidate)?;
+            check_file_type(selected.as_deref(), candidate)?;
         }
         let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
         let resolved_folders = KnownFolders {
@@ -686,21 +694,45 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             for name in names(candidate).ok_or_else(|| refusal("folder_unreadable"))? {
                 let path = normalize(&destination_path(&state.folder, name))
                     .map_err(|_| refusal("folder_unreadable"))?;
-                let (parent, leaf) = path
-                    .rsplit_once('\\')
-                    .ok_or_else(|| refusal("folder_unreadable"))?;
-                let parent = if parent.len() == 2 && parent.ends_with(':') {
-                    format!("{parent}\\")
-                } else {
-                    parent.to_owned()
+                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                let attributes = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+                let error = (attributes == INVALID_FILE_ATTRIBUTES).then(|| GetLastError().0);
+                let resolved = match classify_destination_attributes(error) {
+                    DestinationAttributes::Unverifiable => {
+                        return Err(
+                            refusal("folder_unreadable").with("rule", "destination_unverifiable")
+                        )
+                    }
+                    DestinationAttributes::Exists => {
+                        // Hard links cannot be distinguished from ordinary files and are not covered.
+                        let final_name = resolve_directory(&path).ok_or_else(|| {
+                            refusal("folder_unreadable").with("rule", "destination_unverifiable")
+                        })?;
+                        final_path(&final_name).map_err(|rule| {
+                            refusal("restricted_destination")
+                                .with("path", final_name)
+                                .with("rule", rule)
+                        })?
+                    }
+                    DestinationAttributes::Missing => {
+                        let (parent, leaf) = path
+                            .rsplit_once('\\')
+                            .ok_or_else(|| refusal("folder_unreadable"))?;
+                        let parent = if parent.len() == 2 && parent.ends_with(':') {
+                            format!("{parent}\\")
+                        } else {
+                            parent.to_owned()
+                        };
+                        let resolved = resolve_directory(&parent)
+                            .ok_or_else(|| refusal("folder_unreadable"))?;
+                        let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
+                            refusal("restricted_destination")
+                                .with("path", path.clone())
+                                .with("rule", rule)
+                        })?;
+                        resolved
+                    }
                 };
-                let resolved =
-                    resolve_directory(&parent).ok_or_else(|| refusal("folder_unreadable"))?;
-                let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
-                    refusal("restricted_destination")
-                        .with("path", path.clone())
-                        .with("rule", rule)
-                })?;
                 if let Err((rule, normalized)) = restricted(&resolved, &resolved_folders) {
                     return Err(refusal("restricted_destination")
                         .with("path", normalized)
@@ -766,20 +798,42 @@ mod tests {
     }
     #[test]
     fn selected_file_type_fails_closed() {
-        assert!(check_file_type(Some(Some("Programs (*.exe;*.com)")), "a.txt").is_err());
-        assert!(check_file_type(Some(Some("Text Documents (*.txt)")), "a").is_ok());
-        assert!(check_file_type(Some(Some("All Files (*.*)")), "a").is_ok());
+        for filter in [
+            None,
+            Some("All Files (*.*)"),
+            Some("Applications"),
+            Some("Programs (*.exe;*.com)"),
+        ] {
+            for name in ["a", "a.  ", r#""a.txt" "b""#] {
+                let err = check_file_type(filter, name).unwrap_err();
+                assert_eq!(err.reason, "restricted_destination");
+                assert_eq!(err.detail["rule"], "extension_required");
+            }
+            assert!(check_file_type(filter, "").is_ok());
+        }
+        let err = check_file_type(Some("Programs (*.exe;*.com)"), "a.txt").unwrap_err();
+        assert_eq!(err.detail["rule"], "restricted_file_type");
+        assert!(check_file_type(Some("Applications"), "a.txt").is_ok());
+        assert!(check_file_type(None, "a.txt").is_ok());
+    }
+    #[test]
+    fn destination_attribute_errors_fail_closed() {
         assert_eq!(
-            check_file_type(Some(None), "a").unwrap_err().reason,
-            "file_type_unreadable"
+            classify_destination_attributes(None),
+            DestinationAttributes::Exists
         );
-        assert!(check_file_type(Some(None), "a.txt").is_ok());
-        assert!(check_file_type(None, "a").is_ok());
-        assert!(check_file_type(Some(None), r#""a.txt" "b""#).is_err());
-        assert!(
-            check_file_type(Some(None), "").is_ok(),
-            "an empty name box commits nothing, so folder navigation stays possible"
-        );
+        for code in [2, 3] {
+            assert_eq!(
+                classify_destination_attributes(Some(code)),
+                DestinationAttributes::Missing
+            );
+        }
+        for code in [0, 5, 32, u32::MAX] {
+            assert_eq!(
+                classify_destination_attributes(Some(code)),
+                DestinationAttributes::Unverifiable
+            );
+        }
     }
     #[test]
     fn destination_restrictions_cover_evasive_paths() {
@@ -985,7 +1039,7 @@ mod tests {
         for name in ["a.js", "a.JSE", "a.wsh", "a.msc", "a.cpl", "a.msp", "a.inf"] {
             assert!(check(r"C:\Users\u\Documents", name).is_err(), "{name}");
         }
-        assert!(check_file_type(Some(Some("Scripts (*.js)")), "a").is_err());
+        assert!(check_file_type(Some("Scripts (*.js)"), "a.txt").is_err());
         assert!(check(r"C:\Users\u\Documents", "notes.json").is_ok());
     }
 
