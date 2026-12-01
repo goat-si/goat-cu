@@ -23,7 +23,47 @@ pub fn check(args: &Value, hwnd: u64, input: &DialogInput<'_>) -> Result<(), Too
     }
     check_target(args, hwnd)?;
     crate::save_panel::refuse_input(hwnd, input).map_err(|r| r.tool_result())?;
+    // Foreground keyboard input accepts a window the target owns as its
+    // recipient, so an owned dialog or prompt in front gets the same checks.
+    if matches!(
+        input,
+        DialogInput::Key { .. } | DialogInput::Hotkey { .. } | DialogInput::TypeText { .. }
+    ) {
+        if let Some(owned) = owned_foreground(hwnd) {
+            check_target(args, owned)?;
+            crate::save_panel::refuse_input(owned, input).map_err(|r| r.tool_result())?;
+        }
+    }
     Ok(())
+}
+
+/// The foreground window when the target owns it, else None.
+fn owned_foreground(hwnd: u64) -> Option<u64> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindow, GA_ROOT, GW_OWNER,
+    };
+    unsafe {
+        let target_root = GetAncestor(HWND(hwnd as *mut _), GA_ROOT);
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return None;
+        }
+        let foreground_root = GetAncestor(foreground, GA_ROOT);
+        let mut owners = Vec::new();
+        let mut current = foreground_root;
+        // Owner chains are short; the bound guards against a cycle.
+        for _ in 0..16 {
+            match GetWindow(current, GW_OWNER) {
+                Ok(owner) if !owner.0.is_null() => {
+                    owners.push(owner.0 as u64);
+                    current = owner;
+                }
+                _ => break,
+            }
+        }
+        crate::input::uipi::owned_recipient(target_root.0 as u64, foreground_root.0 as u64, &owners)
+    }
 }
 
 /// The checks that need only the target window: a security prompt, then an

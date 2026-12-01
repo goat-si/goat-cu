@@ -145,21 +145,33 @@ pub fn error_result(error: &anyhow::Error) -> ToolResult {
 /// click, say): a refusal that says nothing was sent no longer holds, so it
 /// says what was. Other results pass through unchanged.
 pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
-    let Some(structured) = result.structured_content.as_mut() else {
-        return result;
-    };
-    // Any refusal shape: an explicit "nothing sent", or a refused effect or
+    // Any refusal or failure: an explicit "nothing sent", a refused effect or
     // status that implies it (background_unavailable carries only the
-    // effect).
-    let refused = structured.get("nothing_sent") == Some(&Value::Bool(true))
-        || structured.get("effect").and_then(Value::as_str) == Some("refused")
-        || structured.get("status").and_then(Value::as_str) == Some("refused");
+    // effect), or a plain error whose text may claim no input was sent.
+    let refused = result.is_error == Some(true)
+        || result
+            .structured_content
+            .as_ref()
+            .is_some_and(|structured| {
+                structured.get("nothing_sent") == Some(&Value::Bool(true))
+                    || structured.get("effect").and_then(Value::as_str) == Some("refused")
+                    || structured.get("status").and_then(Value::as_str) == Some("refused")
+            });
     if !refused {
         return result;
     }
-    structured["nothing_sent"] = Value::Bool(false);
     let label = effect.replace('_', " ");
     let corrected = |text: &str| sent_before_refusal(text, &label);
+    for content in &mut result.content {
+        if let cua_driver_core::protocol::Content::Text { text, .. } = content {
+            *text = corrected(text);
+        }
+    }
+    let structured = result.structured_content.get_or_insert_with(|| json!({}));
+    if !structured.is_object() {
+        return result;
+    }
+    structured["nothing_sent"] = Value::Bool(false);
     if let Some(Value::String(message)) = structured
         .get_mut("refusal")
         .and_then(|refusal| refusal.get_mut("message"))
@@ -177,26 +189,50 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
         Some(Value::Array(effects)) => effects.push(json!(effect)),
         _ => holder["prepared_side_effects"] = json!([effect]),
     }
-    for content in &mut result.content {
-        if let cua_driver_core::protocol::Content::Text { text, .. } = content {
-            *text = corrected(text);
-        }
-    }
     result
 }
 
-/// A refusal sentence corrected for input that was already sent: "Nothing
-/// was sent" becomes what was, and any other text gains a note saying so.
+/// The ways input layers say nothing went out, each corrected below.
+const NOTHING_SENT_CLAIMS: &[&str] = &[
+    "no keyboard input was sent",
+    "no mouse input was sent",
+    "no input was sent",
+    "no key was sent",
+    "nothing was sent",
+];
+
+/// A refusal sentence corrected for input that was already sent: each claim
+/// that nothing went out becomes what did, and text without such a claim
+/// gains a note saying so.
 fn sent_before_refusal(text: &str, label: &str) -> String {
-    for (claim, article) in [("Nothing was sent", "The"), ("nothing was sent", "the")] {
-        if text.contains(claim) {
-            return text.replace(
-                claim,
-                &format!("{article} {label} was already sent, but nothing else was"),
-            );
-        }
+    let mut corrected = String::with_capacity(text.len() + 64);
+    let mut rest = text;
+    loop {
+        // Lowercasing keeps byte offsets: the claims are ASCII.
+        let lower = rest.to_ascii_lowercase();
+        let earliest = NOTHING_SENT_CLAIMS
+            .iter()
+            .filter_map(|claim| lower.find(claim).map(|at| (at, claim.len())))
+            .min();
+        let Some((at, len)) = earliest else {
+            break;
+        };
+        let article = if rest[at..].starts_with(|c: char| c.is_ascii_uppercase()) {
+            "The"
+        } else {
+            "the"
+        };
+        corrected.push_str(&rest[..at]);
+        corrected.push_str(&format!(
+            "{article} {label} was already sent, but nothing else was"
+        ));
+        rest = &rest[at + len..];
     }
-    format!("{text} The {label} was already sent before this refusal.")
+    if corrected.is_empty() {
+        return format!("{text} The {label} was already sent before this refusal.");
+    }
+    corrected.push_str(rest);
+    corrected
 }
 
 #[cfg(test)]
@@ -325,5 +361,33 @@ mod tests {
         let structured = corrected.structured_content.unwrap();
         assert_eq!(structured["nothing_sent"], false);
         assert_eq!(structured["prepared_side_effects"][0], "focus_click");
+    }
+
+    #[test]
+    fn a_plain_foreground_error_after_a_focus_click_reports_it() {
+        let error = ToolResult::error(
+            "foreground_unavailable: Windows refused the foreground change; no input was sent. Retry.",
+        );
+        let corrected = after_sent_input(error, "focus_click");
+        match &corrected.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
+                text,
+                "foreground_unavailable: Windows refused the foreground change; the focus click was already sent, but nothing else was. Retry."
+            ),
+            other => panic!("unexpected content {other:?}"),
+        }
+        let structured = corrected.structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(structured["prepared_side_effects"][0], "focus_click");
+        // Every phrasing of the claim is corrected, including repeats.
+        assert_eq!(
+            sent_before_refusal("No key was sent; no keyboard input was sent.", "focus click"),
+            "The focus click was already sent, but nothing else was; the focus click was already sent, but nothing else was."
+        );
+        // A successful result is left alone.
+        let ok = ToolResult::text("sent");
+        assert!(after_sent_input(ok, "focus_click")
+            .structured_content
+            .is_none());
     }
 }
