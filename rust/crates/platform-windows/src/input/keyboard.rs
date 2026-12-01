@@ -1226,6 +1226,8 @@ fn with_confirmed_foreground<T>(
             turn = crate::typing_turn::unproven_target_foreground(current == target);
             bail!("foreground_unavailable: exact target or its identity was not proven before focus; no key was sent and the current foreground was left unchanged");
         }
+        // A focus step that clicks notes it; clear any stale note first.
+        crate::input_refusal::take_focus_step_click();
         focus()?;
         let deadline = Instant::now() + Duration::from_millis(250);
         let actual = loop {
@@ -1290,12 +1292,19 @@ fn with_confirmed_foreground<T>(
             target.0 as usize as u64,
             current.0 as usize as u64,
         ) {
-            return Err(if assist_emitted {
+            let refusal = if assist_emitted {
                 refusal.after_activation_assist("input")
             } else {
                 refusal
-            }
-            .into());
+            };
+            // The focus step may have clicked (an element's fallback focus
+            // click) before the owned window came forward.
+            let refusal = if crate::input_refusal::take_focus_step_click() {
+                refusal.after_prior_input("focus_click")
+            } else {
+                refusal
+            };
+            return Err(refusal.into());
         }
         attachment = InputQueueAttachment::attach(actual);
         if crate::input::escape_abort::current_aborted() {

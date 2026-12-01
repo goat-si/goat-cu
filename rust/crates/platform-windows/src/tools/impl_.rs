@@ -1255,6 +1255,8 @@ pub(crate) fn focus_cached_element_for_foreground(
     }
     if let Some((x, y)) = click_point {
         crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
+        // A later refusal in the keyboard transaction must report this click.
+        crate::input_refusal::note_focus_step_click();
         if wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(500)) {
             return Ok(());
         }

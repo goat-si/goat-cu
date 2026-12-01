@@ -91,26 +91,65 @@ impl InputRefused {
         refusal.insert("code".into(), json!(self.code));
         refusal.insert("reason".into(), json!(self.reason));
         refusal.insert("message".into(), json!(self.message));
-        // Activation can emit assist input before a late check refuses: the
-        // action never started, but something was sent.
-        let assist_sent = self
+        // Activation can emit assist input, and a focus step can click,
+        // before a late check refuses: the action never started, but
+        // something was sent.
+        let input_sent = self
             .detail
             .get("prepared_side_effects")
             .and_then(Value::as_array)
             .is_some_and(|effects| {
                 effects
                     .iter()
-                    .any(|effect| effect == "activation_input_assist")
+                    .any(|effect| INPUT_SIDE_EFFECTS.iter().any(|input| effect == *input))
             });
         ToolResult::error(self.message.clone()).with_structured(json!({
             "status": "refused",
             "code": self.code,
             "effect": "refused",
             "effect_started": false,
-            "nothing_sent": !assist_sent,
+            "nothing_sent": !input_sent,
             "refusal": Value::Object(refusal),
         }))
     }
+}
+
+impl InputRefused {
+    /// Record that \`effect\` (a focus click, say) was already sent before this
+    /// refusal: the message no longer says nothing was sent, and the effect
+    /// joins \`prepared_side_effects\`.
+    pub fn after_prior_input(mut self, effect: &str) -> Self {
+        self.message = sent_before_refusal(&self.message, &effect.replace('_', " "));
+        let mut effects = match self.detail.remove("prepared_side_effects") {
+            Some(Value::Array(effects)) => effects,
+            _ => Vec::new(),
+        };
+        if !effects.iter().any(|existing| existing == effect) {
+            effects.push(json!(effect));
+        }
+        self.with("prepared_side_effects", Value::Array(effects))
+    }
+}
+
+/// Prepared side effects that are input: a refusal listing one did send
+/// something.
+const INPUT_SIDE_EFFECTS: &[&str] = &["activation_input_assist", "focus_click"];
+
+thread_local! {
+    static FOCUS_STEP_CLICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Note that a keyboard focus step on this thread sent a click. The
+/// foreground keyboard path runs its focus step synchronously and reads the
+/// note if it refuses afterwards.
+pub fn note_focus_step_click() {
+    FOCUS_STEP_CLICKED.with(|clicked| clicked.set(true));
+}
+
+/// Whether a focus step on this thread sent a click since the last call,
+/// clearing the note.
+pub fn take_focus_step_click() -> bool {
+    FOCUS_STEP_CLICKED.with(|clicked| clicked.replace(false))
 }
 
 impl std::fmt::Display for InputRefused {
@@ -523,5 +562,60 @@ mod tests {
         }
         let structured = corrected.structured_content.unwrap();
         assert_eq!(structured["nothing_sent"], false);
+    }
+
+    #[test]
+    fn a_late_refusal_after_a_focus_step_click_reports_it() {
+        assert!(!take_focus_step_click());
+        note_focus_step_click();
+        assert!(take_focus_step_click());
+        assert!(!take_focus_step_click(), "taking clears the note");
+
+        let base = || {
+            InputRefused::new(
+                SAVE_PANEL_RESTRICTED,
+                "owned_file_dialog_unchecked",
+                "A file dialog came to the front. Nothing was sent. Target the dialog.",
+            )
+        };
+        // The click alone.
+        let clicked = base().after_prior_input("focus_click");
+        assert_eq!(
+            clicked.message,
+            "A file dialog came to the front. The focus click was already sent, but the requested input was not. Target the dialog."
+        );
+        let structured = clicked.tool_result().structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(
+            structured["refusal"]["prepared_side_effects"],
+            json!(["focus_click"])
+        );
+        // An activation assist, then the click.
+        let both = base()
+            .after_activation_assist("input")
+            .after_prior_input("focus_click");
+        for claim in NOTHING_SENT_CLAIMS {
+            assert!(
+                !both.message.to_ascii_lowercase().contains(claim),
+                "{}",
+                both.message
+            );
+        }
+        assert!(
+            both.message.contains("assist key press"),
+            "{}",
+            both.message
+        );
+        assert!(
+            both.message.contains("focus click was already sent"),
+            "{}",
+            both.message
+        );
+        let structured = both.tool_result().structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(
+            structured["refusal"]["prepared_side_effects"],
+            json!(["activation_input_assist", "focus_click"])
+        );
     }
 }
