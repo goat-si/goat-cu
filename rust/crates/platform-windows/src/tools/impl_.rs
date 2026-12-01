@@ -1181,6 +1181,12 @@ fn wait_for_cached_element_keyboard_focus(
 }
 
 pub(crate) fn keyboard_dispatch_error(e: anyhow::Error) -> ToolResult {
+    // Input sent before the failure (a focus click, an activation assist).
+    let prior = crate::input_refusal::prior_inputs(&e);
+    crate::input_refusal::with_prior_inputs(keyboard_dispatch_result(e), &prior)
+}
+
+fn keyboard_dispatch_result(e: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::input_refusal::refusal_from_error(&e) {
         return refusal;
     }
@@ -1266,9 +1272,9 @@ pub(crate) fn focus_cached_element_for_foreground(
             )
             .into());
         }
+        // The helper records the click (even a partly sent one) for the
+        // enclosing keyboard transaction to report.
         crate::input::mouse::send_click_synthesized_no_assist(hwnd, x, y)?;
-        // A later refusal in the keyboard transaction must report this click.
-        crate::input_refusal::note_focus_step_click();
         if wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(500)) {
             return Ok(());
         }

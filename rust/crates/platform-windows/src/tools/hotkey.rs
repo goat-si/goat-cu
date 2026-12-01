@@ -545,7 +545,10 @@ impl HotkeyTool {
                  (Win32 target)."
                 )),
                 Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => {
-                    crate::uia_mutation::foreground_focus_uncertain_result(e.to_string())
+                    crate::input_refusal::with_prior_inputs(
+                        crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()),
+                        &crate::input_refusal::prior_inputs(&e),
+                    )
                 }
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => {
                     crate::input::keyboard::foreground_input_error(e)

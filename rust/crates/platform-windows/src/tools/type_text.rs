@@ -494,9 +494,9 @@ impl TypeTextTool {
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
                 })),
-                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::uia_mutation::chain_error(e.to_string(),
+                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::input_refusal::with_prior_inputs(crate::uia_mutation::chain_error(e.to_string(),
                     json!({"path":"uia", "verified":false}),
-                    [cua_driver_core::mutation::WriteOutcome::StopUncertain(cua_driver_core::mutation::Reason::Unknown)], true),
+                    [cua_driver_core::mutation::WriteOutcome::StopUncertain(cua_driver_core::mutation::Reason::Unknown)], true), &crate::input_refusal::prior_inputs(&e)),
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),

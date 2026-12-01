@@ -756,7 +756,7 @@ pub fn send_click_synthesized_active_mods(
 /// that cannot activate exactly fails instead of sending input the
 /// transaction would not report.
 pub fn send_click_synthesized_no_assist(target: u64, sx: i32, sy: i32) -> Result<()> {
-    legacy_guarded_result(send_click_guarded_impl(
+    let result = send_click_guarded_impl(
         target,
         sx,
         sy,
@@ -766,7 +766,13 @@ pub fn send_click_synthesized_no_assist(target: u64, sx: i32, sy: i32) -> Result
         ClickMode::Window,
         false,
         || Ok(()),
-    )?)
+    )?;
+    // Any event out (even a press whose release failed) is a sent click the
+    // enclosing keyboard transaction must report.
+    if matches!(&result, GuardedResult::Sent { outcome } if outcome.events_sent > 0) {
+        crate::input_refusal::note_prepared_input(crate::input_refusal::FOCUS_CLICK);
+    }
+    legacy_guarded_result(result)
 }
 
 /// Explicit desktop clicks leave the hardware cursor at the requested point.

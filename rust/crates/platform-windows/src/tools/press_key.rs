@@ -534,7 +534,7 @@ impl PressKeyTool {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()),
+                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::input_refusal::with_prior_inputs(crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()), &crate::input_refusal::prior_inputs(&e)),
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),

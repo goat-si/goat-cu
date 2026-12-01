@@ -375,14 +375,8 @@ pub(crate) fn foreground_input_error(
 ) -> cua_driver_core::protocol::ToolResult {
     // Input sent before the transaction failed (a focus click) is marked on
     // the outer error; the envelope's inner error does not carry it.
-    let prior = error
-        .downcast_ref::<crate::input_refusal::PriorInput>()
-        .map(|prior| prior.effect);
-    let result = foreground_envelope_result(error);
-    match prior {
-        Some(effect) => crate::input_refusal::after_sent_input(result, effect),
-        None => result,
-    }
+    let prior = crate::input_refusal::prior_inputs(&error);
+    crate::input_refusal::with_prior_inputs(foreground_envelope_result(error), &prior)
 }
 
 fn foreground_envelope_result(error: anyhow::Error) -> cua_driver_core::protocol::ToolResult {
@@ -464,16 +458,16 @@ fn finish_aborted(
 }
 
 /// The cancellation that replaces a run's result. Input the transaction
-/// already reported as sent (a focus click, marked with PriorInput on a
-/// refusal or another failure) stays reported on it.
+/// already reported as sent (a focus click, an activation assist: its
+/// PriorInputs marker) stays reported on it.
 fn aborted_error(
     previous: Option<&anyhow::Error>,
     inserted: usize,
     turn: Option<TypingTurn>,
 ) -> anyhow::Error {
     let prior = previous
-        .and_then(|error| error.downcast_ref::<crate::input_refusal::PriorInput>())
-        .cloned();
+        .map(crate::input_refusal::prior_inputs)
+        .unwrap_or_default();
     let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
         inserted,
         released: Vec::new(),
@@ -482,17 +476,7 @@ fn aborted_error(
         Some(turn) => ForegroundNotRestored { error, turn }.into(),
         None => error,
     };
-    match prior {
-        Some(prior) => {
-            let message =
-                crate::input_refusal::note_prior_input_in_text(&error.to_string(), "focus click");
-            error.context(crate::input_refusal::PriorInput {
-                effect: prior.effect,
-                message,
-            })
-        }
-        None => error,
-    }
+    crate::input_refusal::mark_prior_inputs(error, &prior)
 }
 
 /// What the producer reported about inserted input, if it reported anything:
@@ -1195,41 +1179,17 @@ fn with_confirmed_foreground<T>(
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
-    // The focus step notes a click it sends (an element's fallback focus
-    // click). Clear a stale note, run the whole transaction, then report the
-    // click on whatever error finally comes out: a refusal, a stalled drain,
-    // a cancellation or a lost foreground.
-    crate::input_refusal::take_focus_step_click();
+    // Every input the transaction sends before the requested input (an
+    // activation assist, a focus step's click) is recorded on this thread;
+    // clear a stale record, run it, then mark whatever error finally comes
+    // out: a refusal, a stalled drain, a cancellation or a lost foreground.
+    crate::input_refusal::take_prepared_inputs();
     let result = confirmed_foreground_transaction(target, operation, focus, body);
-    if !crate::input_refusal::take_focus_step_click() {
+    let prepared = crate::input_refusal::take_prepared_inputs();
+    if prepared.is_empty() {
         return result;
     }
-    result.map_err(
-        |error| match error.downcast::<crate::input_refusal::InputRefused>() {
-            // The refusal reports the click itself; the PriorInput marker
-            // lets a later cancellation or envelope keep reporting it.
-            Ok(refusal) => {
-                let refusal = refusal.after_prior_input("focus_click");
-                let message = refusal.message.clone();
-                anyhow::Error::new(refusal).context(crate::input_refusal::PriorInput {
-                    effect: "focus_click",
-                    message,
-                })
-            }
-            // Other failures keep their type (partial-delivery reports stay as
-            // they are) and say in their text that the click went.
-            Err(error) => {
-                let message = crate::input_refusal::note_prior_input_in_text(
-                    &error.to_string(),
-                    "focus click",
-                );
-                error.context(crate::input_refusal::PriorInput {
-                    effect: "focus_click",
-                    message,
-                })
-            }
-        },
-    )
+    result.map_err(|error| crate::input_refusal::mark_prior_inputs(error, &prepared))
 }
 
 fn confirmed_foreground_transaction<T>(
@@ -1242,6 +1202,9 @@ fn confirmed_foreground_transaction<T>(
     // Whether activation had to send an assist key press: a later refusal
     // must not claim that nothing was sent.
     let (_, assist_emitted) = unsafe { crate::input::force_foreground_assisted(target) };
+    if assist_emitted {
+        crate::input_refusal::note_prepared_input(crate::input_refusal::ACTIVATION_ASSIST);
+    }
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
         if actual != target {
@@ -1383,17 +1346,9 @@ fn confirmed_foreground_transaction<T>(
         }
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
-    // A typed refusal from any step after activation (the focus step, the
-    // confirmed-recipient check) reports an assist key press activation sent.
-    // The focus step's click is reported by the caller on any final error.
-    let mut result =
-        result.map_err(
-            |error| match error.downcast::<crate::input_refusal::InputRefused>() {
-                Ok(refusal) if assist_emitted => refusal.after_activation_assist("input").into(),
-                Ok(refusal) => refusal.into(),
-                Err(error) => error,
-            },
-        );
+    // Input sent before the requested input is reported by the caller,
+    // with_confirmed_foreground, on whatever error finally comes out.
+    let mut result = result;
 
     // Keep the target foreground until its thread has read every inserted
     // event; restoring earlier hands the unread tail to another window (#4477).
@@ -3208,80 +3163,94 @@ mod busy_target_activation_tests {
 #[cfg(test)]
 mod prior_input_tests {
     use super::*;
-    use crate::input_refusal::{InputRefused, PriorInput, SAVE_PANEL_RESTRICTED};
+    use crate::input_refusal::{
+        mark_prior_inputs, InputRefused, ACTIVATION_ASSIST, FOCUS_CLICK, SAVE_PANEL_RESTRICTED,
+    };
 
-    fn clicked_refusal() -> anyhow::Error {
-        let refusal = InputRefused::new(
+    fn late_refusal() -> anyhow::Error {
+        anyhow::Error::new(InputRefused::new(
             SAVE_PANEL_RESTRICTED,
             "owned_file_dialog_unchecked",
             "A file dialog came to the front. Nothing was sent.",
-        )
-        .after_prior_input("focus_click");
-        let message = refusal.message.clone();
-        anyhow::Error::new(refusal).context(PriorInput {
-            effect: "focus_click",
-            message,
-        })
+        ))
+    }
+
+    fn prepared(structured: &serde_json::Value, place: &str) -> Vec<String> {
+        let list = if place == "top" {
+            &structured["prepared_side_effects"]
+        } else {
+            &structured["refusal"]["prepared_side_effects"]
+        };
+        list.as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[test]
-    fn a_cancellation_replacing_a_refusal_keeps_the_focus_click() {
-        let previous = clicked_refusal();
-        let aborted = aborted_error(Some(&previous), 0, Some(TypingTurn::BindingLost));
-        let result = foreground_input_error(aborted);
-        let structured = result.structured_content.clone().unwrap();
-        assert_eq!(structured["code"], "aborted_by_user");
-        assert_eq!(structured["nothing_sent"], false);
-        assert_eq!(structured["prepared_side_effects"][0], "focus_click");
-        assert_eq!(structured["foreground_restored"], false);
+    fn a_cancellation_replacing_a_refusal_keeps_assist_and_click() {
+        for effects in [
+            vec![ACTIVATION_ASSIST],
+            vec![FOCUS_CLICK],
+            vec![ACTIVATION_ASSIST, FOCUS_CLICK],
+        ] {
+            let previous = mark_prior_inputs(late_refusal(), &effects);
+            let aborted = aborted_error(Some(&previous), 0, Some(TypingTurn::BindingLost));
+            let result = foreground_input_error(aborted);
+            let structured = result.structured_content.clone().unwrap();
+            assert_eq!(structured["code"], "aborted_by_user", "{effects:?}");
+            assert_eq!(structured["nothing_sent"], false, "{effects:?}");
+            assert_eq!(structured["foreground_restored"], false, "{effects:?}");
+            for effect in &effects {
+                assert!(
+                    prepared(&structured, "top").iter().any(|e| e == effect),
+                    "{effects:?}"
+                );
+                assert!(
+                    prepared(&structured, "refusal").iter().any(|e| e == effect),
+                    "{effects:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn the_foreground_envelope_reports_a_focus_click_with_nothing_inserted() {
-        let inner = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
-            inserted: 0,
-            released: Vec::new(),
-        });
+    fn the_foreground_envelope_reports_prior_input_with_nothing_inserted() {
         let envelope: anyhow::Error = ForegroundNotRestored {
-            error: inner,
+            error: anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
+                inserted: 0,
+                released: Vec::new(),
+            }),
             turn: TypingTurn::BindingLost,
         }
         .into();
-        let message =
-            crate::input_refusal::note_prior_input_in_text(&envelope.to_string(), "focus click");
-        let error = envelope.context(PriorInput {
-            effect: "focus_click",
-            message,
-        });
+        let error = mark_prior_inputs(envelope, &[FOCUS_CLICK]);
         let result = foreground_input_error(error);
         let structured = result.structured_content.clone().unwrap();
         assert_eq!(structured["nothing_sent"], false);
         assert_eq!(structured["foreground_restored"], false);
-        let text = match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
-            other => panic!("unexpected content {other:?}"),
-        };
-        assert!(text.contains("focus click was already sent"), "{text}");
+        assert_eq!(prepared(&structured, "top"), vec![FOCUS_CLICK.to_string()]);
+        assert_eq!(
+            prepared(&structured, "refusal"),
+            vec![FOCUS_CLICK.to_string()]
+        );
     }
 
     #[test]
-    fn a_reported_refusal_is_not_reported_twice_through_the_envelope() {
-        let envelope: anyhow::Error = ForegroundNotRestored {
-            error: anyhow::Error::new(
-                InputRefused::new(SAVE_PANEL_RESTRICTED, "r", "Refused. Nothing was sent.")
-                    .after_prior_input("focus_click"),
-            ),
-            turn: TypingTurn::BindingLost,
-        }
-        .into();
-        let error = envelope.context(PriorInput {
-            effect: "focus_click",
-            message: "x".into(),
-        });
-        let structured = foreground_input_error(error).structured_content.unwrap();
+    fn a_refusal_is_reported_once_however_often_it_is_marked() {
+        let error = mark_prior_inputs(late_refusal(), &[ACTIVATION_ASSIST, FOCUS_CLICK]);
+        let marked_twice = mark_prior_inputs(error, &[FOCUS_CLICK]);
+        let structured = crate::input_refusal::error_result(&marked_twice)
+            .structured_content
+            .unwrap();
         assert_eq!(
-            structured["refusal"]["prepared_side_effects"],
-            serde_json::json!(["focus_click"])
+            prepared(&structured, "refusal"),
+            vec![ACTIVATION_ASSIST.to_string(), FOCUS_CLICK.to_string()]
         );
+        assert_eq!(structured["nothing_sent"], false);
     }
 }

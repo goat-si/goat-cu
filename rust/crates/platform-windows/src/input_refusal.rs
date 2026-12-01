@@ -66,6 +66,9 @@ impl InputRefused {
     /// refusal: `what` (the click, the input) was not sent, but that key
     /// press was, so the result no longer says nothing was sent.
     pub fn after_activation_assist(mut self, what: &str) -> Self {
+        if self.lists(ACTIVATION_ASSIST) {
+            return self;
+        }
         let note = "activating the window first sent an assist key press";
         self.message = replace_nothing_sent_claims(&self.message, |article| {
             format!("{article} {what} was not sent, but {note}")
@@ -117,58 +120,144 @@ impl InputRefused {
 impl InputRefused {
     /// Record that \`effect\` (a focus click, say) was already sent before this
     /// refusal: the message no longer says nothing was sent, and the effect
-    /// joins \`prepared_side_effects\`.
-    pub fn after_prior_input(mut self, effect: &str) -> Self {
-        self.message = sent_before_refusal(&self.message, &effect.replace('_', " "));
+    /// joins \`prepared_side_effects\`. An effect already listed changes nothing.
+    pub fn after_prior_input(mut self, effect: &'static str) -> Self {
+        if effect == ACTIVATION_ASSIST {
+            return self.after_activation_assist("input");
+        }
+        if self.lists(effect) {
+            return self;
+        }
+        self.message = sent_before_refusal(&self.message, effect_label(effect));
         let mut effects = match self.detail.remove("prepared_side_effects") {
             Some(Value::Array(effects)) => effects,
             _ => Vec::new(),
         };
-        if !effects.iter().any(|existing| existing == effect) {
-            effects.push(json!(effect));
-        }
+        effects.push(json!(effect));
         self.with("prepared_side_effects", Value::Array(effects))
+    }
+
+    fn lists(&self, effect: &str) -> bool {
+        self.detail
+            .get("prepared_side_effects")
+            .and_then(Value::as_array)
+            .is_some_and(|effects| effects.iter().any(|listed| listed == effect))
     }
 }
 
+/// A click a keyboard tool sent to focus its target before the input.
+pub const FOCUS_CLICK: &str = "focus_click";
+/// The key press window activation sends when the system refuses a plain
+/// foreground change.
+pub const ACTIVATION_ASSIST: &str = "activation_input_assist";
+
 /// Prepared side effects that are input: a refusal listing one did send
 /// something.
-const INPUT_SIDE_EFFECTS: &[&str] = &["activation_input_assist", "focus_click"];
+const INPUT_SIDE_EFFECTS: &[&str] = &[ACTIVATION_ASSIST, FOCUS_CLICK];
+
+/// How a prepared input is named in a corrected message.
+pub fn effect_label(effect: &str) -> &'static str {
+    match effect {
+        FOCUS_CLICK => "focus click",
+        ACTIVATION_ASSIST => "assist key press of window activation",
+        _ => "earlier input",
+    }
+}
 
 thread_local! {
-    static FOCUS_STEP_CLICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREPARED: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Note that a keyboard focus step on this thread sent a click. The
-/// foreground keyboard path runs its focus step synchronously and reads the
-/// note if it refuses afterwards.
-pub fn note_focus_step_click() {
-    FOCUS_STEP_CLICKED.with(|clicked| clicked.set(true));
+/// Record that this thread sent \`effect\` while preparing input (an
+/// activation assist, a focus click). A foreground keyboard transaction runs
+/// on one thread and reports everything recorded during it on its result.
+pub fn note_prepared_input(effect: &'static str) {
+    PREPARED.with(|prepared| {
+        let mut prepared = prepared.borrow_mut();
+        if !prepared.contains(&effect) {
+            prepared.push(effect);
+        }
+    });
 }
 
-/// Whether a focus step on this thread sent a click since the last call,
-/// clearing the note.
-pub fn take_focus_step_click() -> bool {
-    FOCUS_STEP_CLICKED.with(|clicked| clicked.replace(false))
+/// The prepared inputs this thread recorded since the last call, clearing
+/// the record.
+pub fn take_prepared_inputs() -> Vec<&'static str> {
+    PREPARED.with(|prepared| std::mem::take(&mut *prepared.borrow_mut()))
 }
 
-/// Context on a failure after input (\`effect\`, such as "focus_click") was
-/// already sent. Its message is the failure's text corrected to say so; it
-/// stays retrievable by type through the error's other wrappers, so the final
-/// tool result (a cancellation included) can report the input.
+/// Marker on a failure after input was already sent: the inputs, and the
+/// failure's text corrected to say so. It stays retrievable by type through
+/// the error's other wrappers, so every final tool result (a cancellation
+/// included) can report the inputs.
 #[derive(Debug, Clone)]
-pub struct PriorInput {
-    pub effect: &'static str,
+pub struct PriorInputs {
+    pub effects: Vec<&'static str>,
     pub message: String,
 }
 
-impl std::fmt::Display for PriorInput {
+impl std::fmt::Display for PriorInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for PriorInput {}
+impl std::error::Error for PriorInputs {}
+
+/// The inputs an error's PriorInputs marker lists.
+pub fn prior_inputs(error: &anyhow::Error) -> Vec<&'static str> {
+    error
+        .downcast_ref::<PriorInputs>()
+        .map(|prior| prior.effects.clone())
+        .unwrap_or_default()
+}
+
+/// Mark \`error\` with inputs already sent before it, adding to any it already
+/// lists. A typed refusal records them itself (message and
+/// prepared_side_effects); any other error keeps its type and gains the
+/// corrected text. Inputs already reported are not reported twice.
+pub fn mark_prior_inputs(error: anyhow::Error, effects: &[&'static str]) -> anyhow::Error {
+    let existing = prior_inputs(&error);
+    let added: Vec<&'static str> = effects
+        .iter()
+        .copied()
+        .filter(|effect| !existing.contains(effect))
+        .collect();
+    if added.is_empty() {
+        return error;
+    }
+    let mut all = existing;
+    all.extend(added.iter().copied());
+    if error.downcast_ref::<InputRefused>().is_some() {
+        let mut refusal = error
+            .downcast::<InputRefused>()
+            .expect("checked above: the error carries a refusal");
+        for effect in &all {
+            refusal = refusal.after_prior_input(effect);
+        }
+        let message = refusal.message.clone();
+        return anyhow::Error::new(refusal).context(PriorInputs {
+            effects: all,
+            message,
+        });
+    }
+    let mut message = error.to_string();
+    for effect in &added {
+        message = sent_before_refusal(&message, effect_label(effect));
+    }
+    error.context(PriorInputs {
+        effects: all,
+        message,
+    })
+}
+
+/// A tool result corrected for every input an error's marker lists.
+pub fn with_prior_inputs(result: ToolResult, effects: &[&'static str]) -> ToolResult {
+    effects
+        .iter()
+        .fold(result, |result, effect| after_sent_input(result, effect))
+}
 
 impl std::fmt::Display for InputRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -196,16 +285,19 @@ pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
                 .into_iter()
                 .map(|input| format!("{input:?}")),
         );
-        // Input sent before the run (a focus click) is reported too.
-        let prior = error.downcast_ref::<PriorInput>();
-        let text = match prior {
-            Some(prior) => format!(
-                "{aborted}. The {} was already sent before it.",
-                prior.effect.replace('_', " ")
-            ),
-            None => aborted.to_string(),
-        };
-        let prepared: Vec<&str> = prior.map(|prior| prior.effect).into_iter().collect();
+        // Input sent before the run (a focus click, an activation assist) is
+        // reported too.
+        let prepared = prior_inputs(error);
+        let mut text = aborted.to_string();
+        for effect in &prepared {
+            text.push_str(&format!(
+                ". The {} was already sent before it",
+                effect_label(effect)
+            ));
+        }
+        if !prepared.is_empty() {
+            text.push('.');
+        }
         return Some(ToolResult::error(text).with_structured(json!({
             "status": "refused",
             "code": "aborted_by_user",
@@ -227,7 +319,8 @@ pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
 /// The tool result for a failed input call: the typed refusal when the
 /// error carries one, else the plain error text.
 pub fn error_result(error: &anyhow::Error) -> ToolResult {
-    refusal_from_error(error).unwrap_or_else(|| ToolResult::error(error.to_string()))
+    let result = refusal_from_error(error).unwrap_or_else(|| ToolResult::error(error.to_string()));
+    with_prior_inputs(result, &prior_inputs(error))
 }
 
 /// Correct a result produced after the tool already sent `effect` (a focus
@@ -249,23 +342,52 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
     if !refused {
         return result;
     }
-    // Already reported (the refusal recorded this input itself).
     let listed = |value: Option<&Value>| {
         value
             .and_then(|value| value.get("prepared_side_effects"))
             .and_then(Value::as_array)
             .is_some_and(|effects| effects.iter().any(|listed| listed == effect))
     };
-    if let Some(structured) = result.structured_content.as_ref() {
-        if listed(Some(structured)) || listed(structured.get("refusal")) {
-            return result;
-        }
+    let (has_refusal, refusal_listed, top_array, top_listed) =
+        match result.structured_content.as_ref() {
+            Some(structured) => (
+                structured.get("refusal").is_some_and(Value::is_object),
+                listed(structured.get("refusal")),
+                structured
+                    .get("prepared_side_effects")
+                    .is_some_and(Value::is_array),
+                listed(Some(structured)),
+            ),
+            None => (false, false, false, false),
+        };
+    // Each place that lists side effects is reconciled on its own; text is
+    // corrected only when no place reported the input yet.
+    let complete = if has_refusal {
+        refusal_listed && (!top_array || top_listed)
+    } else {
+        top_listed
+    };
+    if complete {
+        return result;
     }
-    let label = effect.replace('_', " ");
-    let corrected = |text: &str| sent_before_refusal(text, &label);
-    for content in &mut result.content {
-        if let cua_driver_core::protocol::Content::Text { text, .. } = content {
-            *text = corrected(text);
+    if !(refusal_listed || top_listed) {
+        let label = effect_label(effect);
+        let corrected = |text: &str| sent_before_refusal(text, label);
+        for content in &mut result.content {
+            if let cua_driver_core::protocol::Content::Text { text, .. } = content {
+                *text = corrected(text);
+            }
+        }
+        if let Some(structured) = result.structured_content.as_mut() {
+            if let Some(Value::String(message)) = structured
+                .get_mut("refusal")
+                .and_then(|refusal| refusal.get_mut("message"))
+            {
+                *message = corrected(message);
+            }
+            if let Some(Value::String(message)) = structured.get_mut("message") {
+                *message = corrected(message);
+            }
         }
     }
     let structured = result.structured_content.get_or_insert_with(|| json!({}));
@@ -273,29 +395,19 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
         return result;
     }
     structured["nothing_sent"] = Value::Bool(false);
-    if let Some(Value::String(message)) = structured
-        .get_mut("refusal")
-        .and_then(|refusal| refusal.get_mut("message"))
-    {
-        *message = corrected(message);
-    }
-    if let Some(Value::String(message)) = structured.get_mut("message") {
-        *message = corrected(message);
-    }
-    // A result with a refusal object that also lists prepared side effects at
-    // the top level (the cancellation result) gets the input in both places.
-    if structured.get("refusal").is_some_and(Value::is_object) {
-        if let Some(Value::Array(effects)) = structured.get_mut("prepared_side_effects") {
-            effects.push(json!(effect));
-        }
-    }
-    let holder = match structured.get_mut("refusal") {
-        Some(refusal) if refusal.is_object() => refusal,
-        _ => structured,
-    };
-    match holder.get_mut("prepared_side_effects") {
+    let push = |holder: &mut Value| match holder.get_mut("prepared_side_effects") {
         Some(Value::Array(effects)) => effects.push(json!(effect)),
         _ => holder["prepared_side_effects"] = json!([effect]),
+    };
+    if has_refusal {
+        if !refusal_listed {
+            push(&mut structured["refusal"]);
+        }
+        if top_array && !top_listed {
+            push(structured);
+        }
+    } else if !top_listed {
+        push(structured);
     }
     result
 }
@@ -430,8 +542,8 @@ mod tests {
             inserted: 0,
             released: Vec::new(),
         })
-        .context(PriorInput {
-            effect: "focus_click",
+        .context(PriorInputs {
+            effects: vec![FOCUS_CLICK],
             message: "foreground input aborted by user".into(),
         });
         let result = refusal_from_error(&error).unwrap();
@@ -643,10 +755,14 @@ mod tests {
 
     #[test]
     fn a_late_refusal_after_a_focus_step_click_reports_it() {
-        assert!(!take_focus_step_click());
-        note_focus_step_click();
-        assert!(take_focus_step_click());
-        assert!(!take_focus_step_click(), "taking clears the note");
+        assert!(take_prepared_inputs().is_empty());
+        note_prepared_input(FOCUS_CLICK);
+        note_prepared_input(FOCUS_CLICK);
+        assert_eq!(take_prepared_inputs(), vec![FOCUS_CLICK], "recorded once");
+        assert!(
+            take_prepared_inputs().is_empty(),
+            "taking clears the record"
+        );
 
         let base = || {
             InputRefused::new(
@@ -734,5 +850,34 @@ mod tests {
             ),
             other => panic!("unexpected content {other:?}"),
         }
+    }
+
+    #[test]
+    fn each_place_listing_side_effects_is_reconciled_on_its_own() {
+        // A cancellation result that already names the click at the top
+        // level gains it in its refusal object, once, with its text intact.
+        let result = ToolResult::error("aborted. The focus click was already sent before it.")
+            .with_structured(json!({
+                "status": "refused",
+                "code": "aborted_by_user",
+                "prepared_side_effects": ["focus_click"],
+                "refusal": {"code": "aborted_by_user"},
+            }));
+        let corrected = after_sent_input(result, FOCUS_CLICK);
+        let structured = corrected.structured_content.clone().unwrap();
+        assert_eq!(structured["prepared_side_effects"], json!(["focus_click"]));
+        assert_eq!(
+            structured["refusal"]["prepared_side_effects"],
+            json!(["focus_click"])
+        );
+        match &corrected.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => {
+                assert_eq!(text, "aborted. The focus click was already sent before it.")
+            }
+            other => panic!("unexpected content {other:?}"),
+        }
+        // Applied again, nothing changes.
+        let again = after_sent_input(corrected, FOCUS_CLICK);
+        assert_eq!(again.structured_content.unwrap(), structured);
     }
 }
