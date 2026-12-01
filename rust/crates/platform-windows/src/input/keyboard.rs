@@ -447,12 +447,30 @@ fn finish_aborted(
         .err()
         .and_then(|error| error.downcast_ref::<ForegroundNotRestored>())
         .map(|e| e.turn);
+    // Input the transaction reported as sent before the run (a focus click)
+    // stays on the cancellation that replaces its error.
+    let prior = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<crate::input_refusal::PriorInput>())
+        .cloned();
     let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
         inserted,
         released: Vec::new(),
     });
-    Err(match turn {
+    let error: anyhow::Error = match turn {
         Some(turn) => ForegroundNotRestored { error, turn }.into(),
+        None => error,
+    };
+    Err(match prior {
+        Some(prior) => {
+            let message =
+                crate::input_refusal::note_prior_input_in_text(&error.to_string(), "focus click");
+            error.context(crate::input_refusal::PriorInput {
+                effect: prior.effect,
+                message,
+            })
+        }
         None => error,
     })
 }
@@ -1176,7 +1194,10 @@ fn with_confirmed_foreground<T>(
                     &error.to_string(),
                     "focus click",
                 );
-                error.context(message)
+                error.context(crate::input_refusal::PriorInput {
+                    effect: "focus_click",
+                    message,
+                })
             }
         },
     )

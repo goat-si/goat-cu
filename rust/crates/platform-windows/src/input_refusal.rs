@@ -152,6 +152,24 @@ pub fn take_focus_step_click() -> bool {
     FOCUS_STEP_CLICKED.with(|clicked| clicked.replace(false))
 }
 
+/// Context on a failure after input (\`effect\`, such as "focus_click") was
+/// already sent. Its message is the failure's text corrected to say so; it
+/// stays retrievable by type through the error's other wrappers, so the final
+/// tool result (a cancellation included) can report the input.
+#[derive(Debug, Clone)]
+pub struct PriorInput {
+    pub effect: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for PriorInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PriorInput {}
+
 impl std::fmt::Display for InputRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -178,17 +196,27 @@ pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
                 .into_iter()
                 .map(|input| format!("{input:?}")),
         );
-        return Some(
-            ToolResult::error(aborted.to_string()).with_structured(json!({
-                "status": "refused",
-                "code": "aborted_by_user",
-                "effect": effect,
-                "effect_started": aborted.inserted != 0,
-                "inserted": aborted.inserted,
-                "released_inputs": released,
-                "refusal": {"code": "aborted_by_user", "released_inputs": released},
-            })),
-        );
+        // Input sent before the run (a focus click) is reported too.
+        let prior = error.downcast_ref::<PriorInput>();
+        let text = match prior {
+            Some(prior) => format!(
+                "{aborted}. The {} was already sent before it.",
+                prior.effect.replace('_', " ")
+            ),
+            None => aborted.to_string(),
+        };
+        let prepared: Vec<&str> = prior.map(|prior| prior.effect).into_iter().collect();
+        return Some(ToolResult::error(text).with_structured(json!({
+            "status": "refused",
+            "code": "aborted_by_user",
+            "effect": effect,
+            "effect_started": aborted.inserted != 0,
+            "nothing_sent": aborted.inserted == 0 && prepared.is_empty(),
+            "inserted": aborted.inserted,
+            "released_inputs": released,
+            "prepared_side_effects": prepared,
+            "refusal": {"code": "aborted_by_user", "released_inputs": released},
+        })));
     }
     error
         .chain()
@@ -374,6 +402,30 @@ mod tests {
         assert_eq!(structured["effect"], "partial");
         assert_eq!(structured["inserted"], 2);
         assert_eq!(structured["released_inputs"][0], "Shift");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancellation_after_a_focus_click_reports_the_click() {
+        let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        })
+        .context(PriorInput {
+            effect: "focus_click",
+            message: "foreground input aborted by user".into(),
+        });
+        let result = refusal_from_error(&error).unwrap();
+        match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => {
+                assert!(text.contains("focus click was already sent"), "{text}")
+            }
+            other => panic!("unexpected content {other:?}"),
+        }
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "aborted_by_user");
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(structured["prepared_side_effects"][0], "focus_click");
     }
 
     #[test]
