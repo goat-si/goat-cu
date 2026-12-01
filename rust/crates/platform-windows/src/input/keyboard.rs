@@ -1158,7 +1158,9 @@ fn with_confirmed_foreground<T>(
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    // Whether activation had to send an assist key press: a later refusal
+    // must not claim that nothing was sent.
+    let (_, assist_emitted) = unsafe { crate::input::force_foreground_assisted(target) };
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
         if actual != target {
@@ -1284,10 +1286,17 @@ fn with_confirmed_foreground<T>(
         // front during activation or focus, after the preflight: refuse it if
         // it is a prompt, unreachable or a file dialog. Nothing was sent yet,
         // so the turn stays NotSent and the previous foreground is restored.
-        crate::input_preflight::refuse_unchecked_owned_recipient(
+        if let Err(refusal) = crate::input_preflight::refuse_unchecked_owned_recipient(
             target.0 as usize as u64,
             current.0 as usize as u64,
-        )?;
+        ) {
+            return Err(if assist_emitted {
+                refusal.after_activation_assist("input")
+            } else {
+                refusal
+            }
+            .into());
+        }
         attachment = InputQueueAttachment::attach(actual);
         if crate::input::escape_abort::current_aborted() {
             return Err(crate::input::escape_abort::StrokeAborted {

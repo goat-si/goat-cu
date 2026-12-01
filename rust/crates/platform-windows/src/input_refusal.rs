@@ -62,6 +62,29 @@ impl InputRefused {
         self
     }
 
+    /// Record that window activation sent an assist key press before this
+    /// refusal: `what` (the click, the input) was not sent, but that key
+    /// press was, so the result no longer says nothing was sent.
+    pub fn after_activation_assist(mut self, what: &str) -> Self {
+        self.message = self.message.replace(
+            "Nothing was sent.",
+            &format!(
+                "The {what} was not sent, but activating the window first sent an assist key press."
+            ),
+        );
+        let mut effects = match self.detail.remove("prepared_side_effects") {
+            Some(Value::Array(effects)) => effects,
+            _ => Vec::new(),
+        };
+        if !effects
+            .iter()
+            .any(|effect| effect == "activation_input_assist")
+        {
+            effects.push(json!("activation_input_assist"));
+        }
+        self.with("prepared_side_effects", Value::Array(effects))
+    }
+
     /// The tool result: an error whose structured content says nothing was
     /// sent, in the shape shared with the other refusals.
     pub fn tool_result(&self) -> ToolResult {
@@ -389,5 +412,34 @@ mod tests {
         assert!(after_sent_input(ok, "focus_click")
             .structured_content
             .is_none());
+    }
+
+    #[test]
+    fn a_late_refusal_after_assisted_activation_says_the_assist_was_sent() {
+        let refused = InputRefused::new(
+            SAVE_PANEL_RESTRICTED,
+            "owned_file_dialog_unchecked",
+            "A file dialog came to the front. Nothing was sent. Target the dialog.",
+        )
+        .after_activation_assist("input");
+        assert_eq!(
+            refused.message,
+            "A file dialog came to the front. The input was not sent, but activating the window first sent an assist key press. Target the dialog."
+        );
+        let structured = refused.tool_result().structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(structured["effect_started"], false);
+        assert_eq!(
+            structured["refusal"]["prepared_side_effects"],
+            json!(["activation_input_assist"])
+        );
+        // Applied twice, the effect is recorded once.
+        let twice = InputRefused::new(WINDOW_OCCLUDED, "covered", "x")
+            .after_activation_assist("click")
+            .after_activation_assist("click");
+        assert_eq!(
+            twice.detail["prepared_side_effects"],
+            json!(["activation_input_assist"])
+        );
     }
 }
