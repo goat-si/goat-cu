@@ -454,7 +454,15 @@ fn finish_aborted(
         .err()
         .and_then(|error| error.downcast_ref::<ForegroundNotRestored>())
         .map(|e| e.turn);
-    Err(aborted_error(result.as_ref().err(), inserted, turn))
+    // Inputs a successful transaction sent before its requested input are
+    // still on the thread's record (with_confirmed_foreground puts them back).
+    let prepared = crate::input_refusal::take_prepared_inputs();
+    Err(aborted_error(
+        result.as_ref().err(),
+        inserted,
+        turn,
+        &prepared,
+    ))
 }
 
 /// The cancellation that replaces a run's result. Input the transaction
@@ -464,10 +472,16 @@ fn aborted_error(
     previous: Option<&anyhow::Error>,
     inserted: usize,
     turn: Option<TypingTurn>,
+    prepared: &[&'static str],
 ) -> anyhow::Error {
-    let prior = previous
+    let mut prior = previous
         .map(crate::input_refusal::prior_inputs)
         .unwrap_or_default();
+    for effect in prepared {
+        if !prior.contains(effect) {
+            prior.push(effect);
+        }
+    }
     let error = anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
         inserted,
         released: Vec::new(),
@@ -1189,7 +1203,17 @@ fn with_confirmed_foreground<T>(
     if prepared.is_empty() {
         return result;
     }
-    result.map_err(|error| crate::input_refusal::mark_prior_inputs(error, &prepared))
+    match result {
+        Err(error) => Err(crate::input_refusal::mark_prior_inputs(error, &prepared)),
+        // A cancellation can still replace a success (finish_aborted): keep
+        // the record on the thread for it.
+        Ok(value) => {
+            for effect in prepared {
+                crate::input_refusal::note_prepared_input(effect);
+            }
+            Ok(value)
+        }
+    }
 }
 
 fn confirmed_foreground_transaction<T>(
@@ -3199,7 +3223,7 @@ mod prior_input_tests {
             vec![ACTIVATION_ASSIST, FOCUS_CLICK],
         ] {
             let previous = mark_prior_inputs(late_refusal(), &effects);
-            let aborted = aborted_error(Some(&previous), 0, Some(TypingTurn::BindingLost));
+            let aborted = aborted_error(Some(&previous), 0, Some(TypingTurn::BindingLost), &[]);
             let result = foreground_input_error(aborted);
             let structured = result.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "aborted_by_user", "{effects:?}");
@@ -3252,5 +3276,19 @@ mod prior_input_tests {
             vec![ACTIVATION_ASSIST.to_string(), FOCUS_CLICK.to_string()]
         );
         assert_eq!(structured["nothing_sent"], false);
+    }
+
+    #[test]
+    fn a_cancellation_after_a_successful_transaction_reports_prepared_input() {
+        let aborted = aborted_error(None, 0, None, &[ACTIVATION_ASSIST, FOCUS_CLICK]);
+        let structured = crate::input_refusal::error_result(&aborted)
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["code"], "aborted_by_user");
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(
+            prepared(&structured, "top"),
+            vec![ACTIVATION_ASSIST.to_string(), FOCUS_CLICK.to_string()]
+        );
     }
 }

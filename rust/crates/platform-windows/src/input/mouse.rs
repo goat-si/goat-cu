@@ -750,6 +750,24 @@ pub fn send_click_synthesized_active_mods(
     )?)
 }
 
+/// Escape during a focus click: the events it sent belong to the click, not
+/// to the requested input. Record the click and report a cancellation that
+/// inserted none of the requested input.
+fn focus_click_aborted(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<crate::input::escape_abort::StrokeAborted>() {
+        Ok(aborted) => {
+            if aborted.inserted > 0 {
+                crate::input_refusal::note_prepared_input(crate::input_refusal::FOCUS_CLICK);
+            }
+            anyhow::Error::new(crate::input::escape_abort::StrokeAborted {
+                inserted: 0,
+                released: aborted.released,
+            })
+        }
+        Err(error) => error,
+    }
+}
+
 /// A foreground SendInput left click for a step inside another foreground
 /// transaction (an element's fallback focus click). The target is already in
 /// front, so activation never falls back to an assist key press: a click
@@ -766,7 +784,8 @@ pub fn send_click_synthesized_no_assist(target: u64, sx: i32, sy: i32) -> Result
         ClickMode::Window,
         false,
         || Ok(()),
-    )?;
+    )
+    .map_err(focus_click_aborted)?;
     // Any event out (even a press whose release failed) is a sent click the
     // enclosing keyboard transaction must report.
     if matches!(&result, GuardedResult::Sent { outcome } if outcome.events_sent > 0) {
@@ -986,17 +1005,26 @@ fn send_click_guarded_impl(
                 // Activation may have emitted assist input before the hit
                 // test; the click itself was never sent, but say so.
                 if !outcome.prepared_side_effects.is_empty() {
-                    refusal = refusal.with(
-                        "prepared_side_effects",
-                        json!(outcome.prepared_side_effects),
-                    );
+                    // Correct the message first (it lists the assist itself),
+                    // then record every prepared effect once.
                     if outcome
                         .prepared_side_effects
                         .iter()
-                        .any(|effect| effect == "activation_input_assist")
+                        .any(|effect| effect == crate::input_refusal::ACTIVATION_ASSIST)
                     {
                         refusal = refusal.after_activation_assist("click");
                     }
+                    let mut effects = match refusal.detail.remove("prepared_side_effects") {
+                        Some(serde_json::Value::Array(effects)) => effects,
+                        _ => Vec::new(),
+                    };
+                    for effect in &outcome.prepared_side_effects {
+                        if !effects.iter().any(|listed| listed == effect) {
+                            effects.push(json!(effect));
+                        }
+                    }
+                    refusal =
+                        refusal.with("prepared_side_effects", serde_json::Value::Array(effects));
                 }
                 return Err(anyhow::Error::new(refusal));
             }
@@ -2528,5 +2556,38 @@ mod guarded_prefix_tests {
             .as_str()
             .unwrap()
             .contains("SendInput inserted fewer"));
+    }
+}
+
+#[cfg(test)]
+mod focus_click_abort_tests {
+    use super::*;
+
+    #[test]
+    fn escape_during_a_focus_click_records_the_click_and_no_requested_input() {
+        let _ = crate::input_refusal::take_prepared_inputs();
+        let error = focus_click_aborted(anyhow::Error::new(
+            crate::input::escape_abort::StrokeAborted {
+                inserted: 1,
+                released: vec!["LButton".into()],
+            },
+        ));
+        let aborted = error
+            .downcast_ref::<crate::input::escape_abort::StrokeAborted>()
+            .unwrap();
+        assert_eq!(aborted.inserted, 0);
+        assert_eq!(aborted.released, vec!["LButton".to_string()]);
+        assert_eq!(
+            crate::input_refusal::take_prepared_inputs(),
+            vec![crate::input_refusal::FOCUS_CLICK]
+        );
+        // Nothing sent yet: nothing recorded.
+        let _ = focus_click_aborted(anyhow::Error::new(
+            crate::input::escape_abort::StrokeAborted {
+                inserted: 0,
+                released: Vec::new(),
+            },
+        ));
+        assert!(crate::input_refusal::take_prepared_inputs().is_empty());
     }
 }
