@@ -148,7 +148,13 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
     let Some(structured) = result.structured_content.as_mut() else {
         return result;
     };
-    if structured.get("nothing_sent") != Some(&Value::Bool(true)) {
+    // Any refusal shape: an explicit "nothing sent", or a refused effect or
+    // status that implies it (background_unavailable carries only the
+    // effect).
+    let refused = structured.get("nothing_sent") == Some(&Value::Bool(true))
+        || structured.get("effect").and_then(Value::as_str) == Some("refused")
+        || structured.get("status").and_then(Value::as_str) == Some("refused");
+    if !refused {
         return result;
     }
     structured["nothing_sent"] = Value::Bool(false);
@@ -182,11 +188,11 @@ pub fn after_sent_input(mut result: ToolResult, effect: &str) -> ToolResult {
 /// A refusal sentence corrected for input that was already sent: "Nothing
 /// was sent" becomes what was, and any other text gains a note saying so.
 fn sent_before_refusal(text: &str, label: &str) -> String {
-    for claim in ["Nothing was sent", "nothing was sent"] {
+    for (claim, article) in [("Nothing was sent", "The"), ("nothing was sent", "the")] {
         if text.contains(claim) {
             return text.replace(
                 claim,
-                &format!("The {label} was already sent, but nothing else was"),
+                &format!("{article} {label} was already sent, but nothing else was"),
             );
         }
     }
@@ -302,5 +308,22 @@ mod tests {
             .structured_content
             .unwrap();
         assert!(structured.get("nothing_sent").is_none());
+    }
+
+    #[test]
+    fn a_refused_effect_without_nothing_sent_also_reports_the_click() {
+        let refused = ToolResult::error("background delivery is unavailable; nothing was sent")
+            .with_structured(json!({"code": "background_unavailable", "effect": "refused"}));
+        let corrected = after_sent_input(refused, "focus_click");
+        match &corrected.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => assert_eq!(
+                text,
+                "background delivery is unavailable; the focus click was already sent, but nothing else was"
+            ),
+            other => panic!("unexpected content {other:?}"),
+        }
+        let structured = corrected.structured_content.unwrap();
+        assert_eq!(structured["nothing_sent"], false);
+        assert_eq!(structured["prepared_side_effects"][0], "focus_click");
     }
 }

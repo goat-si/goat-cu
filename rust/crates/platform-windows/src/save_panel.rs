@@ -122,8 +122,7 @@ fn is_single_click(input: &DialogInput<'_>) -> bool {
 /// Edits that cannot commit stay allowed while the name is still incomplete,
 /// so a prefilled or half-typed name without an extension can be finished.
 /// `click_misses_commit_targets`: a hit test showed a single click lands on
-/// a control that cannot commit ([`click_cannot_commit`]), or on the item
-/// list while items open only on a double click.
+/// a control that cannot commit ([`click_cannot_commit`]).
 pub fn may_commit(input: &DialogInput<'_>, click_misses_commit_targets: bool) -> bool {
     let commits = |key: &str| {
         ["enter", "return", "space", "spacebar"]
@@ -171,13 +170,6 @@ pub fn click_cannot_commit(class: &str) -> bool {
             | "Static"
             | "ScrollBar"
     )
-}
-
-/// Whether the shell opens items on a double click, from the bit field
-/// `SHGetSettings` fills (the sixth flag). Otherwise a single click on an
-/// item opens it. A read that fails leaves the field zero: single click.
-pub fn double_click_opens(flags: i32) -> bool {
-    flags & (1 << 5) != 0
 }
 
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
@@ -397,6 +389,20 @@ fn check_file_type(filter: Option<&str>, filename: &str) -> Result<(), InputRefu
     Ok(())
 }
 
+/// The extension and file-type rules for one committed name. A name that is
+/// an existing folder navigates into it instead of saving, so only the folder
+/// rules (checked separately) apply to it.
+fn check_committed_name(
+    filter: Option<&str>,
+    name: &str,
+    existing_directory: bool,
+) -> Result<(), InputRefused> {
+    if existing_directory {
+        return Ok(());
+    }
+    check_file_type(filter, name)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DestinationAttributes {
     Exists,
@@ -488,14 +494,15 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
     use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileAttributesW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GETFINALPATHNAMEBYHANDLE_FLAGS, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, VOLUME_NAME_DOS,
+        CreateFileW, GetFileAttributesW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        VOLUME_NAME_DOS,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
         FOLDERID_CommonStartup, FOLDERID_Startup, FOLDERID_Windows, SHGetKnownFolderPath,
-        SHGetSettings, KF_FLAG_DEFAULT, SHELLFLAGSTATE, SSF_DOUBLECLICKINWEBVIEW,
+        KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChildWindowFromPointEx, EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID,
@@ -557,6 +564,11 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         let value = ptr.to_string().ok();
         CoTaskMemFree(Some(ptr.0.cast()));
         value
+    }
+    unsafe fn is_existing_directory(path: &str) -> bool {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let attributes = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
     unsafe fn resolve_directory(path: &str) -> Option<String> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -675,17 +687,13 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     GetParent(first).ok() == Some(root),
                 );
                 if item_list_hit && is_single_click(input) {
-                    // A single click on an item opens it in single-click mode,
-                    // committing a name the guard has not seen.
-                    let mut shell = SHELLFLAGSTATE::default();
-                    SHGetSettings(&mut shell, SSF_DOUBLECLICKINWEBVIEW.0);
-                    if !double_click_opens(shell._bitfield) {
-                        return Err(refusal("item_list_single_click_opens"));
-                    }
-                    click_misses_commit_targets = true;
-                } else {
-                    click_misses_commit_targets = click_cannot_commit(&class(first));
+                    // A click on an item can open it (the shell's single-click
+                    // setting, or an accessibility Invoke of the item), which
+                    // commits a name the guard has not seen. Typing the name
+                    // into the name box works and is checked.
+                    return Err(refusal("item_list_click"));
                 }
+                click_misses_commit_targets = click_cannot_commit(&class(first));
             }
         }
         let facts = DialogFacts {
@@ -756,7 +764,9 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         // The extension and file-type rules apply to what the input commits.
         if may_commit(input, click_misses_commit_targets) {
             for name in committed_names(input, &state.filename) {
-                check_file_type(selected.as_deref(), &name)?;
+                let directory = normalize(&destination_path(&state.folder, &name))
+                    .is_ok_and(|path| is_existing_directory(&path));
+                check_committed_name(selected.as_deref(), &name, directory)?;
             }
         }
         let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
@@ -1360,13 +1370,15 @@ mod tests {
     }
 
     #[test]
-    fn item_clicks_select_only_in_double_click_mode() {
-        assert!(double_click_opens(1 << 5));
-        assert!(double_click_opens(0b10_0011));
-        assert!(
-            !double_click_opens(0),
-            "an unread setting counts as single click"
+    fn typing_a_folder_name_navigates_but_a_file_name_needs_an_extension() {
+        assert!(check_committed_name(None, "Documents", true).is_ok());
+        assert_eq!(
+            check_committed_name(None, "Documents", false)
+                .unwrap_err()
+                .detail["rule"],
+            "extension_required"
         );
-        assert!(!double_click_opens(!(1 << 5)));
+        assert!(check_committed_name(Some("Programs (*.exe)"), "Documents", true).is_ok());
+        assert!(check_committed_name(None, "report.txt", false).is_ok());
     }
 }
