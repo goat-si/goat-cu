@@ -1216,7 +1216,7 @@ fn with_confirmed_foreground<T>(
 
     let mut attachment: Option<InputQueueAttachment> = None;
     let mut turn = TypingTurn::NotSent;
-    let mut result = (|| {
+    let result = (|| {
         let current = unsafe { GetForegroundWindow() };
         if !crate::keyboard_dispatch::still_foreground_after_activation_wait(
             target.0 as usize as u64,
@@ -1292,18 +1292,6 @@ fn with_confirmed_foreground<T>(
             target.0 as usize as u64,
             current.0 as usize as u64,
         ) {
-            let refusal = if assist_emitted {
-                refusal.after_activation_assist("input")
-            } else {
-                refusal
-            };
-            // The focus step may have clicked (an element's fallback focus
-            // click) before the owned window came forward.
-            let refusal = if crate::input_refusal::take_focus_step_click() {
-                refusal.after_prior_input("focus_click")
-            } else {
-                refusal
-            };
             return Err(refusal.into());
         }
         attachment = InputQueueAttachment::attach(actual);
@@ -1316,6 +1304,25 @@ fn with_confirmed_foreground<T>(
         }
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
+    // A typed refusal from any step after activation (the focus step, the
+    // confirmed-recipient check) reports input that activation's assist or the
+    // focus step's click already sent.
+    let focus_clicked = crate::input_refusal::take_focus_step_click();
+    let mut result =
+        result.map_err(
+            |error| match error.downcast::<crate::input_refusal::InputRefused>() {
+                Ok(mut refusal) => {
+                    if assist_emitted {
+                        refusal = refusal.after_activation_assist("input");
+                    }
+                    if focus_clicked {
+                        refusal = refusal.after_prior_input("focus_click");
+                    }
+                    refusal.into()
+                }
+                Err(error) => error,
+            },
+        );
 
     // Keep the target foreground until its thread has read every inserted
     // event; restoring earlier hands the unread tail to another window (#4477).

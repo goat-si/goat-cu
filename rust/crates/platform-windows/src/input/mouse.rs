@@ -750,6 +750,25 @@ pub fn send_click_synthesized_active_mods(
     )?)
 }
 
+/// A foreground SendInput left click for a step inside another foreground
+/// transaction (an element's fallback focus click). The target is already in
+/// front, so activation never falls back to an assist key press: a click
+/// that cannot activate exactly fails instead of sending input the
+/// transaction would not report.
+pub fn send_click_synthesized_no_assist(target: u64, sx: i32, sy: i32) -> Result<()> {
+    legacy_guarded_result(send_click_guarded_impl(
+        target,
+        sx,
+        sy,
+        1,
+        "left",
+        &[],
+        ClickMode::Window,
+        false,
+        || Ok(()),
+    )?)
+}
+
 /// Explicit desktop clicks leave the hardware cursor at the requested point.
 pub fn send_click_synthesized_desktop_mods(
     target: u64,
