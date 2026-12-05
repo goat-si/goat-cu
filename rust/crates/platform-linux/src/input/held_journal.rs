@@ -1032,4 +1032,42 @@ mod review_round_two_tests {
             .record_press(Backend::Xtest, None, Held::Key(9))
             .unwrap();
     }
+
+    #[test]
+    fn left_and_right_evdev_modifiers_are_tracked_and_recovered_independently() {
+        use cua_driver_core::modifiers::{
+            EVDEV_KEY_LEFTALT, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTMETA, EVDEV_KEY_LEFTSHIFT,
+            EVDEV_KEY_RIGHTALT, EVDEV_KEY_RIGHTCTRL, EVDEV_KEY_RIGHTMETA, EVDEV_KEY_RIGHTSHIFT,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Journal::at(temp.path().join("journal"));
+        let all = [
+            EVDEV_KEY_LEFTSHIFT,
+            EVDEV_KEY_RIGHTSHIFT,
+            EVDEV_KEY_LEFTCTRL,
+            EVDEV_KEY_RIGHTCTRL,
+            EVDEV_KEY_LEFTALT,
+            EVDEV_KEY_RIGHTALT,
+            EVDEV_KEY_LEFTMETA,
+            EVDEV_KEY_RIGHTMETA,
+        ];
+        for code in all {
+            journal
+                .record_press(Backend::Libei, None, Held::Key(code))
+                .unwrap();
+        }
+        // Release right shift; left shift and the remaining 6 side-specific modifiers remain held.
+        journal
+            .record_release(Backend::Libei, None, Held::Key(EVDEV_KEY_RIGHTSHIFT))
+            .unwrap();
+        let state = journal.with_locked(|s| s.clone()).unwrap();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].keys.len(), 7);
+        assert!(state.entries[0].keys.contains(&EVDEV_KEY_LEFTSHIFT));
+        assert!(!state.entries[0].keys.contains(&EVDEV_KEY_RIGHTSHIFT));
+        assert!(state.entries[0].keys.contains(&EVDEV_KEY_RIGHTCTRL));
+        assert!(state.entries[0].keys.contains(&EVDEV_KEY_RIGHTALT));
+        assert!(state.entries[0].keys.contains(&EVDEV_KEY_RIGHTMETA));
+    }
 }

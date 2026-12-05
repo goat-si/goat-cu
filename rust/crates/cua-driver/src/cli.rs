@@ -239,6 +239,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--dwell-ms",
     "--idle-hide-ms",
     "--screenshot-out-file",
+    "--modifiers",
     "--client",
     "--socket",
     "--permission-mode",
@@ -860,6 +861,14 @@ pub fn parse_command() -> Command {
         process::exit(64);
     }
 
+    let cli_modifiers = match parse_call_modifiers(&args) {
+        Ok(mods) => mods,
+        Err(error) => {
+            eprintln!("error: {error}");
+            process::exit(64);
+        }
+    };
+
     let mut pos = positionals.into_iter();
     match pos.next() {
         None => {
@@ -1073,6 +1082,13 @@ pub fn parse_command() -> Command {
                 },
                 None => read_stdin_json(),
             };
+            let json_args = match apply_call_modifiers(json_args, cli_modifiers) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    process::exit(64);
+                }
+            };
             Command::Call {
                 tool,
                 json_args,
@@ -1214,6 +1230,13 @@ pub fn parse_command() -> Command {
                     }
                 },
                 None => read_stdin_json(),
+            };
+            let json_args = match apply_call_modifiers(json_args, cli_modifiers) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    process::exit(64);
+                }
             };
             Command::Call {
                 tool,
@@ -1468,6 +1491,57 @@ fn parse_peer_ancestor_depth(args: &[String], command: Option<&str>) -> Result<O
             "--peer-ancestor-depth must be 1 (parent) or 2 (grandparent), got `{raw}`"
         )),
     }
+}
+
+/// Parse `--modifiers <csv>` / `--modifiers=<csv>` ahead of permission checks.
+///
+/// Refuses missing, empty (`""`), whitespace-only, comma-only, empty-segment,
+/// or unknown modifier values at CLI parse time.
+fn parse_call_modifiers(args: &[String]) -> Result<Option<Vec<String>>, String> {
+    let mut parsed: Vec<String> = Vec::new();
+    let mut saw_flag = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let raw = if arg == "--modifiers" {
+            saw_flag = true;
+            let Some(next) = args.get(index + 1) else {
+                return Err(
+                    "--modifiers requires a non-empty comma-separated list of modifier names"
+                        .to_owned(),
+                );
+            };
+            index += 2;
+            next.as_str()
+        } else if let Some(val) = arg.strip_prefix("--modifiers=") {
+            saw_flag = true;
+            index += 1;
+            val
+        } else {
+            index += 1;
+            continue;
+        };
+        parsed.extend(cua_driver_core::modifiers::parse_cli_modifiers_csv(raw)?);
+    }
+    Ok(saw_flag.then_some(parsed))
+}
+
+fn apply_call_modifiers(
+    json_args: Option<serde_json::Value>,
+    cli_modifiers: Option<Vec<String>>,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(modifiers) = cli_modifiers else {
+        return Ok(json_args);
+    };
+    let mut value = json_args.unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(object) = value.as_object_mut() else {
+        return Err("--modifiers requires JSON object tool arguments".to_owned());
+    };
+    object.insert(
+        "modifiers".into(),
+        serde_json::Value::Array(modifiers.into_iter().map(serde_json::Value::String).collect()),
+    );
+    Ok(Some(value))
 }
 
 /// Return the value of `--flag value` from argv, or `None`.
@@ -3207,6 +3281,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "tool", "type": "positional-string", "description": "Tool name." },
                   { "name": "json-args", "type": "positional-json", "description": "Tool input JSON (or read from stdin)." },
                   { "name": "--screenshot-out-file", "type": "string", "description": "Write image content to this path instead of emitting base64." },
+                  { "name": "--modifiers", "type": "string", "description": "Comma-separated modifier keys (generic or side-specific l*/r* / left_*/right_*); empty values are rejected at parse time." },
                   { "name": "--text", "type": "flag", "description": "Print the result's text content instead of its structured JSON (for tools whose output is text, such as get_guide)." },
                   { "name": "--socket", "type": "string", "description": "Override the required daemon socket path." }
               ] },
@@ -6541,6 +6616,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 ],
                 "options": [
                     {"name":"screenshot-out-file","short_name":null,"help":"Write the first image content block from the response to this path.","type":"Path","default_value":null,"is_optional":true},
+                    {"name":"modifiers","short_name":null,"help":"Comma-separated modifier keys (generic or side-specific l*/r* / left_*/right_*); empty values are rejected at parse time.","type":"String","default_value":null,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
                 "flags": [{"name":"text","short_name":null,"help":"Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).","default_value":false}],
@@ -8656,6 +8732,60 @@ mod tests {
         assert_eq!(
             positional_args(&args(&["serve", "--peer-ancestor-depth", "2"])),
             vec!["serve"]
+        );
+    }
+
+    #[test]
+    fn call_modifiers_flag_rejects_empty_whitespace_comma_only_and_missing_values() {
+        for bad in [
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", ""]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers="]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", "   "]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", ","]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", " , , "]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", "shift,"]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", "shift,,ctrl"]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers"]),
+            args(&["call", "press_key", "{\"key\":\"a\"}", "--modifiers", "unknown_mod"]),
+        ] {
+            assert!(
+                parse_call_modifiers(&bad).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_modifiers_flag_parses_side_specific_modifiers_and_merges_into_call_json() {
+        let argv = args(&[
+            "call",
+            "press_key",
+            "{\"key\":\"a\"}",
+            "--modifiers",
+            "lshift,rshift,lctrl,rctrl,lalt,ralt,lcmd,rcmd",
+        ]);
+        let positionals = positional_args(&argv);
+        assert!(check_options(&argv, &positionals).is_ok());
+        let mods = parse_call_modifiers(&argv).unwrap().expect("modifiers");
+        assert_eq!(
+            mods,
+            vec!["lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd"]
+        );
+        let merged = apply_call_modifiers(Some(serde_json::json!({"key": "a"})), Some(mods))
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged["key"], "a");
+        assert_eq!(
+            merged["modifiers"],
+            serde_json::json!(["lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt", "lcmd", "rcmd"])
+        );
+
+        let eq_argv = args(&["press_key", "{\"key\":\"b\"}", "--modifiers=left_shift,right_ctrl"]);
+        let eq_pos = positional_args(&eq_argv);
+        assert!(check_options(&eq_argv, &eq_pos).is_ok());
+        assert_eq!(
+            parse_call_modifiers(&eq_argv).unwrap(),
+            Some(vec!["lshift".to_owned(), "rctrl".to_owned()])
         );
     }
 

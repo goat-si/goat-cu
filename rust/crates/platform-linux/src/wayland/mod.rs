@@ -3679,8 +3679,17 @@ fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
     // successfully.
     let mut args: Vec<String> = vec!["-k".into(), "Shift_L".into(), "-s".into(), "30".into()];
     for m in mods {
+        let wtype_mod = match cua_driver_core::modifiers::parse_modifier_token(m) {
+            Some(parsed) => match parsed.kind {
+                cua_driver_core::modifiers::ModifierKind::Control => "ctrl",
+                cua_driver_core::modifiers::ModifierKind::Alt => "alt",
+                cua_driver_core::modifiers::ModifierKind::Shift => "shift",
+                cua_driver_core::modifiers::ModifierKind::Meta => "logo",
+            },
+            None => m.as_str(),
+        };
         args.push("-M".into());
-        args.push(m.clone());
+        args.push(wtype_mod.into());
     }
     args.push("-s".into());
     args.push("20".into());
@@ -3690,8 +3699,17 @@ fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
     args.push("20".into());
     // Release modifiers in reverse press order.
     for m in mods.iter().rev() {
+        let wtype_mod = match cua_driver_core::modifiers::parse_modifier_token(m) {
+            Some(parsed) => match parsed.kind {
+                cua_driver_core::modifiers::ModifierKind::Control => "ctrl",
+                cua_driver_core::modifiers::ModifierKind::Alt => "alt",
+                cua_driver_core::modifiers::ModifierKind::Shift => "shift",
+                cua_driver_core::modifiers::ModifierKind::Meta => "logo",
+            },
+            None => m.as_str(),
+        };
         args.push("-m".into());
-        args.push(m.clone());
+        args.push(wtype_mod.into());
     }
     args
 }
@@ -3704,12 +3722,20 @@ fn partition_modifiers(keys: &[String]) -> anyhow::Result<(Vec<String>, String)>
     let mut mods: Vec<String> = Vec::new();
     let mut non_mods: Vec<String> = Vec::new();
     for k in keys {
-        match k.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => mods.push("ctrl".into()),
-            "alt" => mods.push("alt".into()),
-            "shift" => mods.push("shift".into()),
-            "super" | "meta" | "cmd" | "command" | "win" | "windows" => mods.push("logo".into()),
-            _ => non_mods.push(k.clone()),
+        if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(k) {
+            if parsed.explicit_side {
+                mods.push(parsed.canonical_side_name().to_owned());
+            } else {
+                let generic = match parsed.kind {
+                    cua_driver_core::modifiers::ModifierKind::Control => "ctrl",
+                    cua_driver_core::modifiers::ModifierKind::Alt => "alt",
+                    cua_driver_core::modifiers::ModifierKind::Shift => "shift",
+                    cua_driver_core::modifiers::ModifierKind::Meta => "logo",
+                };
+                mods.push(generic.to_owned());
+            }
+        } else {
+            non_mods.push(k.clone());
         }
     }
     let final_key = non_mods
@@ -3739,11 +3765,10 @@ fn chord_keysym(key: &str) -> String {
 /// Map cua key names to X keysym names that `wtype -k` understands. Unknown
 /// values pass through (single characters and valid keysym names work as-is).
 fn key_to_keysym(key: &str) -> String {
+    if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(key) {
+        return parsed.x11_keysym_name().to_owned();
+    }
     match key.to_lowercase().as_str() {
-        "ctrl" | "control" => "Control_L",
-        "alt" => "Alt_L",
-        "shift" => "Shift_L",
-        "super" | "meta" | "cmd" | "command" | "win" | "windows" => "Super_L",
         "enter" | "return" => "Return",
         "tab" => "Tab",
         "esc" | "escape" => "Escape",
@@ -4024,13 +4049,12 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
 
     let mut modifier_codes = Vec::with_capacity(mods.len());
     for modifier in mods {
-        modifier_codes.push(match modifier.as_str() {
-            "ctrl" => 29,
-            "shift" => 42,
-            "alt" => 56,
-            "logo" => 125,
-            other => anyhow::bail!("no evdev keycode mapping for modifier '{other}'"),
-        });
+        let code = cua_driver_core::modifiers::parse_modifier_token(modifier)
+            .map(|parsed| parsed.linux_evdev_code())
+            .ok_or_else(|| {
+                anyhow::anyhow!("no evdev keycode mapping for modifier '{modifier}'")
+            })?;
+        modifier_codes.push(code);
     }
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
@@ -4047,11 +4071,10 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
 /// emits `linux/input-event-codes.h` values. Returns `None` for keys with no
 /// known mapping so the caller can fail loudly.
 fn key_to_evdev(key: &str) -> Option<u32> {
+    if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(key) {
+        return Some(parsed.linux_evdev_code());
+    }
     let code = match key.to_lowercase().as_str() {
-        "ctrl" | "control" => 29, // KEY_LEFTCTRL
-        "alt" => 56,              // KEY_LEFTALT
-        "shift" => 42,            // KEY_LEFTSHIFT
-        "super" | "meta" | "cmd" | "command" | "win" | "windows" => 125, // KEY_LEFTMETA
 
         "enter" | "return" => 28,        // KEY_ENTER
         "tab" => 15,                     // KEY_TAB
@@ -6544,6 +6567,14 @@ mod tests {
             }
         }
         assert_eq!(key_to_keysym("Super_R"), "Super_R");
+        assert_eq!(key_to_keysym("rshift"), "Shift_R");
+        assert_eq!(key_to_keysym("rctrl"), "Control_R");
+        assert_eq!(key_to_keysym("ralt"), "Alt_R");
+        assert_eq!(key_to_keysym("rcmd"), "Super_R");
+        assert_eq!(key_to_evdev("rshift"), Some(54));
+        assert_eq!(key_to_evdev("rctrl"), Some(97));
+        assert_eq!(key_to_evdev("ralt"), Some(100));
+        assert_eq!(key_to_evdev("rcmd"), Some(126));
     }
 
     #[test]

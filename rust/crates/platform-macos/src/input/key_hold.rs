@@ -392,8 +392,10 @@ fn deliver_with_pacing(
     if base_attempted && pace_base_up {
         wait(keyboard::key_gap());
     }
-    for (code, flag) in pressed.into_iter().rev() {
-        flags.remove(flag);
+    while let Some((code, _flag)) = pressed.pop() {
+        flags = pressed
+            .iter()
+            .fold(CGEventFlags::CGEventFlagNull, |acc, &(_, f)| acc | f);
         if let Err(error) = post(code, false, flags) {
             let _ = post(code, false, flags);
             if result.is_ok() {
@@ -969,5 +971,70 @@ mod tests {
                 (55, false)
             ]
         );
+    }
+
+    #[test]
+    fn side_specific_modifiers_emit_exact_macos_keycodes_and_preserve_shared_flags() {
+        use cua_driver_core::modifiers::{
+            MACOS_VK_LEFT_COMMAND, MACOS_VK_LEFT_CONTROL, MACOS_VK_LEFT_OPTION,
+            MACOS_VK_LEFT_SHIFT, MACOS_VK_RIGHT_COMMAND, MACOS_VK_RIGHT_CONTROL,
+            MACOS_VK_RIGHT_OPTION, MACOS_VK_RIGHT_SHIFT,
+        };
+
+        for (token, expected_code, expected_flag) in [
+            ("lshift", MACOS_VK_LEFT_SHIFT, CGEventFlags::CGEventFlagShift),
+            ("rshift", MACOS_VK_RIGHT_SHIFT, CGEventFlags::CGEventFlagShift),
+            ("lctrl", MACOS_VK_LEFT_CONTROL, CGEventFlags::CGEventFlagControl),
+            ("rctrl", MACOS_VK_RIGHT_CONTROL, CGEventFlags::CGEventFlagControl),
+            ("lalt", MACOS_VK_LEFT_OPTION, CGEventFlags::CGEventFlagAlternate),
+            ("ralt", MACOS_VK_RIGHT_OPTION, CGEventFlags::CGEventFlagAlternate),
+            ("lcmd", MACOS_VK_LEFT_COMMAND, CGEventFlags::CGEventFlagCommand),
+            ("rcmd", MACOS_VK_RIGHT_COMMAND, CGEventFlags::CGEventFlagCommand),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            deliver_with(
+                "a",
+                &[token],
+                std::time::Duration::ZERO,
+                |code, down, flags| {
+                    events.borrow_mut().push((code, down, flags));
+                    Ok(())
+                },
+                || false,
+                |_| false,
+            )
+            .unwrap();
+            let log = events.borrow();
+            assert_eq!(log[0].0, expected_code, "token {token} down keycode");
+            assert!(log[0].1);
+            assert!(log[0].2.contains(expected_flag));
+            assert_eq!(log[3].0, expected_code, "token {token} up keycode");
+            assert!(!log[3].1);
+            assert!(!log[3].2.contains(expected_flag));
+        }
+
+        // Holding BOTH lshift and rshift keeps Shift flag set until both are released.
+        let events = std::cell::RefCell::new(Vec::new());
+        deliver_with(
+            "a",
+            &["lshift", "rshift"],
+            std::time::Duration::ZERO,
+            |code, down, flags| {
+                events.borrow_mut().push((code, down, flags));
+                Ok(())
+            },
+            || false,
+            |_| false,
+        )
+        .unwrap();
+        let log = events.borrow();
+        assert_eq!(log.len(), 6);
+        // Release order: rshift up (lshift still down -> Shift flag preserved), then lshift up (Shift cleared).
+        assert_eq!(log[4].0, MACOS_VK_RIGHT_SHIFT);
+        assert!(!log[4].1);
+        assert!(log[4].2.contains(CGEventFlags::CGEventFlagShift));
+        assert_eq!(log[5].0, MACOS_VK_LEFT_SHIFT);
+        assert!(!log[5].1);
+        assert!(!log[5].2.contains(CGEventFlags::CGEventFlagShift));
     }
 }

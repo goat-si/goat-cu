@@ -1996,14 +1996,8 @@ fn scanned_key_input(vk: VIRTUAL_KEY, scan: u32, up: bool) -> INPUT {
 }
 
 fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    match name.to_lowercase().as_str() {
-        "ctrl" | "control" => Some(VK_CONTROL),
-        "shift" => Some(VK_SHIFT),
-        "alt" | "menu" | "option" => Some(VK_MENU),
-        "win" | "meta" | "windows" | "cmd" | "command" => Some(VK_LWIN),
-        _ => None,
-    }
+    cua_driver_core::modifiers::parse_modifier_token(name)
+        .map(|parsed| VIRTUAL_KEY(parsed.windows_vk_and_extended().0))
 }
 
 /// Build the SendInput `INPUT` events that HOLD the named modifier keys around a
@@ -2103,6 +2097,10 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
     // keyboard layout, which VkKeyScanW requires.
     if let Some(vk) = crate::keycodes::ascii_alphanumeric_virtual_key_code(key) {
         return Ok(VIRTUAL_KEY(vk));
+    }
+
+    if let Some(vk) = modifier_vk(key) {
+        return Ok(vk);
     }
 
     let vk = match key.to_lowercase().as_str() {
@@ -2232,6 +2230,45 @@ mod release_guard_tests {
         assert_eq!(mod_edges[0].source_vk, Some(VK_CONTROL.0));
         assert_eq!(mod_edges[1].source_vk, Some(VK_SHIFT.0));
         assert_eq!(mod_edges[0].id, key_edge(&downs[0], Some(VK_CONTROL.0)).id);
+    }
+
+    #[test]
+    fn side_specific_modifiers_map_to_exact_vks_and_extended_flags() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        };
+
+        let cases = [
+            ("lshift", VK_LSHIFT, false),
+            ("rshift", VK_RSHIFT, false),
+            ("lctrl", VK_LCONTROL, false),
+            ("rctrl", VK_RCONTROL, true),
+            ("lalt", VK_LMENU, false),
+            ("ralt", VK_RMENU, true),
+            ("lcmd", VK_LWIN, true),
+            ("rcmd", VK_RWIN, true),
+        ];
+
+        for (token, expected_vk, expected_extended) in cases {
+            assert_eq!(modifier_vk(token), Some(expected_vk), "vk for {token}");
+            assert_eq!(
+                key_name_to_vk(token).unwrap(),
+                expected_vk,
+                "key_name_to_vk for {token}"
+            );
+            assert_eq!(
+                is_extended(expected_vk),
+                expected_extended,
+                "is_extended for {token}"
+            );
+            let input = scanned_key_input(expected_vk, 0x1D, false);
+            let flags = unsafe { input.Anonymous.ki.dwFlags };
+            assert_eq!(
+                flags.contains(KEYEVENTF_EXTENDEDKEY),
+                expected_extended,
+                "SendInput KEYEVENTF_EXTENDEDKEY for {token}"
+            );
+        }
     }
 
     #[test]

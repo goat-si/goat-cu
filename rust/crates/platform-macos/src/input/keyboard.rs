@@ -1251,8 +1251,11 @@ struct GlobalModifierGuard<'a, I: ModifierIo> {
 impl<I: ModifierIo> GlobalModifierGuard<'_, I> {
     fn release_all(&mut self) -> Vec<String> {
         let mut released = Vec::new();
-        for (code, flag, name) in self.pressed.drain(..).rev() {
-            self.flags.remove(flag);
+        while let Some((code, _flag, name)) = self.pressed.pop() {
+            self.flags = self
+                .pressed
+                .iter()
+                .fold(CGEventFlags::CGEventFlagNull, |acc, &(_, f, _)| acc | f);
             if self.io.post_key(code, false, self.flags).is_ok() {
                 released.push(name);
             }
@@ -1409,13 +1412,16 @@ pub(super) fn post_global_key(
 fn release_global_modifiers_tracked(
     source: &CGEventSource,
     pressed: &[(u16, CGEventFlags, String)],
-    mut active_flags: CGEventFlags,
+    _active_flags: CGEventFlags,
 ) -> Vec<String> {
     let mut released = Vec::new();
-    for (key_code, flag, name) in pressed.iter().rev() {
-        active_flags.remove(*flag);
+    for index in (0..pressed.len()).rev() {
+        let (key_code, _flag, name) = &pressed[index];
+        let remaining_flags = pressed[..index]
+            .iter()
+            .fold(CGEventFlags::CGEventFlagNull, |acc, &(_, f, _)| acc | f);
         if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), *key_code, false) {
-            event.set_flags(active_flags);
+            event.set_flags(remaining_flags);
             super::tag_synthetic_event(&event);
             post_hid_key(&event);
             super::held_journal::note_up(super::held_journal::HeldInput::Key { code: *key_code });
@@ -1427,16 +1433,19 @@ fn release_global_modifiers_tracked(
 }
 
 pub(super) fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
-    match modifier.to_lowercase().as_str() {
-        "cmd" | "command" | "super" | "meta" | "win" => {
-            Some((55, CGEventFlags::CGEventFlagCommand))
-        }
-        "shift" => Some((56, CGEventFlags::CGEventFlagShift)),
-        "option" | "alt" => Some((58, CGEventFlags::CGEventFlagAlternate)),
-        "ctrl" | "control" => Some((59, CGEventFlags::CGEventFlagControl)),
-        "fn" => Some((63, CGEventFlags::CGEventFlagSecondaryFn)),
-        _ => None,
+    if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(modifier) {
+        let flag = match parsed.kind {
+            cua_driver_core::modifiers::ModifierKind::Meta => CGEventFlags::CGEventFlagCommand,
+            cua_driver_core::modifiers::ModifierKind::Shift => CGEventFlags::CGEventFlagShift,
+            cua_driver_core::modifiers::ModifierKind::Alt => CGEventFlags::CGEventFlagAlternate,
+            cua_driver_core::modifiers::ModifierKind::Control => CGEventFlags::CGEventFlagControl,
+        };
+        return Some((parsed.macos_keycode(), flag));
     }
+    if modifier.trim().eq_ignore_ascii_case("fn") {
+        return Some((63, CGEventFlags::CGEventFlagSecondaryFn));
+    }
+    None
 }
 
 /// Hold PID-routed modifier keys around one pointer gesture and release them in
@@ -1481,11 +1490,14 @@ pub(super) fn with_pid_modifier_keys<T>(
 fn release_pid_modifiers(
     pid: i32,
     pressed: &[(u16, CGEventFlags)],
-    mut active_flags: CGEventFlags,
+    _active_flags: CGEventFlags,
 ) {
-    for &(key_code, flag) in pressed.iter().rev() {
-        active_flags.remove(flag);
-        let _ = post_key(pid, key_code, false, active_flags);
+    for index in (0..pressed.len()).rev() {
+        let (key_code, _flag) = pressed[index];
+        let remaining_flags = pressed[..index]
+            .iter()
+            .fold(CGEventFlags::CGEventFlagNull, |acc, &(_, f)| acc | f);
+        let _ = post_key(pid, key_code, false, remaining_flags);
         key_gap_sleep();
     }
 }
@@ -2228,15 +2240,8 @@ fn post_chord_with<E>(
 fn modifier_flags_inner(modifiers: &[&str]) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
     for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "win" => {
-                flags |= CGEventFlags::CGEventFlagCommand
-            }
-            "shift" => flags |= CGEventFlags::CGEventFlagShift,
-            "option" | "alt" => flags |= CGEventFlags::CGEventFlagAlternate,
-            "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
-            "fn" => flags |= CGEventFlags::CGEventFlagSecondaryFn,
-            _ => {}
+        if let Some((_, flag)) = modifier_key_code_and_flag(m) {
+            flags |= flag;
         }
     }
     flags
@@ -2404,6 +2409,9 @@ pub(crate) fn resolve_key_press(
 }
 
 pub(super) fn key_name_to_code(key: &str) -> anyhow::Result<u16> {
+    if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(key) {
+        return Ok(parsed.macos_keycode());
+    }
     let code = match canonical_key_name(key).as_str() {
         "return" | "enter" => 36,
         "tab" => 48,
