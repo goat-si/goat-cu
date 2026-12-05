@@ -271,6 +271,98 @@ pub fn send_turn_ended(
     .map_err(Into::into)
 }
 
+/// Host-only daemon RPC method name for streaming authoritative cursor frames.
+pub const HOST_CURSOR_FRAME_METHOD: &str = "host_cursor_frame";
+
+/// Host-only daemon RPC method name for releasing a host-driven cursor key.
+pub const HOST_CURSOR_FORGET_METHOD: &str = "host_cursor_forget";
+
+/// Structured acknowledgement returned by the host-only `host_cursor_frame` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCursorFrameOutcome {
+    pub key: String,
+    pub epoch: u64,
+    pub generation: u64,
+    pub outcome: crate::cursor_bridge::FrameOutcome,
+}
+
+/// Host-only daemon RPC payload for `host_cursor_forget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCursorForgetRequest {
+    pub key: String,
+}
+
+impl HostCursorForgetRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.key.trim().is_empty() {
+            return Err("host_cursor_forget requires a non-empty key");
+        }
+        Ok(())
+    }
+}
+
+/// Structured acknowledgement returned by the host-only `host_cursor_forget` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCursorForgetOutcome {
+    pub key: String,
+    pub forgotten: bool,
+}
+
+/// Build a `host_cursor_frame` [`DaemonRequest`] suitable for streaming over a
+/// persistent authenticated host connection.
+pub fn host_cursor_frame_request(
+    frame: &crate::cursor_bridge::HostCursorFrame,
+) -> anyhow::Result<DaemonRequest> {
+    frame.validate()?;
+    Ok(DaemonRequest {
+        method: HOST_CURSOR_FRAME_METHOD.into(),
+        name: None,
+        args: Some(serde_json::to_value(frame)?),
+        session_id: None,
+        observation_origin: Some(ToolObservationOrigin::Direct),
+        client_kind: None,
+    })
+}
+
+/// Build a `host_cursor_forget` [`DaemonRequest`] suitable for a persistent or
+/// one-shot authenticated host connection.
+pub fn host_cursor_forget_request(key: impl Into<String>) -> anyhow::Result<DaemonRequest> {
+    let request = HostCursorForgetRequest { key: key.into() };
+    request
+        .validate()
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
+    Ok(DaemonRequest {
+        method: HOST_CURSOR_FORGET_METHOD.into(),
+        name: None,
+        args: Some(serde_json::to_value(request)?),
+        session_id: None,
+        observation_origin: Some(ToolObservationOrigin::Direct),
+        client_kind: None,
+    })
+}
+
+/// Send a one-shot `host_cursor_forget` RPC to a running daemon.
+pub fn send_host_cursor_forget(
+    socket_path: &str,
+    key: impl Into<String>,
+) -> anyhow::Result<HostCursorForgetOutcome> {
+    let request = host_cursor_forget_request(key)?;
+    let response = send_request(socket_path, &request)?;
+    if !response.ok {
+        anyhow::bail!(
+            "daemon host_cursor_forget request failed: {}",
+            response.error.unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    serde_json::from_value(
+        response
+            .result
+            .ok_or_else(|| anyhow::anyhow!("daemon host_cursor_forget response omitted result"))?,
+    )
+    .map_err(Into::into)
+}
+
 /// Perform the daemon identity/version handshake used by embedded startup and
 /// imported SDK diagnostics. Unlike a connect-only probe, this proves the
 /// endpoint speaks the expected Cua wire protocol.

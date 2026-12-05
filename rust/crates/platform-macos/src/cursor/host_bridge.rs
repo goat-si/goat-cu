@@ -1,204 +1,146 @@
-//! Host-driven agent cursor.
-//!
-//! When the host draws the agent cursor's motion itself, it sends one frame
-//! per change: where the cursor is, whether it shows, whether a button is
-//! held. The overlay applies only the newest frame and never animates between
-//! frames, so the cursor the person sees never wanders from what the host
-//! decided. State flows one way, host to overlay; nothing here reports back
-//! or plans motion.
-//!
-//! Frames carry an `epoch` (bumped when the host restarts its stream) and a
-//! `generation` (bumped per frame). [`MonotonicCursorGate`] drops a frame that
-//! is not newer than the last applied one for its cursor, so a late or
-//! repeated frame cannot move the cursor backwards.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+//! Host-driven cursor bridge adapter for the macOS overlay.
+//!
+//! All monotonic `(epoch, generation)` gating, partial-drop retry idempotency,
+//! coordinate validation, 64-key bounding, and 30 s heartbeat TTL expiry live
+//! in [`cua_driver_core::cursor_bridge`]. This module binds that shared bridge
+//! to the macOS [`cursor_overlay::OverlayCommand`] sink while preserving the
+//! macOS `OverlayCommand`-typed [`CursorCommandSink`] trait for existing tests
+//! and benchmarks.
+
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use cursor_overlay::OverlayCommand;
 
-/// One host frame for one cursor.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HostCursorFrame {
-    /// Bumped when the host restarts its frame stream.
-    pub epoch: u64,
-    /// Bumped for every frame within an epoch.
-    pub generation: u64,
-    /// The cursor instance the frame drives.
-    pub key: String,
-    /// Screen position in global points.
-    pub x: f64,
-    pub y: f64,
-    pub visible: bool,
-    pub pressed: bool,
-}
+pub use cua_driver_core::cursor_bridge::{
+    CursorBridgeCommand, CursorBridgeError, FrameOutcome, HostCursorFrame, MonotonicCursorGate,
+    CURSOR_LIMIT_REACHED_CODE, HOST_CURSOR_TTL, INVALID_CURSOR_FRAME_CODE, MAX_HOST_CURSORS,
+};
 
-/// Admits only frames newer than the last admitted one, per cursor.
-#[derive(Debug, Default)]
-pub struct MonotonicCursorGate {
-    last: HashMap<String, (u64, u64)>,
-    dropped: u64,
-}
-
-impl MonotonicCursorGate {
-    /// Whether `frame` is newer than the last admitted frame for its cursor:
-    /// a later epoch, or the same epoch and a later generation. A frame that
-    /// is not newer is dropped and counted.
-    pub fn admit(&mut self, frame: &HostCursorFrame) -> bool {
-        if !self.is_newer(frame) {
-            self.dropped += 1;
-            return false;
-        }
-        self.commit(frame);
-        true
-    }
-
-    /// Whether `frame` is newer than the last committed frame for its cursor.
-    pub fn is_newer(&self, frame: &HostCursorFrame) -> bool {
-        let next = (frame.epoch, frame.generation);
-        self.last.get(&frame.key).is_none_or(|last| next > *last)
-    }
-
-    /// Remember `frame` as the last one applied for its cursor.
-    pub fn commit(&mut self, frame: &HostCursorFrame) {
-        self.last
-            .insert(frame.key.clone(), (frame.epoch, frame.generation));
-    }
-
-    /// Frames dropped as stale or repeated.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
-    }
-
-    /// Forget a cursor, so its next frame is admitted whatever its numbers.
-    pub fn forget(&mut self, key: &str) {
-        self.last.remove(key);
+/// Convert a shared [`CursorBridgeCommand`] into a macOS [`OverlayCommand`]
+/// with zero local interpolation.
+pub fn to_overlay_command(cmd: CursorBridgeCommand) -> OverlayCommand {
+    match cmd {
+        CursorBridgeCommand::SetEnabled(enabled) => OverlayCommand::SetEnabled(enabled),
+        CursorBridgeCommand::SnapTo { x, y } => OverlayCommand::SnapTo {
+            x,
+            y,
+            heading_radians: None,
+        },
+        CursorBridgeCommand::SetPressed(pressed) => OverlayCommand::SetPressed(pressed),
     }
 }
 
-/// Where the bridge sends overlay commands. `send` returns whether the
-/// command was delivered; a lossy queue may drop it.
-pub trait CursorCommandSink {
+/// Sink abstraction allowing tests and benchmarks to substitute a mock
+/// [`OverlayCommand`] sink without spawning the AppKit overlay window.
+pub trait CursorCommandSink: Send + Sync {
+    /// Deliver `cmd` for `key`. Returns `true` if queued to the overlay,
+    /// `false` if dropped or unavailable.
     fn send(&self, key: &str, cmd: OverlayCommand) -> bool;
+
+    /// Tear down the overlay cursor for `key` on forget or TTL expiry.
+    fn remove(&self, key: &str) {
+        let _ = self.send(key, OverlayCommand::SetPressed(false));
+        let _ = self.send(key, OverlayCommand::SetEnabled(false));
+    }
 }
 
-/// The macOS overlay.
+/// Production sink writing directly to the macOS overlay command channel.
 pub struct OverlaySink;
 
 impl CursorCommandSink for OverlaySink {
     fn send(&self, key: &str, cmd: OverlayCommand) -> bool {
-        crate::cursor::overlay::send_required(key.to_owned(), cmd)
+        super::overlay::send_required(key.to_owned(), cmd)
+    }
+
+    fn remove(&self, key: &str) {
+        super::overlay::send_command(key.to_owned(), OverlayCommand::SetPressed(false));
+        super::overlay::remove_cursor(key.to_owned());
     }
 }
 
-#[derive(Debug, Default)]
-struct BridgeState {
-    gate: MonotonicCursorGate,
-    /// Last delivered visibility and button state per host-driven cursor;
-    /// `None` for a field whose command has not been delivered yet.
-    applied: HashMap<String, (Option<bool>, Option<bool>)>,
+struct OverlaySinkAdapter<S>(S);
+
+impl<S: CursorCommandSink> cua_driver_core::cursor_bridge::CursorCommandSink
+    for OverlaySinkAdapter<S>
+{
+    fn send(&self, key: &str, cmd: CursorBridgeCommand) -> bool {
+        self.0.send(key, to_overlay_command(cmd))
+    }
+
+    fn remove(&self, key: &str) {
+        self.0.remove(key);
+    }
 }
 
-/// What [`HostCursorBridge::apply`] did with a frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameOutcome {
-    /// The overlay has the frame.
-    Applied,
-    /// Not newer than the last applied frame; nothing was sent.
-    Stale,
-    /// The overlay queue dropped part of the frame (position, visibility or
-    /// button). The frame is not counted as applied, so the host may send it
-    /// again; what was delivered is not sent twice.
-    NotDelivered,
-}
-
-/// Applies admitted host frames to the overlay.
-pub struct HostCursorBridge<S> {
-    state: Mutex<BridgeState>,
-    sink: S,
+/// macOS wrapper around [`cua_driver_core::cursor_bridge::HostCursorBridge`]
+/// backed by an [`OverlayCommand`] sink.
+pub struct HostCursorBridge<S: CursorCommandSink> {
+    inner: cua_driver_core::cursor_bridge::HostCursorBridge<OverlaySinkAdapter<S>>,
 }
 
 impl<S: CursorCommandSink> HostCursorBridge<S> {
     pub fn new(sink: S) -> Self {
         Self {
-            state: Mutex::new(BridgeState::default()),
-            sink,
+            inner: cua_driver_core::cursor_bridge::HostCursorBridge::new(OverlaySinkAdapter(sink)),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, BridgeState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn with_limits(sink: S, max_keys: usize, ttl: Duration) -> Self {
+        Self {
+            inner: cua_driver_core::cursor_bridge::HostCursorBridge::with_limits(
+                OverlaySinkAdapter(sink),
+                max_keys,
+                ttl,
+            ),
+        }
     }
 
-    /// Apply `frame` if it is the newest for its cursor. The cursor snaps to
-    /// the frame's position; visibility and the held button are sent when
-    /// they differ from what was last delivered, so a dropped command is sent
-    /// again with the next frame. A frame whose position was dropped is not
-    /// committed, so the same frame can be sent again.
+    /// Validate and apply `frame`, returning structured validation or capacity errors.
+    pub fn apply_checked(&self, frame: HostCursorFrame) -> Result<FrameOutcome, CursorBridgeError> {
+        self.inner.apply_checked(frame)
+    }
+
+    /// Apply `frame`, collapsing validation/capacity errors to [`FrameOutcome::NotDelivered`].
     pub fn apply(&self, frame: HostCursorFrame) -> FrameOutcome {
-        // One lock across admission and sending keeps frames of one cursor
-        // in order even when two threads apply at once.
-        let mut state = self.state();
-        if !state.gate.is_newer(&frame) {
-            state.gate.dropped += 1;
-            return FrameOutcome::Stale;
-        }
-        let (mut visible, mut pressed) = state
-            .applied
-            .get(&frame.key)
-            .copied()
-            .unwrap_or((None, None));
-        if visible != Some(frame.visible)
-            && self
-                .sink
-                .send(&frame.key, OverlayCommand::SetEnabled(frame.visible))
-        {
-            visible = Some(frame.visible);
-        }
-        let placed = !frame.visible
-            || self.sink.send(
-                &frame.key,
-                OverlayCommand::SnapTo {
-                    x: frame.x,
-                    y: frame.y,
-                    heading_radians: None,
-                },
-            );
-        if pressed != Some(frame.pressed)
-            && self
-                .sink
-                .send(&frame.key, OverlayCommand::SetPressed(frame.pressed))
-        {
-            pressed = Some(frame.pressed);
-        }
-        state.applied.insert(frame.key.clone(), (visible, pressed));
-        let complete = placed && visible == Some(frame.visible) && pressed == Some(frame.pressed);
-        if !complete {
-            return FrameOutcome::NotDelivered;
-        }
-        state.gate.commit(&frame);
-        FrameOutcome::Applied
+        self.inner.apply(frame)
     }
 
-    /// Whether the host drives this cursor.
+    /// Forget a host-driven cursor key and tear down its overlay cursor.
+    pub fn forget(&self, key: &str) -> bool {
+        self.inner.forget(key)
+    }
+
+    /// Evict expired host cursor keys whose heartbeat TTL has elapsed.
+    pub fn evict_expired(&self) -> Vec<String> {
+        self.inner.evict_expired()
+    }
+
+    /// Whether `key` is currently driven by a live host frame.
     pub fn is_host_driven(&self, key: &str) -> bool {
-        self.state().applied.contains_key(key)
+        self.inner.is_host_driven(key)
     }
 
-    /// Stop host driving for a cursor and forget its frame numbers.
-    pub fn release(&self, key: &str) {
-        let mut state = self.state();
-        state.gate.forget(key);
-        state.applied.remove(key);
+    /// Count of currently tracked host cursor keys.
+    pub fn active_count(&self) -> usize {
+        self.inner.active_count()
     }
 
-    /// Frames dropped as stale or repeated.
+    /// Total frames delivered to the sink and committed to the gate.
+    pub fn applied(&self) -> u64 {
+        self.inner.applied()
+    }
+
+    /// Total stale or duplicate frames dropped by the monotonic gate.
     pub fn dropped(&self) -> u64 {
-        self.state().gate.dropped()
+        self.inner.dropped()
     }
 }
 
-/// The process's bridge to the macOS overlay.
+/// Process-global bridge feeding the macOS cursor overlay.
 pub fn global() -> &'static HostCursorBridge<OverlaySink> {
     static BRIDGE: OnceLock<HostCursorBridge<OverlaySink>> = OnceLock::new();
     BRIDGE.get_or_init(|| HostCursorBridge::new(OverlaySink))
@@ -207,211 +149,135 @@ pub fn global() -> &'static HostCursorBridge<OverlaySink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct Recorded {
-        sent: Mutex<Vec<(String, OverlayCommand)>>,
-        /// Commands to drop before delivering again.
-        drop_next: Mutex<usize>,
+    struct MockSink {
+        commands: Mutex<Vec<(String, OverlayCommand)>>,
+        removed: Mutex<Vec<String>>,
+        fail_after: Mutex<Option<usize>>,
     }
 
-    impl CursorCommandSink for Recorded {
-        fn send(&self, key: &str, cmd: OverlayCommand) -> bool {
-            let mut drop_next = self.drop_next.lock().unwrap();
-            if *drop_next > 0 {
-                *drop_next -= 1;
-                return false;
-            }
-            self.sent.lock().unwrap().push((key.to_owned(), cmd));
-            true
+    impl MockSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn fail_after(n: usize) -> Arc<Self> {
+            Arc::new(Self {
+                commands: Mutex::new(Vec::new()),
+                removed: Mutex::new(Vec::new()),
+                fail_after: Mutex::new(Some(n)),
+            })
+        }
+
+        fn commands(&self) -> Vec<(String, OverlayCommand)> {
+            self.commands.lock().unwrap().clone()
+        }
+
+        fn removed(&self) -> Vec<String> {
+            self.removed.lock().unwrap().clone()
+        }
+
+        fn clear(&self) {
+            self.commands.lock().unwrap().clear();
+            self.removed.lock().unwrap().clear();
         }
     }
 
-    fn frame(epoch: u64, generation: u64, visible: bool, pressed: bool) -> HostCursorFrame {
+    impl CursorCommandSink for Arc<MockSink> {
+        fn send(&self, key: &str, cmd: OverlayCommand) -> bool {
+            let mut limit = self.fail_after.lock().unwrap();
+            if let Some(remaining) = limit.as_mut() {
+                if *remaining == 0 {
+                    return false;
+                }
+                *remaining -= 1;
+            }
+            self.commands.lock().unwrap().push((key.to_owned(), cmd));
+            true
+        }
+
+        fn remove(&self, key: &str) {
+            self.removed.lock().unwrap().push(key.to_owned());
+        }
+    }
+
+    fn frame(epoch: u64, generation: u64, key: &str, x: f64, y: f64) -> HostCursorFrame {
         HostCursorFrame {
             epoch,
             generation,
-            key: "a".into(),
-            x: 1.0,
-            y: 2.0,
-            visible,
-            pressed,
+            key: key.to_owned(),
+            x,
+            y,
+            visible: true,
+            pressed: false,
         }
     }
 
-    fn take(bridge: &HostCursorBridge<Recorded>) -> Vec<OverlayCommand> {
-        std::mem::take(&mut *bridge.sink.sent.lock().unwrap())
-            .into_iter()
-            .map(|(_, cmd)| cmd)
-            .collect()
+    #[test]
+    fn monotonic_gate_orders_by_epoch_then_generation() {
+        let mut gate = MonotonicCursorGate::new();
+        assert!(gate.accept("a", 1, 1));
+        assert!(!gate.accept("a", 1, 1));
+        assert!(!gate.accept("a", 1, 0));
+        assert!(!gate.accept("a", 0, 999));
+        assert!(gate.accept("a", 1, 2));
+        assert!(gate.accept("a", 2, 0));
+        assert!(gate.accept("b", 0, 0));
     }
 
     #[test]
-    fn the_gate_admits_only_newer_frames_per_cursor() {
-        let mut gate = MonotonicCursorGate::default();
-        assert!(gate.admit(&frame(1, 1, true, false)));
-        assert!(gate.admit(&frame(1, 2, true, false)));
-        assert!(!gate.admit(&frame(1, 1, true, false)), "stale");
-        assert!(!gate.admit(&frame(1, 2, true, false)), "repeated");
-        assert_eq!(gate.dropped(), 2);
-        // A restarted stream starts its generations again.
-        assert!(gate.admit(&frame(2, 0, true, false)));
-        // Another cursor has its own numbers.
-        let other = HostCursorFrame {
-            key: "b".into(),
-            ..frame(1, 1, true, false)
-        };
-        assert!(gate.admit(&other));
-        gate.forget("a");
-        assert!(gate.admit(&frame(1, 1, true, false)));
+    fn bridge_forwards_strictly_newer_frames_as_snap_to_without_interpolation() {
+        let sink = MockSink::new();
+        let bridge = HostCursorBridge::new(Arc::clone(&sink));
+
+        assert_eq!(bridge.apply(frame(1, 10, "s1", 120.5, 340.0)), FrameOutcome::Applied);
+        assert!(bridge.is_host_driven("s1"));
+        let cmds = sink.commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].0, "s1");
+        assert!(matches!(cmds[0].1, OverlayCommand::SetEnabled(true)));
+        assert!(matches!(
+            cmds[1].1,
+            OverlayCommand::SnapTo {
+                x,
+                y,
+                heading_radians: None
+            } if (x - 120.5).abs() < 1e-9 && (y - 340.0).abs() < 1e-9
+        ));
+        assert!(matches!(cmds[2].1, OverlayCommand::SetPressed(false)));
+
+        sink.clear();
+        assert_eq!(bridge.apply(frame(1, 10, "s1", 999.0, 999.0)), FrameOutcome::Stale);
+        assert_eq!(bridge.apply(frame(1, 9, "s1", 999.0, 999.0)), FrameOutcome::Stale);
+        assert!(sink.commands().is_empty());
     }
 
     #[test]
-    fn frames_snap_and_change_only_what_changed() {
-        let bridge = HostCursorBridge::new(Recorded::default());
-        assert_eq!(
-            bridge.apply(frame(1, 1, true, false)),
-            FrameOutcome::Applied
-        );
+    fn partial_drop_does_not_commit_gate_so_retry_succeeds() {
+        let sink = MockSink::fail_after(1);
+        let bridge = HostCursorBridge::new(Arc::clone(&sink));
+
+        let f = frame(1, 5, "s1", 40.0, 80.0);
+        assert_eq!(bridge.apply(f.clone()), FrameOutcome::NotDelivered);
+        assert!(!bridge.is_host_driven("s1"));
+
+        *sink.fail_after.lock().unwrap() = None;
+        sink.clear();
+        assert_eq!(bridge.apply(f), FrameOutcome::Applied);
+        assert!(bridge.is_host_driven("s1"));
+    }
+
+    #[test]
+    fn forget_removes_cursor_and_releases_host_driven_ownership() {
+        let sink = MockSink::new();
+        let bridge = HostCursorBridge::new(Arc::clone(&sink));
+
+        assert_eq!(bridge.apply(frame(1, 1, "a", 10.0, 20.0)), FrameOutcome::Applied);
         assert!(bridge.is_host_driven("a"));
-        let first = take(&bridge);
-        assert!(matches!(
-            first.as_slice(),
-            [
-                OverlayCommand::SetEnabled(true),
-                OverlayCommand::SnapTo { x, y, heading_radians: None },
-                OverlayCommand::SetPressed(false),
-            ] if *x == 1.0 && *y == 2.0
-        ));
-
-        assert_eq!(
-            bridge.apply(frame(1, 2, true, false)),
-            FrameOutcome::Applied
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [OverlayCommand::SnapTo { .. }]
-        ));
-
-        assert_eq!(bridge.apply(frame(1, 3, true, true)), FrameOutcome::Applied);
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [
-                OverlayCommand::SnapTo { .. },
-                OverlayCommand::SetPressed(true)
-            ]
-        ));
-
-        assert_eq!(
-            bridge.apply(frame(1, 4, false, true)),
-            FrameOutcome::Applied
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [OverlayCommand::SetEnabled(false)]
-        ));
-
-        // A stale frame changes nothing.
-        assert_eq!(bridge.apply(frame(1, 2, true, false)), FrameOutcome::Stale);
-        assert!(take(&bridge).is_empty());
-        assert_eq!(bridge.dropped(), 1);
-
-        bridge.release("a");
+        assert!(bridge.forget("a"));
         assert!(!bridge.is_host_driven("a"));
-    }
-
-    /// A dropped show command leaves the frame open and is sent again with
-    /// the next frame instead of leaving the cursor hidden.
-    #[test]
-    fn a_dropped_command_is_sent_again_with_the_next_frame() {
-        let bridge = HostCursorBridge::new(Recorded::default());
-        *bridge.sink.drop_next.lock().unwrap() = 1;
-        assert_eq!(
-            bridge.apply(frame(1, 1, true, false)),
-            FrameOutcome::NotDelivered
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [
-                OverlayCommand::SnapTo { .. },
-                OverlayCommand::SetPressed(false)
-            ]
-        ));
-        assert_eq!(
-            bridge.apply(frame(1, 2, true, false)),
-            FrameOutcome::Applied
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [
-                OverlayCommand::SetEnabled(true),
-                OverlayCommand::SnapTo { .. }
-            ]
-        ));
-    }
-
-    /// A frame whose position the queue dropped is not counted, so the host
-    /// can send the same frame again and the cursor still reaches it.
-    #[test]
-    fn a_frame_whose_position_was_dropped_can_be_sent_again() {
-        let bridge = HostCursorBridge::new(Recorded::default());
-        assert_eq!(
-            bridge.apply(frame(1, 1, true, false)),
-            FrameOutcome::Applied
-        );
-        take(&bridge);
-        *bridge.sink.drop_next.lock().unwrap() = 1;
-        assert_eq!(
-            bridge.apply(frame(1, 2, true, false)),
-            FrameOutcome::NotDelivered
-        );
-        assert!(take(&bridge).is_empty());
-        assert_eq!(
-            bridge.apply(frame(1, 2, true, false)),
-            FrameOutcome::Applied
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [OverlayCommand::SnapTo { .. }]
-        ));
-        assert_eq!(bridge.apply(frame(1, 2, true, false)), FrameOutcome::Stale);
-    }
-
-    /// A dropped hide keeps the frame open, so resending it hides the cursor.
-    #[test]
-    fn a_frame_whose_hide_was_dropped_can_be_sent_again() {
-        let bridge = HostCursorBridge::new(Recorded::default());
-        assert_eq!(
-            bridge.apply(frame(1, 1, true, false)),
-            FrameOutcome::Applied
-        );
-        take(&bridge);
-        *bridge.sink.drop_next.lock().unwrap() = 1;
-        assert_eq!(
-            bridge.apply(frame(1, 2, false, false)),
-            FrameOutcome::NotDelivered
-        );
-        assert_eq!(
-            bridge.apply(frame(1, 2, false, false)),
-            FrameOutcome::Applied
-        );
-        assert!(matches!(
-            take(&bridge).as_slice(),
-            [OverlayCommand::SetEnabled(false)]
-        ));
-    }
-
-    #[test]
-    fn the_bridge_never_animates() {
-        let bridge = HostCursorBridge::new(Recorded::default());
-        for generation in 1..20 {
-            bridge.apply(HostCursorFrame {
-                x: generation as f64,
-                ..frame(1, generation, generation % 3 != 0, generation % 2 == 0)
-            });
-        }
-        assert!(take(&bridge)
-            .iter()
-            .all(|cmd| !matches!(cmd, OverlayCommand::MoveTo { .. })));
+        assert_eq!(sink.removed(), vec!["a".to_owned()]);
     }
 }

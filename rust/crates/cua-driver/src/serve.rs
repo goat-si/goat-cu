@@ -523,6 +523,304 @@ async fn handle_turn_ended_request(
     DaemonResponse::ok(serde_json::to_value(outcome).expect("TurnEndedOutcome is serializable"))
 }
 
+/// Internal seam allowing daemon `host_cursor_*` IPC handlers and socket
+/// integration tests to drive either the platform overlay bridge or a mock sink.
+trait HostCursorDriver: Send + Sync {
+    fn apply_frame(
+        &self,
+        frame: cua_driver_core::cursor_bridge::HostCursorFrame,
+    ) -> Result<
+        cua_driver_core::cursor_bridge::FrameOutcome,
+        cua_driver_core::cursor_bridge::CursorBridgeError,
+    >;
+    fn forget(&self, key: &str) -> bool;
+    fn evict_expired(&self) -> Vec<String>;
+}
+
+struct PlatformHostCursorDriver;
+
+impl HostCursorDriver for PlatformHostCursorDriver {
+    fn apply_frame(
+        &self,
+        frame: cua_driver_core::cursor_bridge::HostCursorFrame,
+    ) -> Result<
+        cua_driver_core::cursor_bridge::FrameOutcome,
+        cua_driver_core::cursor_bridge::CursorBridgeError,
+    > {
+        #[cfg(target_os = "macos")]
+        {
+            platform_macos::cursor::host_bridge::global().apply_checked(frame)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            platform_windows::overlay::host_bridge().apply_checked(frame)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            platform_linux::overlay::host_bridge().apply_checked(frame)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            frame.validate()?;
+            Ok(cua_driver_core::cursor_bridge::FrameOutcome::NotDelivered)
+        }
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            platform_macos::cursor::host_bridge::global().forget(key)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            platform_windows::overlay::host_bridge().forget(key)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            platform_linux::overlay::host_bridge().forget(key)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    fn evict_expired(&self) -> Vec<String> {
+        #[cfg(target_os = "macos")]
+        {
+            platform_macos::cursor::host_bridge::global().evict_expired()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            platform_windows::overlay::host_bridge().evict_expired()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            platform_linux::overlay::host_bridge().evict_expired()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+impl<S: cua_driver_core::cursor_bridge::CursorCommandSink> HostCursorDriver
+    for cua_driver_core::cursor_bridge::HostCursorBridge<S>
+{
+    fn apply_frame(
+        &self,
+        frame: cua_driver_core::cursor_bridge::HostCursorFrame,
+    ) -> Result<
+        cua_driver_core::cursor_bridge::FrameOutcome,
+        cua_driver_core::cursor_bridge::CursorBridgeError,
+    > {
+        self.apply_checked(frame)
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        cua_driver_core::cursor_bridge::HostCursorBridge::forget(self, key)
+    }
+
+    fn evict_expired(&self) -> Vec<String> {
+        cua_driver_core::cursor_bridge::HostCursorBridge::evict_expired(self)
+    }
+}
+
+/// Daemon-wide coordinator pairing a [`HostCursorDriver`] with per-connection
+/// cursor key ownership so peer disconnect or daemon shutdown tears down every
+/// cursor owned by that connection without disturbing keys adopted by another
+/// live connection.
+struct HostCursorRuntime {
+    driver: std::sync::Arc<dyn HostCursorDriver>,
+    owners: std::sync::Mutex<HashMap<String, u64>>,
+    next_connection_id: std::sync::atomic::AtomicU64,
+}
+
+impl HostCursorRuntime {
+    fn platform() -> std::sync::Arc<Self> {
+        Self::with_driver(std::sync::Arc::new(PlatformHostCursorDriver))
+    }
+
+    fn with_driver(driver: std::sync::Arc<dyn HostCursorDriver>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            driver,
+            owners: std::sync::Mutex::new(HashMap::new()),
+            next_connection_id: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    fn next_connection_id(&self) -> u64 {
+        self.next_connection_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn apply_frame(
+        &self,
+        connection_id: u64,
+        frame: cua_driver_core::cursor_bridge::HostCursorFrame,
+    ) -> Result<
+        cua_driver_core::cursor_bridge::FrameOutcome,
+        cua_driver_core::cursor_bridge::CursorBridgeError,
+    > {
+        let key = frame.key.clone();
+        let outcome = self.driver.apply_frame(frame)?;
+        if outcome == cua_driver_core::cursor_bridge::FrameOutcome::Applied {
+            self.owners.lock().unwrap().insert(key, connection_id);
+        }
+        Ok(outcome)
+    }
+
+    fn forget(&self, key: &str) -> bool {
+        self.owners.lock().unwrap().remove(key);
+        self.driver.forget(key)
+    }
+
+    fn release_connection(&self, connection_id: u64) -> Vec<String> {
+        let keys: Vec<String> = {
+            let mut owners = self.owners.lock().unwrap();
+            let owned: Vec<String> = owners
+                .iter()
+                .filter(|(_, owner)| **owner == connection_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in &owned {
+                owners.remove(key);
+            }
+            owned
+        };
+        for key in &keys {
+            let _ = self.driver.forget(key);
+        }
+        keys
+    }
+
+    fn evict_expired(&self) -> Vec<String> {
+        let evicted = self.driver.evict_expired();
+        if !evicted.is_empty() {
+            let mut owners = self.owners.lock().unwrap();
+            for key in &evicted {
+                owners.remove(key);
+            }
+        }
+        evicted
+    }
+
+    fn release_all(&self) {
+        let keys: Vec<String> = self.owners.lock().unwrap().drain().map(|(k, _)| k).collect();
+        for key in keys {
+            let _ = self.driver.forget(&key);
+        }
+    }
+}
+
+fn authorize_host_cursor_peer(
+    embedded: bool,
+    trusted_host_connection: bool,
+    observation_origin: Option<ToolObservationOrigin>,
+) -> Result<(), DaemonResponse> {
+    if (embedded && !trusted_host_connection)
+        || observation_origin == Some(ToolObservationOrigin::McpProxy)
+    {
+        return Err(DaemonResponse::err(UNAUTHORIZED_PEER_CODE, 77));
+    }
+    Ok(())
+}
+
+fn handle_host_cursor_frame_request(
+    runtime: &HostCursorRuntime,
+    connection_id: u64,
+    req: &DaemonRequest,
+    embedded: bool,
+    trusted_host_connection: bool,
+) -> DaemonResponse {
+    if let Err(resp) =
+        authorize_host_cursor_peer(embedded, trusted_host_connection, req.observation_origin)
+    {
+        return resp;
+    }
+    let Some(args) = req.args.as_ref() else {
+        return DaemonResponse::err(
+            format!(
+                "{}: host_cursor_frame requires args {{epoch, generation, key, x, y, visible, pressed}}",
+                cua_driver_core::cursor_bridge::INVALID_CURSOR_FRAME_CODE
+            ),
+            64,
+        );
+    };
+    let frame: cua_driver_core::cursor_bridge::HostCursorFrame =
+        match serde_json::from_value(args.clone()) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return DaemonResponse::err(
+                    format!(
+                        "{}: invalid host_cursor_frame payload: {error}",
+                        cua_driver_core::cursor_bridge::INVALID_CURSOR_FRAME_CODE
+                    ),
+                    64,
+                );
+            }
+        };
+    let key = frame.key.clone();
+    let epoch = frame.epoch;
+    let generation = frame.generation;
+    match runtime.apply_frame(connection_id, frame) {
+        Ok(outcome) => {
+            let payload = cua_driver_core::daemon::HostCursorFrameOutcome {
+                key,
+                epoch,
+                generation,
+                outcome,
+            };
+            DaemonResponse::ok(
+                serde_json::to_value(payload).expect("HostCursorFrameOutcome is serializable"),
+            )
+        }
+        Err(error @ cua_driver_core::cursor_bridge::CursorBridgeError::CursorLimitReached { .. }) => {
+            DaemonResponse::err(error.to_string(), 75)
+        }
+        Err(error) => DaemonResponse::err(error.to_string(), 64),
+    }
+}
+
+fn handle_host_cursor_forget_request(
+    runtime: &HostCursorRuntime,
+    req: &DaemonRequest,
+    embedded: bool,
+    trusted_host_connection: bool,
+) -> DaemonResponse {
+    if let Err(resp) =
+        authorize_host_cursor_peer(embedded, trusted_host_connection, req.observation_origin)
+    {
+        return resp;
+    }
+    let Some(args) = req.args.as_ref() else {
+        return DaemonResponse::err("host_cursor_forget requires args {key}", 64);
+    };
+    let forget: cua_driver_core::daemon::HostCursorForgetRequest =
+        match serde_json::from_value(args.clone()) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return DaemonResponse::err(
+                    format!("invalid host_cursor_forget payload: {error}"),
+                    64,
+                );
+            }
+        };
+    if let Err(message) = forget.validate() {
+        return DaemonResponse::err(message, 64);
+    }
+    let forgotten = runtime.forget(&forget.key);
+    let payload = cua_driver_core::daemon::HostCursorForgetOutcome {
+        key: forget.key,
+        forgotten,
+    };
+    DaemonResponse::ok(
+        serde_json::to_value(payload).expect("HostCursorForgetOutcome is serializable"),
+    )
+}
+
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
 }
@@ -2465,6 +2763,27 @@ async fn serve_claimed_socket(
     // Held until return so a racing launch cannot unlink this daemon's socket.
     socket_lock: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
+    serve_claimed_socket_with_host_cursor(
+        sdk,
+        socket_path,
+        pid_file,
+        socket_lock,
+        HostCursorRuntime::platform(),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn serve_claimed_socket_with_host_cursor(
+    sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
+    socket_path: &str,
+    pid_file: Option<&PidFile>,
+    // Held until return so a racing launch cannot unlink this daemon's socket.
+    socket_lock: Option<std::fs::File>,
+    host_cursor_runtime: std::sync::Arc<HostCursorRuntime>,
+    cursor_sweep_interval: std::time::Duration,
+) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
@@ -2519,6 +2838,8 @@ async fn serve_claimed_socket(
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let turn_ended_ledger: SharedTurnEndedLedger =
         std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+    let mut cursor_ttl_sweep = tokio::time::interval(cursor_sweep_interval);
+    cursor_ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -2572,6 +2893,8 @@ async fn serve_claimed_socket(
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
                 let turn_ended_ledger = turn_ended_ledger.clone();
+                let host_cursor_runtime = host_cursor_runtime.clone();
+                let connection_id = host_cursor_runtime.next_connection_id();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -2942,6 +3265,29 @@ async fn serve_claimed_socket(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
                             }
+                            cua_driver_core::daemon::HOST_CURSOR_FRAME_METHOD => {
+                                let resp = handle_host_cursor_frame_request(
+                                    &host_cursor_runtime,
+                                    connection_id,
+                                    &req,
+                                    cua_driver_core::embedded_mode(),
+                                    trusted_host_connection,
+                                );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            cua_driver_core::daemon::HOST_CURSOR_FORGET_METHOD => {
+                                let resp = handle_host_cursor_forget_request(
+                                    &host_cursor_runtime,
+                                    &req,
+                                    cua_driver_core::embedded_mode(),
+                                    trusted_host_connection,
+                                );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
                             other => {
                                 let resp = DaemonResponse::err(
                                     format!("Unknown method: {other}"), 65
@@ -2969,7 +3315,11 @@ async fn serve_claimed_socket(
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;
                     }
+                    let _ = host_cursor_runtime.release_connection(connection_id);
                 });
+            }
+            _ = cursor_ttl_sweep.tick() => {
+                let _ = host_cursor_runtime.evict_expired();
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -2991,6 +3341,7 @@ async fn serve_claimed_socket(
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;
+    host_cursor_runtime.release_all();
     release_active_proxy_sessions();
 
     // Do not unlink a replacement socket created after this listener was bound.
@@ -3296,6 +3647,9 @@ async fn serve_claimed_socket(
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let turn_ended_ledger: SharedTurnEndedLedger =
         std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+    let host_cursor_runtime = HostCursorRuntime::platform();
+    let mut cursor_ttl_sweep = tokio::time::interval(std::time::Duration::from_secs(5));
+    cursor_ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -3438,6 +3792,8 @@ async fn serve_claimed_socket(
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
                 let turn_ended_ledger = turn_ended_ledger.clone();
+                let host_cursor_runtime = host_cursor_runtime.clone();
+                let connection_id = host_cursor_runtime.next_connection_id();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = tokio::io::split(server);
@@ -3779,6 +4135,29 @@ async fn serve_claimed_socket(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
                             }
+                            cua_driver_core::daemon::HOST_CURSOR_FRAME_METHOD => {
+                                let resp = handle_host_cursor_frame_request(
+                                    &host_cursor_runtime,
+                                    connection_id,
+                                    &req,
+                                    embedded,
+                                    trusted_host_connection,
+                                );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            cua_driver_core::daemon::HOST_CURSOR_FORGET_METHOD => {
+                                let resp = handle_host_cursor_forget_request(
+                                    &host_cursor_runtime,
+                                    &req,
+                                    embedded,
+                                    trusted_host_connection,
+                                );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
                             other => {
                                 let resp = DaemonResponse::err(format!("Unknown method: {other}"), 65);
                                 let _ = writer.write_all(
@@ -3800,7 +4179,11 @@ async fn serve_claimed_socket(
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;
                     }
+                    let _ = host_cursor_runtime.release_connection(connection_id);
                 });
+            }
+            _ = cursor_ttl_sweep.tick() => {
+                let _ = host_cursor_runtime.evict_expired();
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -3817,6 +4200,7 @@ async fn serve_claimed_socket(
     // listener stops, and a call they run keeps the SDK from shutting down.
     // Abort and join them first, as the Unix listener does.
     connection_tasks.shutdown().await;
+    host_cursor_runtime.release_all();
     release_active_proxy_sessions();
 
     if let Some(pid_path) = &pid_file_path {
@@ -6466,5 +6850,408 @@ mod session_boundary_tests {
         inject_browser_approvals("browser_download", &mut proxy_download, Some(session));
         active_proxy_sessions().lock().unwrap().remove(session);
         assert_eq!(proxy_download[MCP_HOST_DOWNLOAD_APPROVAL_ARG], true);
+    }
+}
+
+#[cfg(test)]
+mod host_cursor_rpc_tests {
+    use super::{
+        handle_host_cursor_forget_request, handle_host_cursor_frame_request, DaemonRequest,
+        DaemonResponse, HostCursorRuntime, ToolObservationOrigin, UNAUTHORIZED_PEER_CODE,
+    };
+    use cua_driver_core::cursor_bridge::{
+        CursorBridgeCommand, CursorCommandSink, FrameOutcome, HostCursorBridge, HostCursorFrame,
+        CURSOR_LIMIT_REACHED_CODE, INVALID_CURSOR_FRAME_CODE, MAX_HOST_CURSORS,
+    };
+    use cua_driver_core::daemon::{
+        HostCursorForgetOutcome, HostCursorFrameOutcome, HOST_CURSOR_FORGET_METHOD,
+        HOST_CURSOR_FRAME_METHOD,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct MockSink {
+        commands: Mutex<Vec<(String, CursorBridgeCommand)>>,
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl CursorCommandSink for MockSink {
+        fn send(&self, key: &str, cmd: CursorBridgeCommand) -> bool {
+            self.commands.lock().unwrap().push((key.to_owned(), cmd));
+            true
+        }
+
+        fn remove(&self, key: &str) {
+            self.removed.lock().unwrap().push(key.to_owned());
+        }
+    }
+
+    fn frame_request(frame: serde_json::Value, origin: Option<ToolObservationOrigin>) -> DaemonRequest {
+        DaemonRequest {
+            method: HOST_CURSOR_FRAME_METHOD.into(),
+            name: None,
+            args: Some(frame),
+            session_id: None,
+            observation_origin: origin,
+            client_kind: None,
+        }
+    }
+
+    fn forget_request(key: &str, origin: Option<ToolObservationOrigin>) -> DaemonRequest {
+        DaemonRequest {
+            method: HOST_CURSOR_FORGET_METHOD.into(),
+            name: None,
+            args: Some(serde_json::json!({ "key": key })),
+            session_id: None,
+            observation_origin: origin,
+            client_kind: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn host_cursor_rpcs_are_not_exposed_in_mcp_tools_list() {
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let list = sdk.daemon_tools_list();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .expect("tools list array")
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(!names.contains(&HOST_CURSOR_FRAME_METHOD));
+        assert!(!names.contains(&HOST_CURSOR_FORGET_METHOD));
+        sdk.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn host_cursor_rpcs_reject_untrusted_embedded_and_mcp_proxy_callers() {
+        let sink = Arc::new(MockSink::default());
+        let bridge = Arc::new(HostCursorBridge::new(Arc::clone(&sink)));
+        let runtime = HostCursorRuntime::with_driver(bridge);
+
+        let valid_payload = serde_json::json!({
+            "epoch": 1,
+            "generation": 1,
+            "key": "host-1",
+            "x": 100.0,
+            "y": 200.0,
+            "visible": true,
+            "pressed": false,
+        });
+
+        let embedded_untrusted = handle_host_cursor_frame_request(
+            &runtime,
+            1,
+            &frame_request(valid_payload.clone(), Some(ToolObservationOrigin::Direct)),
+            true,
+            false,
+        );
+        assert!(!embedded_untrusted.ok);
+        assert_eq!(embedded_untrusted.exit_code, Some(77));
+        assert_eq!(
+            embedded_untrusted.error.as_deref(),
+            Some(UNAUTHORIZED_PEER_CODE)
+        );
+
+        let proxy_frame = handle_host_cursor_frame_request(
+            &runtime,
+            1,
+            &frame_request(valid_payload, Some(ToolObservationOrigin::McpProxy)),
+            false,
+            true,
+        );
+        assert!(!proxy_frame.ok);
+        assert_eq!(proxy_frame.exit_code, Some(77));
+        assert_eq!(proxy_frame.error.as_deref(), Some(UNAUTHORIZED_PEER_CODE));
+
+        let proxy_forget = handle_host_cursor_forget_request(
+            &runtime,
+            &forget_request("host-1", Some(ToolObservationOrigin::McpProxy)),
+            false,
+            true,
+        );
+        assert!(!proxy_forget.ok);
+        assert_eq!(proxy_forget.exit_code, Some(77));
+        assert_eq!(proxy_forget.error.as_deref(), Some(UNAUTHORIZED_PEER_CODE));
+        assert!(sink.commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_cursor_rpc_rejects_invalid_coords_and_enforces_64_key_limit() {
+        let sink = Arc::new(MockSink::default());
+        let bridge = Arc::new(HostCursorBridge::new(Arc::clone(&sink)));
+        let runtime = HostCursorRuntime::with_driver(bridge);
+
+        // Non-numeric / null coordinates fail closed with invalid_cursor_frame.
+        let bad = handle_host_cursor_frame_request(
+            &runtime,
+            1,
+            &frame_request(
+                serde_json::json!({
+                    "epoch": 1,
+                    "generation": 1,
+                    "key": "bad",
+                    "x": null,
+                    "y": 10.0,
+                    "visible": true,
+                    "pressed": false,
+                }),
+                Some(ToolObservationOrigin::Direct),
+            ),
+            true,
+            true,
+        );
+        assert!(!bad.ok);
+        assert!(
+            bad.error
+                .as_deref()
+                .is_some_and(|e| e.contains(INVALID_CURSOR_FRAME_CODE)),
+            "{:?}",
+            bad.error
+        );
+
+        // Admit 64 distinct keys, then reject the 65th with cursor_limit_reached.
+        for i in 0..MAX_HOST_CURSORS {
+            let resp = handle_host_cursor_frame_request(
+                &runtime,
+                1,
+                &frame_request(
+                    serde_json::json!({
+                        "epoch": 1,
+                        "generation": 1,
+                        "key": format!("k-{i}"),
+                        "x": i as f64,
+                        "y": 20.0,
+                        "visible": true,
+                        "pressed": false,
+                    }),
+                    Some(ToolObservationOrigin::Direct),
+                ),
+                true,
+                true,
+            );
+            assert!(resp.ok, "key {i} failed: {:?}", resp.error);
+        }
+
+        let overflow = handle_host_cursor_frame_request(
+            &runtime,
+            1,
+            &frame_request(
+                serde_json::json!({
+                    "epoch": 1,
+                    "generation": 1,
+                    "key": "k-overflow",
+                    "x": 1.0,
+                    "y": 2.0,
+                    "visible": true,
+                    "pressed": false,
+                }),
+                Some(ToolObservationOrigin::Direct),
+            ),
+            true,
+            true,
+        );
+        assert!(!overflow.ok);
+        assert!(
+            overflow
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(CURSOR_LIMIT_REACHED_CODE)),
+            "{:?}",
+            overflow.error
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_cursor_unix_socket_roundtrip_disconnect_cleanup_and_ttl_expiry() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let directory = tempfile::Builder::new()
+            .prefix("cua-hcur-")
+            .tempdir_in("/tmp")
+            .expect("socket dir");
+        let socket = directory.path().join("d.sock");
+        let socket_str = socket.to_str().unwrap().to_owned();
+
+        let sink = Arc::new(MockSink::default());
+        let bridge = Arc::new(HostCursorBridge::with_limits(
+            Arc::clone(&sink),
+            MAX_HOST_CURSORS,
+            Duration::from_millis(200),
+        ));
+        let runtime = HostCursorRuntime::with_driver(
+            Arc::clone(&bridge) as Arc<dyn super::HostCursorDriver>
+        );
+
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let server_sdk = sdk.clone();
+        let server_socket = socket_str.clone();
+        let server_runtime = Arc::clone(&runtime);
+        let server = tokio::spawn(async move {
+            let lock = super::claim_socket(&server_socket).expect("claim socket");
+            super::serve_claimed_socket_with_host_cursor(
+                server_sdk,
+                &server_socket,
+                None,
+                lock,
+                server_runtime,
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("serve");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(std::time::Instant::now() < deadline, "daemon never bound");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        async fn send_line(
+            reader: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+            writer: &mut tokio::net::unix::OwnedWriteHalf,
+            req: &DaemonRequest,
+        ) -> DaemonResponse {
+            let payload = serde_json::to_string(req).unwrap() + "\n";
+            writer.write_all(payload.as_bytes()).await.unwrap();
+            let line = reader
+                .next_line()
+                .await
+                .expect("read line")
+                .expect("response line");
+            serde_json::from_str(&line).expect("json response")
+        }
+
+        // 1. Roundtrip + stale rejection + explicit forget + peer-disconnect cleanup.
+        {
+            let stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .expect("connect");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+
+            let f1 = HostCursorFrame {
+                epoch: 1,
+                generation: 1,
+                key: "live-key".into(),
+                x: 42.0,
+                y: 84.0,
+                visible: true,
+                pressed: false,
+            };
+            let req1 = cua_driver_core::daemon::host_cursor_frame_request(&f1).unwrap();
+            let resp1 = send_line(&mut lines, &mut write_half, &req1).await;
+            assert!(resp1.ok, "frame 1 failed: {:?}", resp1.error);
+            let parsed1: HostCursorFrameOutcome =
+                serde_json::from_value(resp1.result.unwrap()).unwrap();
+            assert_eq!(parsed1.outcome, FrameOutcome::Applied);
+            assert!(bridge.is_host_driven("live-key"));
+
+            // Duplicate frame is dropped as stale.
+            let resp_dup = send_line(&mut lines, &mut write_half, &req1).await;
+            assert!(resp_dup.ok);
+            let parsed_dup: HostCursorFrameOutcome =
+                serde_json::from_value(resp_dup.result.unwrap()).unwrap();
+            assert_eq!(parsed_dup.outcome, FrameOutcome::Stale);
+
+            // Explicit forget cleans up immediately.
+            let forget_req =
+                cua_driver_core::daemon::host_cursor_forget_request("live-key").unwrap();
+            let forget_resp = send_line(&mut lines, &mut write_half, &forget_req).await;
+            assert!(forget_resp.ok);
+            let parsed_forget: HostCursorForgetOutcome =
+                serde_json::from_value(forget_resp.result.unwrap()).unwrap();
+            assert!(parsed_forget.forgotten);
+            assert!(!bridge.is_host_driven("live-key"));
+
+            // Drive a second key on this connection and drop the socket without calling forget.
+            let f2 = HostCursorFrame {
+                epoch: 1,
+                generation: 1,
+                key: "disconnect-key".into(),
+                x: 15.0,
+                y: 25.0,
+                visible: true,
+                pressed: true,
+            };
+            let req2 = cua_driver_core::daemon::host_cursor_frame_request(&f2).unwrap();
+            let resp2 = send_line(&mut lines, &mut write_half, &req2).await;
+            assert!(resp2.ok);
+            assert!(bridge.is_host_driven("disconnect-key"));
+        }
+
+        // Peer disconnect MUST automatically forget and remove "disconnect-key".
+        let disconnect_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while bridge.is_host_driven("disconnect-key") {
+            assert!(
+                std::time::Instant::now() < disconnect_deadline,
+                "disconnect-key was not forgotten on peer disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(sink
+            .removed
+            .lock()
+            .unwrap()
+            .contains(&"disconnect-key".to_owned()));
+
+        // 2. Open connection that goes silent MUST be evicted after heartbeat TTL expiry.
+        let _silent_connection = {
+            let stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .expect("connect ttl");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+            let f_ttl = HostCursorFrame {
+                epoch: 1,
+                generation: 1,
+                key: "ttl-key".into(),
+                x: 10.0,
+                y: 10.0,
+                visible: true,
+                pressed: false,
+            };
+            let req_ttl = cua_driver_core::daemon::host_cursor_frame_request(&f_ttl).unwrap();
+            let resp_ttl = send_line(&mut lines, &mut write_half, &req_ttl).await;
+            assert!(resp_ttl.ok);
+            assert!(bridge.is_host_driven("ttl-key"));
+            (lines, write_half)
+        };
+
+        let ttl_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !sink.removed.lock().unwrap().contains(&"ttl-key".to_owned()) {
+            assert!(
+                std::time::Instant::now() < ttl_deadline,
+                "ttl-key was not evicted on heartbeat TTL expiry"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!bridge.is_host_driven("ttl-key"));
+        drop(_silent_connection);
+
+        // Clean shutdown.
+        let shutdown = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            move || {
+                super::send_request(
+                    &s,
+                    &DaemonRequest {
+                        method: "shutdown".into(),
+                        name: None,
+                        args: None,
+                        session_id: None,
+                        observation_origin: None,
+                        client_kind: None,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .expect("shutdown");
+        assert!(shutdown.ok);
+        server.await.unwrap();
     }
 }

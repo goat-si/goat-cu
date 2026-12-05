@@ -427,7 +427,65 @@ pub(crate) fn draws_cursor(key: &str) -> bool {
 }
 
 pub fn send_command_for(key: CursorKey, cmd: OverlayCommand) {
+    if matches!(cmd, OverlayCommand::MoveTo { .. }) && host_bridge().is_host_driven(&key) {
+        return;
+    }
     let _ = try_send_command_for(key, cmd);
+}
+
+/// Queue `cmd` for `key` and report whether a Linux overlay backend accepted it.
+/// Used by [`OverlaySink`] so [`cua_driver_core::cursor_bridge::HostCursorBridge`]
+/// never advances its monotonic gate when a frame is dropped.
+pub fn send_required(key: &str, cmd: OverlayCommand) -> bool {
+    try_send_command_for(key.to_owned(), cmd)
+}
+
+/// Convert a shared [`cua_driver_core::cursor_bridge::CursorBridgeCommand`]
+/// into a Linux [`OverlayCommand`] with zero local interpolation.
+pub fn bridge_command_to_overlay(
+    cmd: cua_driver_core::cursor_bridge::CursorBridgeCommand,
+) -> OverlayCommand {
+    match cmd {
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SetEnabled(enabled) => {
+            OverlayCommand::SetEnabled(enabled)
+        }
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SnapTo { x, y } => {
+            OverlayCommand::SnapTo {
+                x,
+                y,
+                heading_radians: None,
+            }
+        }
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SetPressed(pressed) => {
+            OverlayCommand::SetPressed(pressed)
+        }
+    }
+}
+
+/// Production sink forwarding host cursor frames directly to the Linux overlay.
+pub struct OverlaySink;
+
+impl cua_driver_core::cursor_bridge::CursorCommandSink for OverlaySink {
+    fn send(&self, key: &str, cmd: cua_driver_core::cursor_bridge::CursorBridgeCommand) -> bool {
+        send_required(key, bridge_command_to_overlay(cmd))
+    }
+
+    fn remove(&self, key: &str) {
+        send_command_for(key.to_owned(), OverlayCommand::SetPressed(false));
+        remove_cursor(key.to_owned());
+    }
+}
+
+/// Process-global monotonic host-cursor bridge for the Linux overlay.
+pub fn host_bridge() -> &'static cua_driver_core::cursor_bridge::HostCursorBridge<OverlaySink> {
+    static BRIDGE: OnceLock<cua_driver_core::cursor_bridge::HostCursorBridge<OverlaySink>> =
+        OnceLock::new();
+    BRIDGE.get_or_init(|| cua_driver_core::cursor_bridge::HostCursorBridge::new(OverlaySink))
+}
+
+/// Whether `key` is currently driven by a live host cursor frame.
+pub fn is_host_driven(key: &str) -> bool {
+    host_bridge().is_host_driven(key)
 }
 
 /// Dispatch to exactly one Linux overlay backend. The result reports whether
@@ -899,7 +957,7 @@ pub async fn animate_cursor_to_target_for(
     y: f64,
     target: Option<[f64; 4]>,
 ) {
-    if !draws_cursor(&key) {
+    if !draws_cursor(&key) || host_bridge().is_host_driven(&key) {
         return;
     }
     seed_start_if_unplaced(&key, x, y);
@@ -7006,5 +7064,85 @@ mod shell_helper_surface_tests {
         assert!(shell_helper_pose_update(&mut poses, &cmd("a"), true, now)
             .look
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod host_cursor_bridge_tests {
+    use super::{bridge_command_to_overlay, OverlayCommand};
+    use cua_driver_core::cursor_bridge::{
+        CursorBridgeCommand, CursorCommandSink, FrameOutcome, HostCursorBridge, HostCursorFrame,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct MockLinuxOverlaySink {
+        commands: Mutex<Vec<(String, OverlayCommand)>>,
+        removed: Mutex<Vec<String>>,
+        drop_after: Mutex<Option<usize>>,
+    }
+
+    impl CursorCommandSink for MockLinuxOverlaySink {
+        fn send(&self, key: &str, cmd: CursorBridgeCommand) -> bool {
+            let mut drop_after = self.drop_after.lock().unwrap();
+            if let Some(remaining) = drop_after.as_mut() {
+                if *remaining == 0 {
+                    return false;
+                }
+                *remaining -= 1;
+            }
+            self.commands
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), bridge_command_to_overlay(cmd)));
+            true
+        }
+
+        fn remove(&self, key: &str) {
+            self.removed.lock().unwrap().push(key.to_owned());
+        }
+    }
+
+    #[test]
+    fn linux_host_cursor_bridge_maps_frames_to_snap_to_and_enforces_monotonic_retry() {
+        let sink = Arc::new(MockLinuxOverlaySink {
+            commands: Mutex::new(Vec::new()),
+            removed: Mutex::new(Vec::new()),
+            drop_after: Mutex::new(Some(1)),
+        });
+        let bridge = HostCursorBridge::new(Arc::clone(&sink));
+        let frame = HostCursorFrame {
+            epoch: 3,
+            generation: 12,
+            key: "linux-host".into(),
+            x: 640.0,
+            y: 480.0,
+            visible: true,
+            pressed: false,
+        };
+
+        assert_eq!(bridge.apply_checked(frame.clone()), Ok(FrameOutcome::NotDelivered));
+        assert!(!bridge.is_host_driven("linux-host"));
+
+        *sink.drop_after.lock().unwrap() = None;
+        sink.commands.lock().unwrap().clear();
+        assert_eq!(bridge.apply_checked(frame.clone()), Ok(FrameOutcome::Applied));
+        assert!(bridge.is_host_driven("linux-host"));
+
+        let cmds = sink.commands.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(cmds[0].1, OverlayCommand::SetEnabled(true)));
+        assert!(matches!(
+            cmds[1].1,
+            OverlayCommand::SnapTo {
+                x,
+                y,
+                heading_radians: None
+            } if (x - 640.0).abs() < 1e-9 && (y - 480.0).abs() < 1e-9
+        ));
+        assert!(matches!(cmds[2].1, OverlayCommand::SetPressed(false)));
+
+        assert_eq!(bridge.apply_checked(frame), Ok(FrameOutcome::Stale));
+        assert!(bridge.forget("linux-host"));
+        assert_eq!(sink.removed.lock().unwrap().as_slice(), ["linux-host"]);
     }
 }

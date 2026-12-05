@@ -235,10 +235,83 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if !draws_cursor(&key) {
         return;
     }
+    if matches!(cmd, OverlayCommand::MoveTo { .. }) && host_bridge().is_host_driven(&key) {
+        return;
+    }
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
         wake_overlay();
     }
+}
+
+/// Queue `cmd` for `key` and report whether the overlay channel accepted it.
+/// Used by [`OverlaySink`] so [`cua_driver_core::cursor_bridge::HostCursorBridge`]
+/// never advances its monotonic gate when a frame is dropped.
+pub fn send_required(key: &str, cmd: OverlayCommand) -> bool {
+    if !draws_cursor(key) {
+        return false;
+    }
+    let Some(tx) = CMD_TX.get() else {
+        return false;
+    };
+    let sent = tx
+        .try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd,
+        }))
+        .is_ok();
+    if sent {
+        wake_overlay();
+    }
+    sent
+}
+
+/// Convert a shared [`cua_driver_core::cursor_bridge::CursorBridgeCommand`]
+/// into a Win32 [`OverlayCommand`] with zero local interpolation.
+pub fn bridge_command_to_overlay(
+    cmd: cua_driver_core::cursor_bridge::CursorBridgeCommand,
+) -> OverlayCommand {
+    match cmd {
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SetEnabled(enabled) => {
+            OverlayCommand::SetEnabled(enabled)
+        }
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SnapTo { x, y } => {
+            OverlayCommand::SnapTo {
+                x,
+                y,
+                heading_radians: None,
+            }
+        }
+        cua_driver_core::cursor_bridge::CursorBridgeCommand::SetPressed(pressed) => {
+            OverlayCommand::SetPressed(pressed)
+        }
+    }
+}
+
+/// Production sink forwarding host cursor frames directly to the Win32 overlay.
+pub struct OverlaySink;
+
+impl cua_driver_core::cursor_bridge::CursorCommandSink for OverlaySink {
+    fn send(&self, key: &str, cmd: cua_driver_core::cursor_bridge::CursorBridgeCommand) -> bool {
+        send_required(key, bridge_command_to_overlay(cmd))
+    }
+
+    fn remove(&self, key: &str) {
+        send_command(key.to_owned(), OverlayCommand::SetPressed(false));
+        remove_cursor(key.to_owned());
+    }
+}
+
+/// Process-global monotonic host-cursor bridge for the Win32 overlay.
+pub fn host_bridge() -> &'static cua_driver_core::cursor_bridge::HostCursorBridge<OverlaySink> {
+    static BRIDGE: OnceLock<cua_driver_core::cursor_bridge::HostCursorBridge<OverlaySink>> =
+        OnceLock::new();
+    BRIDGE.get_or_init(|| cua_driver_core::cursor_bridge::HostCursorBridge::new(OverlaySink))
+}
+
+/// Whether `key` is currently driven by a live host cursor frame.
+pub fn is_host_driven(key: &str) -> bool {
+    host_bridge().is_host_driven(key)
 }
 
 /// Kick the overlay render timer back to the ACTIVE cadence immediately so a
@@ -389,7 +462,7 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
 /// use Fitts timing and highlight the target. `None` for pixel actions.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    if key.is_empty() {
+    if key.is_empty() || host_bridge().is_host_driven(&key) {
         return;
     }
     // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
@@ -2045,5 +2118,82 @@ mod tests {
             !map.needs_frame_tick(),
             "fully faded cursor must be quiescent"
         );
+    }
+
+    #[test]
+    fn host_cursor_bridge_maps_frames_to_snap_to_and_enforces_monotonic_retry() {
+        use cua_driver_core::cursor_bridge::{
+            CursorBridgeCommand, CursorCommandSink, FrameOutcome, HostCursorBridge, HostCursorFrame,
+        };
+        use std::sync::Arc;
+
+        struct MockOverlaySink {
+            commands: Mutex<Vec<(String, OverlayCommand)>>,
+            removed: Mutex<Vec<String>>,
+            drop_after: Mutex<Option<usize>>,
+        }
+
+        impl CursorCommandSink for MockOverlaySink {
+            fn send(&self, key: &str, cmd: CursorBridgeCommand) -> bool {
+                let mut drop_after = self.drop_after.lock().unwrap();
+                if let Some(remaining) = drop_after.as_mut() {
+                    if *remaining == 0 {
+                        return false;
+                    }
+                    *remaining -= 1;
+                }
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push((key.to_owned(), bridge_command_to_overlay(cmd)));
+                true
+            }
+
+            fn remove(&self, key: &str) {
+                self.removed.lock().unwrap().push(key.to_owned());
+            }
+        }
+
+        let sink = Arc::new(MockOverlaySink {
+            commands: Mutex::new(Vec::new()),
+            removed: Mutex::new(Vec::new()),
+            drop_after: Mutex::new(Some(1)),
+        });
+        let bridge = HostCursorBridge::new(Arc::clone(&sink));
+        let frame = HostCursorFrame {
+            epoch: 2,
+            generation: 7,
+            key: "win-host".into(),
+            x: 320.0,
+            y: 180.0,
+            visible: true,
+            pressed: true,
+        };
+
+        // Partial drop leaves gate uncommitted so retrying succeeds.
+        assert_eq!(bridge.apply_checked(frame.clone()), Ok(FrameOutcome::NotDelivered));
+        assert!(!bridge.is_host_driven("win-host"));
+
+        *sink.drop_after.lock().unwrap() = None;
+        sink.commands.lock().unwrap().clear();
+        assert_eq!(bridge.apply_checked(frame.clone()), Ok(FrameOutcome::Applied));
+        assert!(bridge.is_host_driven("win-host"));
+        let cmds = sink.commands.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(cmds[0].1, OverlayCommand::SetEnabled(true)));
+        assert!(matches!(
+            cmds[1].1,
+            OverlayCommand::SnapTo {
+                x,
+                y,
+                heading_radians: None
+            } if (x - 320.0).abs() < 1e-9 && (y - 180.0).abs() < 1e-9
+        ));
+        assert!(matches!(cmds[2].1, OverlayCommand::SetPressed(true)));
+
+        // Duplicate frame is dropped as stale.
+        assert_eq!(bridge.apply_checked(frame), Ok(FrameOutcome::Stale));
+        assert!(bridge.forget("win-host"));
+        assert_eq!(sink.removed.lock().unwrap().as_slice(), ["win-host"]);
     }
 }
