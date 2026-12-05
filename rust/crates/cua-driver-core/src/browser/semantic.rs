@@ -13,6 +13,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use super::rect_union::{Rect, RectUnion, OCCLUSION_EDGE_EPSILON};
+use super::redaction::{
+    clean_and_scrub_semantic_text, has_data_sensitive_seal, is_sensitive_input, REDACTED,
+};
 use super::store::{BrowserActionKind, BrowserVisibility, FrameRef, RefEntry, SemanticScope};
 
 pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
@@ -25,57 +29,11 @@ pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "z-index",
     "overflow-x",
     "overflow-y",
+    "background-color",
 ];
 pub(crate) const DEFAULT_SEMANTIC_NODE_BUDGET: usize = 300;
 const NEAR_VIEWPORT_MARGIN: f64 = 1_000.0;
 const MAX_SEMANTIC_TEXT_CHARS: usize = 1_000;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl Rect {
-    fn from_value(value: &Value) -> Option<Self> {
-        let values = value.as_array()?;
-        Some(Self {
-            x: values.first()?.as_f64()?,
-            y: values.get(1)?.as_f64()?,
-            width: values.get(2)?.as_f64()?,
-            height: values.get(3)?.as_f64()?,
-        })
-    }
-
-    fn has_area(self) -> bool {
-        self.width > 0.0 && self.height > 0.0
-    }
-
-    fn intersects(self, other: Self) -> bool {
-        self.x < other.x + other.width
-            && self.x + self.width > other.x
-            && self.y < other.y + other.height
-            && self.y + self.height > other.y
-    }
-
-    fn expanded(self, margin: f64) -> Self {
-        Self {
-            x: self.x - margin,
-            y: self.y - margin,
-            width: self.width + margin * 2.0,
-            height: self.height + margin * 2.0,
-        }
-    }
-
-    fn covers(self, other: Self) -> bool {
-        self.x <= other.x
-            && self.y <= other.y
-            && self.x + self.width >= other.x + other.width
-            && self.y + self.height >= other.y + other.height
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 struct DomMeta {
@@ -84,16 +42,9 @@ struct DomMeta {
     order: usize,
     css_hidden: bool,
     transparent: bool,
+    data_sensitive: bool,
     parent_backend_node_id: Option<i64>,
     frame_id: Option<String>,
-}
-
-fn is_password_input(meta: &DomMeta) -> bool {
-    meta.tag.eq_ignore_ascii_case("input")
-        && meta
-            .attrs
-            .get("type")
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,6 +266,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     fn walk(
         node: &Value,
         inherited_hidden: bool,
+        inherited_sensitive: bool,
         parent_backend_node_id: Option<i64>,
         inherited_frame_id: Option<&str>,
         order: &mut usize,
@@ -323,6 +275,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
         let attrs = attributes(node);
         let hidden = inherited_hidden || statically_hidden(&attrs);
+        let sensitive = inherited_sensitive || has_data_sensitive_seal(&attrs);
         let transparent = statically_transparent(&attrs)
             || parent_backend_node_id
                 .and_then(|parent| index.nodes.get(&parent))
@@ -350,6 +303,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                     order: *order,
                     css_hidden: hidden,
                     transparent,
+                    data_sensitive: sensitive,
                     parent_backend_node_id,
                     frame_id: frame_id.map(str::to_owned),
                 },
@@ -361,6 +315,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                 walk(
                     child,
                     hidden,
+                    sensitive,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
                     order,
@@ -376,6 +331,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                 walk(
                     shadow_root,
                     hidden,
+                    sensitive,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
                     order,
@@ -387,6 +343,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
             walk(
                 content_document,
                 hidden,
+                sensitive,
                 backend_node_id.or(parent_backend_node_id),
                 content_document.get("frameId").and_then(Value::as_str),
                 order,
@@ -399,6 +356,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     let mut order = 0;
     walk(
         root,
+        false,
         false,
         None,
         root.get("frameId").and_then(Value::as_str),
@@ -565,11 +523,25 @@ pub(crate) fn compose_accessibility_tree(
         let states = ax_states(ax);
         let visibility = classify_visibility(dom_meta, layout_meta, viewport);
         let actions = action_kinds(&role, dom_meta, &states, layout_meta);
-        let name = ax_value_string(ax.get("name")).and_then(clean_semantic_text);
-        let value = if dom_meta.is_some_and(is_password_input) {
-            None
+        let sealed = dom_meta.is_some_and(|meta| meta.data_sensitive);
+        let raw_name = ax_value_string(ax.get("name"));
+        let raw_value = ax_value_string(ax.get("value"));
+        let sensitive_input = dom_meta
+            .is_some_and(|meta| is_sensitive_input(&meta.tag, &meta.attrs, raw_name.as_deref()));
+        let name = if sealed {
+            (raw_name.as_deref().is_some_and(|text| !text.trim().is_empty())
+                || !actions.is_empty())
+            .then(|| REDACTED.to_owned())
         } else {
-            ax_value_string(ax.get("value")).and_then(clean_semantic_text)
+            raw_name.and_then(clean_semantic_text)
+        };
+        let value = if sealed || sensitive_input {
+            raw_value
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+                .then(|| REDACTED.to_owned())
+        } else {
+            raw_value.and_then(clean_semantic_text)
         };
         let document_order = dom_meta.map_or(fallback_order, |meta| meta.order);
         nodes.push(SemanticNode {
@@ -612,7 +584,105 @@ pub(crate) fn compose_accessibility_tree(
     }
 }
 
+fn parse_css_alpha(raw: &str) -> Option<f64> {
+    let token = raw.trim();
+    if let Some(pct) = token.strip_suffix('%') {
+        pct.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v / 100.0)
+    } else {
+        token.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+}
+
+fn has_opaque_background(raw: &str) -> bool {
+    let color = raw
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .to_ascii_lowercase();
+    if color.is_empty()
+        || matches!(
+            color.as_str(),
+            "transparent" | "none" | "initial" | "inherit" | "unset" | "revert"
+        )
+    {
+        return false;
+    }
+    if let Some(hex) = color.strip_prefix('#') {
+        return match hex.len() {
+            3 | 6 => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            4 => {
+                hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u8::from_str_radix(&hex[3..4], 16).is_ok_and(|a| a > 0)
+            }
+            8 => {
+                hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u8::from_str_radix(&hex[6..8], 16).is_ok_and(|a| a > 0)
+            }
+            _ => false,
+        };
+    }
+    if let (Some(open), Some(close)) = (color.find('('), color.rfind(')')) {
+        if close > open {
+            let func = color[..open].trim();
+            let args = color[open + 1..close].trim();
+            if let Some((_, alpha_part)) = args.rsplit_once('/') {
+                return parse_css_alpha(alpha_part).is_some_and(|a| a > 0.0);
+            }
+            if matches!(func, "rgba" | "hsla") {
+                if let Some(alpha_part) = args.split(',').nth(3) {
+                    return parse_css_alpha(alpha_part).is_some_and(|a| a > 0.0);
+                }
+            }
+            return matches!(func, "rgb" | "rgba" | "hsl" | "hsla" | "color" | "oklch" | "oklab" | "lab" | "lch");
+        }
+    }
+    true
+}
+
+fn qualifies_as_occlusion_overlay(overlay: &LayoutMeta) -> bool {
+    if layout_hidden(overlay) || overlay.paint_order.is_none() {
+        return false;
+    }
+    if !overlay.bounds.is_some_and(Rect::has_area) {
+        return false;
+    }
+    if overlay
+        .styles
+        .get("pointer-events")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+    {
+        return false;
+    }
+    let positioned = overlay.styles.get("position").is_some_and(|position| {
+        matches!(
+            position.trim().to_ascii_lowercase().as_str(),
+            "fixed" | "absolute" | "sticky"
+        )
+    });
+    let opaque_bg = overlay
+        .styles
+        .get("background-color")
+        .is_some_and(|bg| has_opaque_background(bg));
+    positioned || opaque_bg
+}
+
 fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
+    let mut overlays: Vec<(i64, i64, Rect)> = layout
+        .nodes
+        .iter()
+        .filter_map(|(&backend, overlay)| {
+            if !qualifies_as_occlusion_overlay(overlay) {
+                return None;
+            }
+            Some((overlay.paint_order?, backend, overlay.bounds?))
+        })
+        .collect();
+    overlays.sort_unstable_by_key(|b| Reverse(b.0));
+
     for node in nodes {
         if node.visibility != BrowserVisibility::InViewport {
             continue;
@@ -626,28 +696,29 @@ fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &Lay
         let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order) else {
             continue;
         };
-        let covered = layout.nodes.iter().any(|(&backend, overlay)| {
-            if backend == target_backend
-                || dom.shares_dom_branch(backend, target_backend)
-                || overlay
-                    .paint_order
-                    .is_none_or(|paint| paint <= target_paint)
-                || !overlay
-                    .styles
-                    .get("position")
-                    .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
-                || overlay
-                    .styles
-                    .get("pointer-events")
-                    .is_some_and(|value| value == "none")
-                || layout_hidden(overlay)
-            {
-                return false;
+        if !target_bounds.has_area() {
+            continue;
+        }
+
+        let mut single_rect_covered = false;
+        let mut union = RectUnion::new();
+        for &(overlay_paint, overlay_backend, overlay_bounds) in &overlays {
+            if overlay_paint <= target_paint {
+                break;
             }
-            overlay
-                .bounds
-                .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
-        });
+            if overlay_backend == target_backend
+                || !overlay_bounds.intersects(target_bounds)
+                || dom.shares_dom_branch(overlay_backend, target_backend)
+            {
+                continue;
+            }
+            if overlay_bounds.covers_with_epsilon(target_bounds, OCCLUSION_EDGE_EPSILON) {
+                single_rect_covered = true;
+                break;
+            }
+            union.insert(overlay_bounds);
+        }
+        let covered = single_rect_covered || (!union.is_saturated() && union.fully_covers(target_bounds));
         if covered {
             node.visibility = BrowserVisibility::PageOccluded;
         }
@@ -717,10 +788,26 @@ fn supplement_dom_actions(
         if actions.is_empty() {
             continue;
         }
-        let name = ["aria-label", "placeholder", "title", "name", "id"]
+        let raw_name = ["aria-label", "placeholder", "title", "name", "id"]
             .iter()
-            .find_map(|key| meta.attrs.get(*key).cloned())
-            .and_then(clean_semantic_text);
+            .find_map(|key| meta.attrs.get(*key).cloned());
+        let sensitive_input = is_sensitive_input(&meta.tag, &meta.attrs, raw_name.as_deref());
+        let name = if meta.data_sensitive {
+            Some(REDACTED.to_owned())
+        } else {
+            raw_name.and_then(clean_semantic_text)
+        };
+        let value = if meta.data_sensitive || sensitive_input {
+            meta.attrs
+                .get("value")
+                .is_some_and(|text| !text.trim().is_empty())
+                .then(|| REDACTED.to_owned())
+        } else {
+            meta.attrs
+                .get("value")
+                .cloned()
+                .and_then(clean_semantic_text)
+        };
         nodes.push(SemanticNode {
             ax_id: format!("dom-{backend_node_id}"),
             parent_ax_id: meta
@@ -730,14 +817,7 @@ fn supplement_dom_actions(
             backend_node_id: Some(backend_node_id),
             role,
             name,
-            value: (!is_password_input(meta))
-                .then(|| {
-                    meta.attrs
-                        .get("value")
-                        .cloned()
-                        .and_then(clean_semantic_text)
-                })
-                .flatten(),
+            value,
             states,
             frame: frame.clone(),
             visibility,
@@ -992,22 +1072,7 @@ fn ax_value_string(value: Option<&Value>) -> Option<String> {
 }
 
 fn clean_semantic_text(value: String) -> Option<String> {
-    let normalized = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{00a0}'
-            | '\u{2007}' | '\u{202f}' => ' ',
-            '\u{e000}'..='\u{f8ff}' => ' ',
-            _ => ch,
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    Some(normalized.chars().take(MAX_SEMANTIC_TEXT_CHARS).collect())
+    clean_and_scrub_semantic_text(&value, MAX_SEMANTIC_TEXT_CHARS)
 }
 
 fn remove_redundant_static_text(nodes: &mut Vec<SemanticNode>) {
@@ -1275,6 +1340,7 @@ mod tests {
             order: 0,
             css_hidden: false,
             transparent: false,
+            data_sensitive: false,
             parent_backend_node_id: None,
             frame_id: None,
         };
@@ -1893,5 +1959,245 @@ mod tests {
             clean_semantic_text("\u{e001} Reply\u{00a0}now \u{f8ff}".to_owned()).as_deref(),
             Some("Reply now")
         );
+    }
+
+    #[test]
+    fn data_sensitive_seals_descendants_shadow_roots_and_same_process_iframes_without_unsealing() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {
+                    "nodeType": 1,
+                    "nodeName": "DIV",
+                    "backendNodeId": 10,
+                    "attributes": ["data-sensitive", "true"],
+                    "children": [
+                        {
+                            "nodeType": 1,
+                            "nodeName": "BUTTON",
+                            "backendNodeId": 11,
+                            "attributes": ["data-sensitive", "false", "aria-label", "Attempt unseal"]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "DIV",
+                            "backendNodeId": 12,
+                            "shadowRoots": [{
+                                "nodeType": 11,
+                                "shadowRootType": "open",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "INPUT",
+                                    "backendNodeId": 13,
+                                    "attributes": ["aria-label", "Shadow Secret", "value", "top-secret"]
+                                }]
+                            }]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "IFRAME",
+                            "backendNodeId": 14,
+                            "contentDocument": {
+                                "nodeType": 9,
+                                "frameId": "F_CHILD",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "BUTTON",
+                                    "backendNodeId": 15,
+                                    "attributes": ["aria-label", "Iframe Secret"]
+                                }]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "nodeType": 1,
+                    "nodeName": "BUTTON",
+                    "backendNodeId": 20,
+                    "attributes": ["data-sensitive", "false", "aria-label", "Public button"]
+                }
+            ]
+        }));
+        assert!(dom.nodes[&10].data_sensitive);
+        assert!(dom.nodes[&11].data_sensitive, "data-sensitive=false must not unseal ancestor");
+        assert!(dom.nodes[&13].data_sensitive, "open shadow root inherits seal");
+        assert!(dom.nodes[&15].data_sensitive, "same-process iframe inherits seal");
+        assert!(!dom.nodes[&20].data_sensitive, "standalone data-sensitive=false stays unsealed");
+
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["b11", "i13", "b20"]},
+            {"nodeId": "b11", "parentId": "root", "backendDOMNodeId": 11, "role": {"value": "button"}, "name": {"value": "Attempt unseal"}},
+            {"nodeId": "i13", "parentId": "root", "backendDOMNodeId": 13, "role": {"value": "textbox"}, "name": {"value": "Shadow Secret"}, "value": {"value": "top-secret"}},
+            {"nodeId": "b20", "parentId": "root", "backendDOMNodeId": 20, "role": {"value": "button"}, "name": {"value": "Public button"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &LayoutIndex::default(), &Viewport::default(), frame());
+        let b11 = doc.nodes.iter().find(|n| n.backend_node_id == Some(11)).unwrap();
+        assert_eq!(b11.role, "button");
+        assert_eq!(b11.name.as_deref(), Some("[REDACTED]"));
+        assert!(b11.actions.contains(&BrowserActionKind::Click));
+
+        let i13 = doc.nodes.iter().find(|n| n.backend_node_id == Some(13)).unwrap();
+        assert_eq!(i13.role, "textbox");
+        assert_eq!(i13.name.as_deref(), Some("[REDACTED]"));
+        assert_eq!(i13.value.as_deref(), Some("[REDACTED]"));
+        assert!(i13.actions.contains(&BrowserActionKind::Type));
+
+        let b20 = doc.nodes.iter().find(|n| n.backend_node_id == Some(20)).unwrap();
+        assert_eq!(b20.name.as_deref(), Some("Public button"));
+    }
+
+    #[test]
+    fn sensitive_inputs_redact_values_while_benign_code_fields_stay_visible() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 1,
+                 "attributes": ["type", "tel", "aria-label", "Phone", "value", "555-0100"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 2,
+                 "attributes": ["type", "text", "autocomplete", "one-time-code", "value", "987654"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 3,
+                 "attributes": ["type", "text", "aria-label", "Verification Code", "value", "112233"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 4,
+                 "attributes": ["type", "text", "aria-label", "Promo code", "value", "SAVE20"]}
+            ]
+        }));
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["1", "2", "3", "4"]},
+            {"nodeId": "1", "parentId": "root", "backendDOMNodeId": 1, "role": {"value": "textbox"}, "name": {"value": "Phone"}, "value": {"value": "555-0100"}},
+            {"nodeId": "2", "parentId": "root", "backendDOMNodeId": 2, "role": {"value": "textbox"}, "name": {"value": "OTP"}, "value": {"value": "987654"}},
+            {"nodeId": "3", "parentId": "root", "backendDOMNodeId": 3, "role": {"value": "textbox"}, "name": {"value": "Verification Code"}, "value": {"value": "112233"}},
+            {"nodeId": "4", "parentId": "root", "backendDOMNodeId": 4, "role": {"value": "textbox"}, "name": {"value": "Promo code"}, "value": {"value": "SAVE20"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &LayoutIndex::default(), &Viewport::default(), frame());
+        for id in [1, 2, 3] {
+            let node = doc.nodes.iter().find(|n| n.backend_node_id == Some(id)).unwrap();
+            assert_eq!(node.value.as_deref(), Some("[REDACTED]"), "id={id}");
+        }
+        let promo = doc.nodes.iter().find(|n| n.backend_node_id == Some(4)).unwrap();
+        assert_eq!(promo.value.as_deref(), Some("SAVE20"));
+    }
+
+    #[test]
+    fn multi_overlay_composite_and_sticky_and_opaque_bg_occlusion() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 1},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 2},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 3},
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 4},
+                {"nodeType": 1, "nodeName": "HEADER", "backendNodeId": 5},
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 6},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 7},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 8}
+            ]
+        }));
+        // Style indices correspond to SEMANTIC_COMPUTED_STYLES:
+        // 0:display 1:visibility 2:opacity 3:pointer-events 4:cursor
+        // 5:position 6:z-index 7:overflow-x 8:overflow-y 9:background-color
+        let layout = build_layout_index(&json!({
+            "strings": [
+                "block", "visible", "1", "auto", "default",
+                "static", "0", "fixed", "sticky", "rgba(0, 0, 0, 0)",
+                "rgb(255, 255, 255)", "none"
+            ],
+            "documents": [{
+                "nodes": {"backendNodeId": [1, 2, 3, 4, 5, 6, 7, 8]},
+                "layout": {
+                    "nodeIndex": [0, 1, 2, 3, 4, 5, 6, 7],
+                    "bounds": [
+                        [10, 10, 100, 30],   // 1: button covered jointly by 2 + 3
+                        [0, 0, 60, 100],     // 2: left fixed half
+                        [60, 0, 60, 100],    // 3: right fixed half
+                        [200, 10, 100, 30],  // 4: button covered by sticky header 5
+                        [180, 0, 200, 50],   // 5: sticky header
+                        [400, 10, 100, 30],  // 6: button above lower opaque div 7, covered by transparent div 8
+                        [390, 0, 200, 60],   // 7: lower paintOrder opaque background (must NOT occlude 6)
+                        [390, 0, 200, 60]    // 8: higher paintOrder static transparent (must NOT occlude 6)
+                    ],
+                    "styles": [
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 7, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 7, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 8, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 9],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 10],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 9]
+                    ],
+                    "paintOrders": [1, 2, 3, 1, 4, 5, 2, 10]
+                }
+            }]
+        }));
+        let viewport = parse_viewport(&json!({
+            "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
+                                  "clientWidth": 800.0, "clientHeight": 600.0}
+        }));
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["b1", "b4", "b6"]},
+            {"nodeId": "b1", "parentId": "root", "backendDOMNodeId": 1, "role": {"value": "button"}, "name": {"value": "SplitCovered"}},
+            {"nodeId": "b4", "parentId": "root", "backendDOMNodeId": 4, "role": {"value": "button"}, "name": {"value": "StickyCovered"}},
+            {"nodeId": "b6", "parentId": "root", "backendDOMNodeId": 6, "role": {"value": "button"}, "name": {"value": "VisibleButton"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &layout, &viewport, frame());
+        let vis = |id: i64| doc.nodes.iter().find(|n| n.backend_node_id == Some(id)).unwrap().visibility;
+        assert_eq!(vis(1), BrowserVisibility::PageOccluded);
+        assert_eq!(vis(4), BrowserVisibility::PageOccluded);
+        assert_eq!(vis(6), BrowserVisibility::InViewport);
+    }
+
+    #[test]
+    fn higher_paint_opaque_static_panel_occludes_unless_pointer_events_none() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 1},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 2},
+                {"nodeType": 1, "nodeName": "BUTTON", "backendNodeId": 3},
+                {"nodeType": 1, "nodeName": "DIV", "backendNodeId": 4}
+            ]
+        }));
+        let layout = build_layout_index(&json!({
+            "strings": [
+                "block", "visible", "1", "auto", "default",
+                "static", "0", "rgba(0, 0, 0, 0.5)", "none"
+            ],
+            "documents": [{
+                "nodes": {"backendNodeId": [1, 2, 3, 4]},
+                "layout": {
+                    "nodeIndex": [0, 1, 2, 3],
+                    "bounds": [
+                        [10, 10, 80, 30],
+                        [0, 0, 120, 60],
+                        [210, 10, 80, 30],
+                        [200, 0, 120, 60]
+                    ],
+                    "styles": [
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 8],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 7],
+                        [0, 1, 2, 3, 4, 5, 6, 3, 3, 8],
+                        [0, 1, 2, 8, 4, 5, 6, 3, 3, 7]
+                    ],
+                    "paintOrders": [1, 5, 1, 5]
+                }
+            }]
+        }));
+        let viewport = parse_viewport(&json!({
+            "cssVisualViewport": {"pageX": 0.0, "pageY": 0.0,
+                                  "clientWidth": 800.0, "clientHeight": 600.0}
+        }));
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["b1", "b3"]},
+            {"nodeId": "b1", "parentId": "root", "backendDOMNodeId": 1, "role": {"value": "button"}, "name": {"value": "OpaqueCovered"}},
+            {"nodeId": "b3", "parentId": "root", "backendDOMNodeId": 3, "role": {"value": "button"}, "name": {"value": "PointerNoneVisible"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &layout, &viewport, frame());
+        let vis = |id: i64| doc.nodes.iter().find(|n| n.backend_node_id == Some(id)).unwrap().visibility;
+        assert_eq!(vis(1), BrowserVisibility::PageOccluded);
+        assert_eq!(vis(3), BrowserVisibility::InViewport);
     }
 }

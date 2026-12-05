@@ -146,6 +146,33 @@ impl FrameRef {
     }
 }
 
+/// Sanitized metadata for an element that intercepted a trusted input hit test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterceptedByInfo {
+    pub external_ref: Option<String>,
+    pub role: Option<String>,
+    pub name: Option<String>,
+}
+
+impl InterceptedByInfo {
+    pub fn to_json(&self) -> Option<serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        if let Some(external_ref) = &self.external_ref {
+            map.insert(
+                "ref".to_owned(),
+                serde_json::Value::String(external_ref.clone()),
+            );
+        }
+        if let Some(role) = &self.role {
+            map.insert("role".to_owned(), serde_json::Value::String(role.clone()));
+        }
+        if let Some(name) = &self.name {
+            map.insert("name".to_owned(), serde_json::Value::String(name.clone()));
+        }
+        (!map.is_empty()).then_some(serde_json::Value::Object(map))
+    }
+}
+
 /// One interactive element captured in a page snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct RefEntry {
@@ -389,6 +416,65 @@ impl BrowserStore {
                     ),
                 )
             })
+    }
+
+    /// Look up sanitized/redacted metadata for `backend_node_id` within the
+    /// tab's latest live snapshot (matching the exact frame). Used to populate
+    /// additive `detail.intercepted_by` diagnostics on `Covered` refusals.
+    pub fn lookup_node_in_latest_snapshot(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        frame: &FrameRef,
+        backend_node_id: i64,
+    ) -> Option<InterceptedByInfo> {
+        let target = self.get_target(session, target_id).ok()?;
+        let tab = target.tabs.get(tab_id)?;
+        let snapshot = tab
+            .snapshots
+            .values()
+            .filter(|snapshot| snapshot.generation == target.generation)
+            .max_by_key(|snapshot| snapshot.id)?;
+
+        let same_frame = |candidate: &FrameRef| {
+            candidate.kind == frame.kind
+                && candidate.oopif_target_id == frame.oopif_target_id
+                && candidate.identity == frame.identity
+        };
+
+        let ref_match = snapshot
+            .refs
+            .iter()
+            .find(|(_, entry)| {
+                entry.backend_node_id == backend_node_id && same_frame(&entry.frame)
+            })
+            .map(|(&idx, entry)| (format_ref(snapshot.id, idx), entry));
+
+        let sem_match = snapshot.semantic.as_ref().and_then(|doc| {
+            doc.nodes.iter().find(|node| {
+                node.backend_node_id == Some(backend_node_id) && same_frame(&node.frame)
+            })
+        });
+
+        let external_ref = ref_match.as_ref().map(|(ext, _)| ext.clone());
+        let role = sem_match
+            .map(|node| node.role.clone())
+            .or_else(|| ref_match.as_ref().map(|(_, entry)| entry.node_name.clone()));
+        let name = sem_match
+            .and_then(|node| node.name.clone())
+            .or_else(|| ref_match.as_ref().and_then(|(_, entry)| entry.label.clone()))
+            .map(|raw| super::redaction::sanitize_and_scrub_text(&raw))
+            .filter(|s| !s.is_empty());
+
+        if external_ref.is_none() && role.is_none() && name.is_none() {
+            return None;
+        }
+        Some(InterceptedByInfo {
+            external_ref,
+            role,
+            name,
+        })
     }
 
     /// Resolve an opaque continuation within the same session, target, tab,
