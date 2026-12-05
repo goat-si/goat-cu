@@ -1863,6 +1863,13 @@ impl Tool for ClickTool {
             .get("_session_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let sensitive_hit = probe_atspi_sensitive_point(
+            &self.state.snapshots,
+            pid,
+            xid,
+            snapshot_session.as_deref(),
+            pixel_screen_point,
+        );
         // delivery_mode: background (default) = no-focus-steal injection;
         // foreground = activate the target window (EWMH) first, then inject,
         // then restore the prior active window unless the click opened a menu.
@@ -2099,6 +2106,10 @@ impl Tool for ClickTool {
                 if let Some(report) = &report {
                     apply_foreground_report(&mut structured, report);
                 }
+                cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                    &mut structured,
+                    sensitive_hit.as_ref(),
+                );
                 let mut suffix = match &route {
                     Some(route) => route.text_suffix(mode_label),
                     None => format!(
@@ -2181,5 +2192,142 @@ mod click_button_schema_tests {
         assert!(!maps_indicate_gtk(
             "7f00-7f01 r-xp /usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so"
         ));
+    }
+}
+
+/// Owned value-free AT-SPI metadata captured during a point or focus hit-test.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AtspiSensitiveHitFields {
+    pub role: Option<String>,
+    pub window_id: Option<String>,
+    pub element_id: Option<String>,
+}
+
+/// Pure testable sensitive-hit seam for Linux AT-SPI point/focus probes.
+/// Never reads or logs control plaintext values.
+pub(super) fn observe_atspi_sensitive_hit_with<F>(
+    probe_fn: F,
+    tracker: &mut cua_driver_core::snapshot_compaction::SensitiveFieldTracker,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation>
+where
+    F: FnOnce() -> Option<AtspiSensitiveHitFields>,
+{
+    let Some(fields) = probe_fn() else {
+        tracker.observe_non_sensitive();
+        return None;
+    };
+    let probe = cua_driver_core::snapshot_compaction::SensitiveHitProbe {
+        role: fields.role.as_deref(),
+        subrole: None,
+        is_password_flag: false,
+        dom_input_type: None,
+        window_id: fields.window_id,
+        element_id: fields.element_id,
+    };
+    match tracker.observe_hit(&probe) {
+        Some(observation) => Some(observation),
+        None => {
+            tracker.observe_non_sensitive();
+            None
+        }
+    }
+}
+
+/// Probe the cached AT-SPI snapshot at `screen_point` (falling back to the
+/// in-memory AT-SPI focus tracker for `pid`) using strictly value-free role
+/// metadata (`PasswordText`) and record into the global deduplicating tracker.
+pub(super) fn probe_atspi_sensitive_point(
+    snapshots: &crate::atspi::snapshot::Snapshots,
+    pid: u32,
+    xid: u64,
+    session: Option<&str>,
+    screen_point: Option<(i32, i32)>,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    let from_snapshot = screen_point.and_then(|(sx, sy)| {
+        let elements = snapshots.with_latest(pid as i32, xid, session, |_, s| s.elements())?;
+        let (idx, element) = crate::atspi::snapshot::hit_test(&elements, sx, sy)?;
+        Some(AtspiSensitiveHitFields {
+            role: Some(element.role),
+            window_id: Some(format!("0x{xid:x}")),
+            element_id: Some(format!("atspi-el-{idx}")),
+        })
+    });
+    let fields = from_snapshot.or_else(|| {
+        crate::atspi::focused_control(pid).map(|(role, _)| AtspiSensitiveHitFields {
+            role: Some(role),
+            window_id: Some(format!("0x{xid:x}")),
+            element_id: Some(format!("atspi-focused-0x{xid:x}")),
+        })
+    });
+    cua_driver_core::snapshot_compaction::with_global_sensitive_field_tracker(|tracker| {
+        observe_atspi_sensitive_hit_with(|| fields, tracker)
+    })
+}
+
+#[cfg(test)]
+mod linux_sensitive_hit_tests {
+    use super::{observe_atspi_sensitive_hit_with, AtspiSensitiveHitFields};
+    use cua_driver_core::snapshot_compaction::{
+        attach_sensitive_field_event, SensitiveFieldTracker, SECURE_RULE_ATSPI_PASSWORD_TEXT,
+    };
+
+    #[test]
+    fn atspi_point_sensitive_hit_emits_canonical_rule_and_deduplicates() {
+        let mut tracker = SensitiveFieldTracker::new();
+        let secret = "LinuxPassphrase#2026";
+
+        let first = observe_atspi_sensitive_hit_with(
+            || {
+                Some(AtspiSensitiveHitFields {
+                    role: Some("password text".into()),
+                    window_id: Some("0x2a".into()),
+                    element_id: Some("atspi-el-12".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("password text role classifies");
+        assert_eq!(first.secure_rule, SECURE_RULE_ATSPI_PASSWORD_TEXT);
+        assert!(first.emitted_event.is_some());
+
+        let mut structured = serde_json::json!({ "path": "x11_pixel" });
+        attach_sensitive_field_event(&mut structured, Some(&first));
+        let json = serde_json::to_string(&structured).unwrap();
+        assert!(!json.contains(secret));
+        assert_eq!(
+            structured["sensitive_field_event"]["secure_rule"],
+            SECURE_RULE_ATSPI_PASSWORD_TEXT
+        );
+
+        // Repeat on same target deduplicates event emission.
+        let repeat = observe_atspi_sensitive_hit_with(
+            || {
+                Some(AtspiSensitiveHitFields {
+                    role: Some("password text".into()),
+                    window_id: Some("0x2a".into()),
+                    element_id: Some("atspi-el-12".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("repeat remains sensitive");
+        assert!(repeat.emitted_event.is_none());
+
+        // Different element emits a fresh event.
+        let changed = observe_atspi_sensitive_hit_with(
+            || {
+                Some(AtspiSensitiveHitFields {
+                    role: Some("PasswordText".into()),
+                    window_id: Some("0x2a".into()),
+                    element_id: Some("atspi-el-19".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("changed element classifies");
+        assert_eq!(
+            changed.emitted_event.as_ref().map(|e| e.element_id.as_str()),
+            Some("atspi-el-19")
+        );
     }
 }

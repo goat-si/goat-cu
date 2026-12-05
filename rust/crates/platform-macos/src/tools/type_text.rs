@@ -599,6 +599,9 @@ impl Tool for TypeTextTool {
             .map(|(g, idx)| (g.as_ptr(), Some(*idx)));
         let used_pixel_focus = px.is_some() && py.is_some();
         let mut px_receipt = None;
+        let mut px_sensitive_hit: Option<
+            cua_driver_core::snapshot_compaction::SensitiveHitObservation,
+        > = None;
 
         let chromium_native_candidate = !delivery_mode.is_foreground()
             && !used_pixel_focus
@@ -654,6 +657,8 @@ impl Tool for TypeTextTool {
                 .get("from_zoom")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let sensitive_before_px =
+                cua_driver_core::snapshot_compaction::current_global_sensitive_field();
             let focus_receipt = match super::focus_by_pixel(
                 &self.state,
                 pid,
@@ -673,6 +678,10 @@ impl Tool for TypeTextTool {
                 Ok(receipt) => receipt,
                 Err(e) => return e,
             };
+            px_sensitive_hit = cua_driver_core::snapshot_compaction::sensitive_hit_from_transition(
+                sensitive_before_px.as_ref(),
+                cua_driver_core::snapshot_compaction::current_global_sensitive_field(),
+            );
             px_receipt = Some(focus_receipt);
             // Verify the focus the click produced before typing: if it
             // landed on a non-editing cell, no text is sent and the result
@@ -759,7 +768,12 @@ impl Tool for TypeTextTool {
             || async move {
                 latency::spawn_action_blocking(move || {
                     let _native_guard = native_guard;
-                    crate::input::keyboard::with_type_budget(type_budget_ms, || {
+                    let focused_sensitive_hit = if !used_pixel_focus {
+                        probe_sensitive_typing_target(pid, window_id, element_ptr)
+                    } else {
+                        None
+                    };
+                    let delivery = crate::input::keyboard::with_type_budget(type_budget_ms, || {
                         type_text_blocking_with_batch(
                             pid,
                             &text_clone,
@@ -785,7 +799,8 @@ impl Tool for TypeTextTool {
                             batch_key_lease,
                             keep_for_next_step,
                         )
-                    })
+                    });
+                    (delivery, focused_sensitive_hit)
                 })
                 .await
             },
@@ -793,6 +808,12 @@ impl Tool for TypeTextTool {
         .await;
 
         let changes = super::finish_window_observation(snapshot).await;
+
+        let (result, focused_sensitive_hit) = match result {
+            Ok((delivery, sensitive_hit)) => (Ok(delivery), sensitive_hit),
+            Err(error) => (Err(error), None),
+        };
+        let sensitive_hit = px_sensitive_hit.or(focused_sensitive_hit);
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -856,7 +877,44 @@ impl Tool for TypeTextTool {
         };
         // Any refusal after a delivered focus action carries its receipt.
         let result = super::not_editable::account_focus_receipt(result, token_receipt);
-        super::not_editable::account_focus_receipt(result, px_receipt)
+        let mut result = super::not_editable::account_focus_receipt(result, px_receipt);
+        attach_type_text_sensitive_observation(&mut result, sensitive_hit.as_ref());
+        result
+    }
+}
+
+/// Probe the target or currently focused AX element using value-free metadata
+/// (`AXRole`, `AXSubrole`, `AXIdentifier`; never `AXValue`) to classify secure
+/// text fields before typing.
+fn probe_sensitive_typing_target(
+    pid: i32,
+    window_id: Option<u32>,
+    element_ptr: Option<(usize, Option<usize>)>,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    if let Some((ptr, _)) = element_ptr {
+        return unsafe {
+            super::click::observe_ax_sensitive_element(ptr as AXUIElementRef, window_id)
+        };
+    }
+    let focused = match window_id {
+        Some(wid) => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) },
+        None => unsafe { focused_element_of_pid(pid) },
+    };
+    let Some(el) = focused else {
+        cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(None);
+        return None;
+    };
+    let observation = unsafe { super::click::observe_ax_sensitive_element(el, window_id) };
+    unsafe { CFRelease(el as _) };
+    observation
+}
+
+fn attach_type_text_sensitive_observation(
+    result: &mut ToolResult,
+    observation: Option<&cua_driver_core::snapshot_compaction::SensitiveHitObservation>,
+) {
+    if let Some(structured) = result.structured_content.as_mut() {
+        cua_driver_core::snapshot_compaction::attach_sensitive_field_event(structured, observation);
     }
 }
 
@@ -7208,5 +7266,63 @@ mod key_scope_outcome_tests {
             assert_eq!(structured["dispatched"], false);
             assert_eq!(structured["effect"], "refused");
         });
+    }
+
+    #[test]
+    fn type_text_sensitive_observation_attaches_value_free_event_and_deduplicates() {
+        use cua_driver_core::snapshot_compaction::{
+            sensitive_hit_from_transition, SensitiveFieldTracker, SECURE_RULE_AX_SECURE_TEXT_FIELD,
+        };
+
+        let secret = "S3cr3t-Passphrase-98765";
+        let mut tracker = SensitiveFieldTracker::new();
+        let first = super::super::click::observe_ax_sensitive_hit_with(
+            || {
+                Some(super::super::click::AxSensitiveHitFields {
+                    role: Some("AXTextField".into()),
+                    subrole: Some("AXSecureTextField".into()),
+                    window_id: Some("77".into()),
+                    element_id: Some("pw-input".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("password field classified");
+
+        let mut result = ToolResult::text("Typed 23 character(s) via key_events.")
+            .with_structured(serde_json::json!({
+                "path": "key_events",
+                "effect": "unverifiable",
+                "chars": secret.chars().count(),
+            }));
+        super::attach_type_text_sensitive_observation(&mut result, Some(&first));
+
+        let structured = result.structured_content.expect("structured result");
+        assert_eq!(
+            structured["sensitive_field_event"],
+            serde_json::json!({
+                "window_id": "77",
+                "element_id": "pw-input",
+                "secure_rule": SECURE_RULE_AX_SECURE_TEXT_FIELD,
+            })
+        );
+        let serialized = serde_json::to_string(&structured).unwrap();
+        assert!(!serialized.contains(secret));
+
+        // Transition helper suppresses re-emission when before == after (same target+rule).
+        let after = tracker.last_sensitive_field().cloned();
+        let repeated = sensitive_hit_from_transition(after.as_ref(), after.clone())
+            .expect("still classified sensitive");
+        assert_eq!(repeated.secure_rule, SECURE_RULE_AX_SECURE_TEXT_FIELD);
+        assert!(repeated.emitted_event.is_none());
+
+        let mut second_result = ToolResult::text("Typed 23 character(s) via key_events.")
+            .with_structured(serde_json::json!({ "path": "key_events" }));
+        super::attach_type_text_sensitive_observation(&mut second_result, Some(&repeated));
+        assert!(second_result
+            .structured_content
+            .unwrap()
+            .get("sensitive_field_event")
+            .is_none());
     }
 }
