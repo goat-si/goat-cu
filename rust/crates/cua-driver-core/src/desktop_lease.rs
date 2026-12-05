@@ -53,8 +53,7 @@ impl FileLeaseBackend {
 
 #[cfg(unix)]
 fn canonical_directory() -> io::Result<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
-    Ok(PathBuf::from(format!("/tmp/cua-driver-{uid}")))
+    crate::paths::resolve_private_lease_root()
 }
 
 #[cfg(windows)]
@@ -102,23 +101,18 @@ fn is_lock_contention(error: &io::Error) -> bool {
 
 #[cfg(unix)]
 fn prepare_directory(directory: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(directory) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", crate::paths::LEASE_ROOT_UNAVAILABLE_CODE),
+            ));
+        }
     }
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unsafe desktop lease directory",
-        ));
-    }
-    Ok(())
+    crate::paths::validate_private_dir_for_uid(directory, unsafe { libc::geteuid() })
 }
 
 #[cfg(unix)]
@@ -396,6 +390,30 @@ mod tests {
         drop(guard);
     }
 
+    #[tokio::test]
+    async fn release_session_leases_releases_direct_and_runtime_prefixed_owners_only() {
+        let backend = Arc::new(test_support::TestBackend::default());
+        let clock = Arc::new(GateClock::default());
+        let manager = LeaseManager::new(backend.clone(), clock);
+
+        let direct_owner = format!("turn-lease-direct-{}", std::process::id());
+        let prefixed_owner = format!("__cua_runtime_test:{direct_owner}");
+        let other_owner = format!("turn-lease-other-{}", std::process::id());
+
+        let mut lease = manager.acquire(&prefixed_owner).await.unwrap();
+        lease.activate();
+        retain_lease(&prefixed_owner).unwrap();
+        drop(lease);
+
+        assert!(backend.try_acquire().unwrap().is_none());
+        assert_eq!(release_session_leases(&other_owner), 0);
+        assert!(backend.try_acquire().unwrap().is_none());
+
+        assert_eq!(release_session_leases(&direct_owner), 1);
+        assert_eq!(release_session_leases(&direct_owner), 0);
+        assert!(backend.try_acquire().unwrap().is_some());
+    }
+
     #[test]
     fn contention_is_classified_by_raw_os_error() {
         let synthetic = io::Error::from(io::ErrorKind::WouldBlock);
@@ -468,11 +486,38 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("lease");
         fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(FileLeaseBackend::at(&dir).try_acquire().is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = match FileLeaseBackend::at(&dir).try_acquire() {
+            Ok(_) => panic!("0777 lease directory must refuse"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string()
+                .contains(crate::paths::LEASE_ROOT_UNAVAILABLE_CODE),
+            "{err}"
+        );
         let link = root.path().join("link");
         symlink(&dir, &link).unwrap();
-        assert!(FileLeaseBackend::at(&link).try_acquire().is_err());
+        let err = match FileLeaseBackend::at(&link).try_acquire() {
+            Ok(_) => panic!("symlink lease directory must refuse"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string()
+                .contains(crate::paths::LEASE_ROOT_UNAVAILABLE_CODE),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_file_backend_never_uses_tmp_on_macos() {
+        let dir = canonical_directory().expect("macos private lease root");
+        assert!(
+            !dir.starts_with("/tmp") && !dir.starts_with("/private/tmp"),
+            "lease directory must not be under /tmp: {}",
+            dir.display()
+        );
     }
 }
 
@@ -655,6 +700,28 @@ pub fn retain_lease(owner: &str) -> io::Result<()> {
 /// Release a retained lease after native input cleanup has completed.
 pub fn release_lease(owner: &str) {
     owners().lock().unwrap().retained.remove(owner);
+}
+
+/// Release all retained desktop/focus leases owned by `session_id` (matching
+/// both bare session identifiers and runtime-prefixed `<prefix>:<session_id>`
+/// keys). Returns the number of retained leases released.
+pub fn release_session_leases(session_id: &str) -> usize {
+    if session_id.is_empty() {
+        return 0;
+    }
+    let suffix = format!(":{session_id}");
+    let mut owners = owners().lock().unwrap();
+    let matching: Vec<String> = owners
+        .retained
+        .keys()
+        .filter(|owner| owner.as_str() == session_id || owner.ends_with(&suffix))
+        .cloned()
+        .collect();
+    let count = matching.len();
+    for key in matching {
+        owners.retained.remove(&key);
+    }
+    count
 }
 
 /// The lease owner for sessionless dispatches, derived from a trusted runtime scope.

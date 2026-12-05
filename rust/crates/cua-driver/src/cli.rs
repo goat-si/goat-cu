@@ -246,6 +246,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--capability-manifest",
     "--pid-file",
     "--expected-pid",
+    "--peer-ancestor-depth",
     "--type",
     "--host-bundle-id",
     "--pid",
@@ -831,6 +832,16 @@ pub fn parse_command() -> Command {
     }
 
     let expected_stop_pid = parse_expected_stop_pid(&args, positionals.first().copied());
+    match parse_peer_ancestor_depth(&args, positionals.first().copied()) {
+        Ok(Some(depth)) => {
+            std::env::set_var(crate::serve::PEER_ANCESTOR_DEPTH_ENV, depth.to_string());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            process::exit(64);
+        }
+    }
 
     if matches!(positionals.first().copied(), None | Some("mcp")) {
         if let Some(flag) = serve_only_authorization_flag(&args) {
@@ -1292,6 +1303,8 @@ const SELF_PARSING_COMMANDS: &[&str] = &["extension", "perception", "cursor-them
 const UNLISTED_OPTIONS: &[(&str, &str, bool)] = &[
     // Internal embedded-host lifetime contract (`EmbeddedCuaDriverHost`).
     ("serve", "--parent-liveness-stdio", false),
+    // Explicit launcher-shim peer ancestor depth (1 = parent, 2 = grandparent).
+    ("serve", "--peer-ancestor-depth", true),
     // Removed picture-in-picture preview, still accepted and ignored.
     ("serve", "--experimental-pip", false),
     ("serve", "--experimental-pip-geometry", true),
@@ -1439,6 +1452,21 @@ fn parse_expected_stop_pid(args: &[String], command: Option<&str>) -> Option<u32
             eprintln!("--expected-pid requires a positive integer PID");
             process::exit(64);
         }
+    }
+}
+
+fn parse_peer_ancestor_depth(args: &[String], command: Option<&str>) -> Result<Option<u8>, String> {
+    let Some(raw) = flag_value(args, "--peer-ancestor-depth") else {
+        return Ok(None);
+    };
+    if command != Some("serve") {
+        return Err("--peer-ancestor-depth is valid only with `cua-driver serve`".to_owned());
+    }
+    match raw.trim().parse::<u8>() {
+        Ok(depth @ (1 | 2)) => Ok(Some(depth)),
+        _ => Err(format!(
+            "--peer-ancestor-depth must be 1 (parent) or 2 (grandparent), got `{raw}`"
+        )),
     }
 }
 
@@ -8594,6 +8622,41 @@ mod tests {
     fn expected_pid_does_not_shadow_other_subcommands() {
         let argv = args(&["--expected-pid", "42", "status"]);
         assert_eq!(positional_args(&argv), vec!["status"]);
+    }
+
+    #[test]
+    fn peer_ancestor_depth_parses_only_valid_depths_on_serve() {
+        assert_eq!(
+            parse_peer_ancestor_depth(&args(&["serve", "--peer-ancestor-depth", "1"]), Some("serve")),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            parse_peer_ancestor_depth(&args(&["serve", "--peer-ancestor-depth=2"]), Some("serve")),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            parse_peer_ancestor_depth(&args(&["serve"]), Some("serve")),
+            Ok(None)
+        );
+        assert!(parse_peer_ancestor_depth(
+            &args(&["serve", "--peer-ancestor-depth", "0"]),
+            Some("serve")
+        )
+        .is_err());
+        assert!(parse_peer_ancestor_depth(
+            &args(&["serve", "--peer-ancestor-depth", "3"]),
+            Some("serve")
+        )
+        .is_err());
+        assert!(parse_peer_ancestor_depth(
+            &args(&["mcp", "--peer-ancestor-depth", "2"]),
+            Some("mcp")
+        )
+        .is_err());
+        assert_eq!(
+            positional_args(&args(&["serve", "--peer-ancestor-depth", "2"])),
+            vec!["serve"]
+        );
     }
 
     #[test]

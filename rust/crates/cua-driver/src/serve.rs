@@ -378,6 +378,151 @@ struct TrustedConnectionSession {
 type TrustedResumeRegistry =
     std::sync::Arc<tokio::sync::Mutex<HashMap<String, TrustedResumeRecord>>>;
 
+const MAX_TURN_ENDED_LEDGER_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct TurnEndedLedger {
+    seen: HashSet<(String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl TurnEndedLedger {
+    fn contains(&self, session_id: &str, turn_id: &str) -> bool {
+        self.seen
+            .contains(&(session_id.to_owned(), turn_id.to_owned()))
+    }
+
+    fn record(&mut self, session_id: &str, turn_id: &str) {
+        let key = (session_id.to_owned(), turn_id.to_owned());
+        if self.seen.insert(key.clone()) {
+            self.order.push_back(key);
+            while self.order.len() > MAX_TURN_ENDED_LEDGER_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.seen.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+type SharedTurnEndedLedger = std::sync::Arc<tokio::sync::Mutex<TurnEndedLedger>>;
+
+async fn handle_turn_ended_request(
+    ledger: &SharedTurnEndedLedger,
+    req: &DaemonRequest,
+    trusted_host_connection: bool,
+    trusted_session: &mut Option<TrustedConnectionSession>,
+) -> DaemonResponse {
+    if cua_driver_core::embedded_mode() && !trusted_host_connection {
+        return DaemonResponse::err(UNAUTHORIZED_PEER_CODE, 77);
+    }
+    if req.observation_origin == Some(ToolObservationOrigin::McpProxy) {
+        return DaemonResponse::err("turn_ended_requires_host_connection", 77);
+    }
+    let Some(args) = req.args.as_ref() else {
+        return DaemonResponse::err("turn_ended requires args {session_id, turn_id, reason}", 64);
+    };
+    let turn: cua_driver_core::daemon::TurnEndedRequest = match serde_json::from_value(args.clone())
+    {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return DaemonResponse::err(format!("invalid turn_ended request: {error}"), 64);
+        }
+    };
+    if let Err(message) = turn.validate() {
+        return DaemonResponse::err(message, 64);
+    }
+
+    let mut guard = ledger.lock().await;
+    if guard.contains(&turn.session_id, &turn.turn_id) {
+        let replay = cua_driver_core::daemon::TurnEndedOutcome {
+            session_id: turn.session_id,
+            turn_id: turn.turn_id,
+            reason: turn.reason,
+            idempotent_replay: true,
+            released_held_inputs: 0,
+            released_leases: 0,
+            cursor_parked: false,
+            handles_closed: false,
+        };
+        return DaemonResponse::ok(
+            serde_json::to_value(replay).expect("TurnEndedOutcome is serializable"),
+        );
+    }
+
+    // 1. Release session-owned held inputs and update platform held journals.
+    let hook_report =
+        cua_driver_core::daemon::run_turn_cleanup_hooks(&turn.session_id, turn.reason);
+    #[cfg(target_os = "linux")]
+    if let Some(journal) = platform_linux::input::held_journal::Journal::from_env() {
+        let _ = journal.clear_own(platform_linux::input::held_journal::Backend::Xtest);
+        let _ = journal.clear_own(platform_linux::input::held_journal::Backend::Libei);
+    }
+
+    // 2. Release session-owned desktop/focus leases.
+    let released_leases =
+        cua_driver_core::desktop_lease::release_session_leases(&turn.session_id);
+    #[cfg(target_os = "macos")]
+    platform_macos::focus_guard::release_detached_holds();
+
+    // 3. Park the cursor overlay for this session.
+    cua_driver_core::agent_cursor::forget_input_origin(&turn.session_id);
+    #[cfg(target_os = "macos")]
+    {
+        platform_macos::cursor::overlay::send_command(
+            turn.session_id.clone(),
+            cursor_overlay::OverlayCommand::SetPressed(false),
+        );
+        platform_macos::cursor::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_macos::cursor::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_linux::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        platform_windows::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_windows::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+
+    // 4. Close ephemeral session handles without stopping the daemon.
+    cua_driver_core::desktop_capture_scale::forget_session(&turn.session_id);
+    cua_driver_core::browser::engine::close_parked_browser_sockets().await;
+    let mut closed_connection_handle = false;
+    if turn.reason == cua_driver_core::daemon::TurnEndReason::SubagentStop
+        && trusted_session
+            .as_ref()
+            .is_some_and(|conn| conn.options.public_session == turn.session_id)
+    {
+        if let Some(conn) = trusted_session.take() {
+            conn.session.close();
+            closed_connection_handle = true;
+        }
+    }
+
+    guard.record(&turn.session_id, &turn.turn_id);
+    let _ = (hook_report.handles_closed, closed_connection_handle);
+    let outcome = cua_driver_core::daemon::TurnEndedOutcome {
+        session_id: turn.session_id,
+        turn_id: turn.turn_id,
+        reason: turn.reason,
+        idempotent_replay: false,
+        released_held_inputs: hook_report.released_held_inputs,
+        released_leases,
+        cursor_parked: true,
+        handles_closed: true,
+    };
+    DaemonResponse::ok(serde_json::to_value(outcome).expect("TurnEndedOutcome is serializable"))
+}
+
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
 }
@@ -1192,80 +1337,700 @@ async fn wait_for_parent_stdin_eof() {
     }
 }
 
+/// Stable error token returned when a local IPC peer fails kernel
+/// credential or host-ancestry authorization.
+pub const UNAUTHORIZED_PEER_CODE: &str = "unauthorized_peer";
+
+/// Explicit environment override (also set by `serve --peer-ancestor-depth`)
+/// controlling how many startup ancestors an embedded daemon accepts as its
+/// host (`1` = direct parent only, `2` = parent or grandparent through a
+/// launcher shim).
+pub const PEER_ANCESTOR_DEPTH_ENV: &str = "CUA_DRIVER_PEER_ANCESTOR_DEPTH";
+
 #[cfg(unix)]
-fn authenticate_unix_peer(stream: &tokio::net::UnixStream) -> anyhow::Result<()> {
-    let credentials = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read Unix peer credentials: {error}"))?;
-    let expected_uid = unsafe { libc::geteuid() };
-    authenticate_unix_uid(expected_uid, credentials.uid())
+fn configured_peer_ancestor_depth() -> anyhow::Result<u8> {
+    parse_peer_ancestor_depth_env(std::env::var(PEER_ANCESTOR_DEPTH_ENV).ok().as_deref())
 }
 
 #[cfg(unix)]
-fn authenticate_unix_uid(expected_uid: u32, actual_uid: u32) -> anyhow::Result<()> {
-    if actual_uid != expected_uid {
-        anyhow::bail!("reject Unix peer uid {actual_uid} for runtime owned by uid {expected_uid}");
+fn parse_peer_ancestor_depth_env(raw: Option<&str>) -> anyhow::Result<u8> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(other) => anyhow::bail!(
+            "{UNAUTHORIZED_PEER_CODE}: invalid {PEER_ANCESTOR_DEPTH_ENV}={other:?}; expected 1 or 2"
+        ),
     }
-    Ok(())
 }
 
 #[cfg(unix)]
-fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> anyhow::Result<()> {
-    if !cua_driver_core::embedded_mode() {
-        anyhow::bail!("trusted service sessions are disabled for a standalone shared daemon");
-    }
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read trusted host peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("trusted host peer PID is unavailable"))?;
-    let expected_parent = unsafe { libc::getppid() };
-    if peer_pid != expected_parent {
-        anyhow::bail!(
-            "trusted service session peer pid {peer_pid} does not match embedded host pid {expected_parent}"
-        );
-    }
-    Ok(())
+#[derive(Clone, Debug)]
+struct AuthorizedUnixPeer {
+    trusted_host_connection: bool,
+    history_cli_executable_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(unix)]
+fn executable_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn current_executable_file_id() -> Option<(u64, u64)> {
+    let exe = std::env::current_exe().ok()?;
+    executable_file_id(&exe)
+}
+
+#[cfg(unix)]
+fn argv_is_embedded_mcp_proxy(argv: &[String]) -> bool {
+    let rest = argv.get(1..).unwrap_or(&[]);
+    let has_embedded = rest.iter().any(|arg| arg == "--embedded");
+    let has_mcp = rest.iter().any(|arg| arg == "mcp");
+    has_embedded && has_mcp
 }
 
 #[cfg(target_os = "macos")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
+mod macos_peer_auth {
+    use super::{
+        argv_is_embedded_mcp_proxy, current_executable_file_id, executable_file_id,
+        AuthorizedUnixPeer, UNAUTHORIZED_PEER_CODE,
+    };
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStringExt as _;
 
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length =
-        unsafe { libc::proc_pidpath(peer_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        anyhow::bail!("history control peer executable path is unavailable");
+    /// `<sys/un.h>`: `SOL_LOCAL = 0`, `LOCAL_PEERTOKEN = 0x006`.
+    const SOL_LOCAL: libc::c_int = 0;
+    const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+    /// `<sys/proc_info.h>`: `PROC_PIDUNIQIDENTIFIERINFO = 17`.
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+    /// Kernel 32-byte `audit_token_t` (`val: [u32; 8]`).
+    /// Per `<bsm/libbsm.h>`: `val[1]` is `euid`, `val[5]` is `pid`, `val[7]` is `pidversion`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct AuditToken {
+        pub(super) val: [u32; 8],
     }
-    let path_length = buffer[..length as usize]
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(length as usize);
-    buffer.truncate(path_length);
-    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-        buffer,
-    )))
+
+    impl AuditToken {
+        pub(super) fn euid(self) -> u32 {
+            self.val[1]
+        }
+
+        pub(super) fn pid(self) -> i32 {
+            self.val[5] as i32
+        }
+
+        pub(super) fn pidversion(self) -> i32 {
+            self.val[7] as i32
+        }
+
+        pub(super) fn identity(self) -> MacosProcessIdentity {
+            MacosProcessIdentity {
+                pid: self.pid(),
+                pidversion: self.pidversion(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct MacosProcessIdentity {
+        pub(super) pid: i32,
+        pub(super) pidversion: i32,
+    }
+
+    #[repr(C)]
+    struct ProcUniqIdentifierInfo {
+        p_uuid: [u8; 16],
+        p_uniqueid: u64,
+        p_puniqueid: u64,
+        p_idversion: i32,
+        p_reserve2: u32,
+        p_reserve3: u64,
+        p_reserve4: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct UnixPeerAuthPolicy {
+        expected_uid: u32,
+        embedded: bool,
+        host_ancestors: Vec<MacosProcessIdentity>,
+        direct_parent: Option<MacosProcessIdentity>,
+        self_exe_id: Option<(u64, u64)>,
+    }
+
+    impl UnixPeerAuthPolicy {
+        pub(super) fn capture(embedded: bool, ancestor_depth: u8) -> anyhow::Result<Self> {
+            let expected_uid = unsafe { libc::geteuid() };
+            let mut host_ancestors = Vec::new();
+            let mut direct_parent = None;
+            if embedded {
+                let ppid = unsafe { libc::getppid() };
+                if ppid <= 1 {
+                    anyhow::bail!(
+                        "{UNAUTHORIZED_PEER_CODE}: embedded daemon has no valid parent process (ppid={ppid})"
+                    );
+                }
+                let parent = process_identity(ppid)?;
+                direct_parent = Some(parent);
+                host_ancestors.push(parent);
+                if ancestor_depth >= 2 {
+                    if let Some(gppid) = parent_pid(ppid).filter(|pid| *pid > 1) {
+                        if let Ok(grandparent) = process_identity(gppid) {
+                            host_ancestors.push(grandparent);
+                        }
+                    }
+                }
+            }
+            Ok(Self {
+                expected_uid,
+                embedded,
+                host_ancestors,
+                direct_parent,
+                self_exe_id: current_executable_file_id(),
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn for_test(
+            expected_uid: u32,
+            embedded: bool,
+            host_ancestors: Vec<MacosProcessIdentity>,
+            direct_parent: Option<MacosProcessIdentity>,
+        ) -> Self {
+            Self {
+                expected_uid,
+                embedded,
+                host_ancestors,
+                direct_parent,
+                self_exe_id: None,
+            }
+        }
+
+        pub(super) fn authorize_stream(
+            &self,
+            stream: &tokio::net::UnixStream,
+        ) -> anyhow::Result<AuthorizedUnixPeer> {
+            let token = read_peer_audit_token(stream)?;
+            self.authorize_token(token, |identity| {
+                is_embedded_mcp_proxy_peer(identity, self.direct_parent, self.self_exe_id)
+            })
+        }
+
+        pub(super) fn authorize_token(
+            &self,
+            token: AuditToken,
+            is_proxy_child: impl FnOnce(MacosProcessIdentity) -> bool,
+        ) -> anyhow::Result<AuthorizedUnixPeer> {
+            if token.euid() != self.expected_uid {
+                anyhow::bail!(
+                    "{UNAUTHORIZED_PEER_CODE}: reject Unix peer uid {} for runtime owned by uid {}",
+                    token.euid(),
+                    self.expected_uid
+                );
+            }
+            let identity = token.identity();
+            if identity.pid <= 0 {
+                anyhow::bail!(
+                    "{UNAUTHORIZED_PEER_CODE}: invalid peer pid {}",
+                    identity.pid
+                );
+            }
+            let history_cli_executable_path = pid_executable_path_bound(identity).ok();
+            if !self.embedded {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: false,
+                    history_cli_executable_path,
+                });
+            }
+            if self.host_ancestors.contains(&identity) {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: true,
+                    history_cli_executable_path,
+                });
+            }
+            if is_proxy_child(identity) {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: false,
+                    history_cli_executable_path,
+                });
+            }
+            anyhow::bail!(
+                "{UNAUTHORIZED_PEER_CODE}: peer (pid={}, pidversion={}) is not an authorized embedded host",
+                identity.pid,
+                identity.pidversion
+            )
+        }
+    }
+
+    pub(super) fn read_peer_audit_token(
+        stream: &tokio::net::UnixStream,
+    ) -> anyhow::Result<AuditToken> {
+        let mut token = AuditToken { val: [0; 8] };
+        let expected_len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
+        let mut len = expected_len;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                SOL_LOCAL,
+                LOCAL_PEERTOKEN,
+                (&mut token as *mut AuditToken).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: LOCAL_PEERTOKEN failed: {err}");
+        }
+        if len != expected_len {
+            anyhow::bail!(
+                "{UNAUTHORIZED_PEER_CODE}: unexpected LOCAL_PEERTOKEN length {len} (expected {expected_len})"
+            );
+        }
+        Ok(token)
+    }
+
+    pub(super) fn process_identity(pid: i32) -> anyhow::Result<MacosProcessIdentity> {
+        if pid <= 0 {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: invalid process id {pid}");
+        }
+        let mut info = std::mem::MaybeUninit::<ProcUniqIdentifierInfo>::zeroed();
+        let expected = std::mem::size_of::<ProcUniqIdentifierInfo>() as libc::c_int;
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if written != expected {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!(
+                "{UNAUTHORIZED_PEER_CODE}: proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO) failed for pid {pid}: {err}"
+            );
+        }
+        let info = unsafe { info.assume_init() };
+        Ok(MacosProcessIdentity {
+            pid,
+            pidversion: info.p_idversion,
+        })
+    }
+
+    fn parent_pid(pid: i32) -> Option<i32> {
+        let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                bsd.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if written != expected {
+            return None;
+        }
+        let bsd = unsafe { bsd.assume_init() };
+        (bsd.pbi_ppid > 0).then_some(bsd.pbi_ppid as i32)
+    }
+
+    fn pid_executable_path_bound(
+        identity: MacosProcessIdentity,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        if process_identity(identity.pid)? != identity {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: peer process identity changed before exe read");
+        }
+        let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let length = unsafe {
+            libc::proc_pidpath(
+                identity.pid,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+            )
+        };
+        if length <= 0 {
+            anyhow::bail!("peer executable path is unavailable");
+        }
+        if process_identity(identity.pid)? != identity {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: peer process identity changed during exe read");
+        }
+        let path_length = buffer[..length as usize]
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(length as usize);
+        buffer.truncate(path_length);
+        Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            buffer,
+        )))
+    }
+
+    fn process_argv(pid: i32) -> Option<Vec<String>> {
+        let mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_ptr().cast_mut(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || !(4..=1024 * 1024).contains(&size) {
+            return None;
+        }
+        let mut buf = vec![0_u8; size];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_ptr().cast_mut(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return None;
+        }
+        buf.truncate(size);
+        let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+        if !(1..=1024).contains(&argc) {
+            return None;
+        }
+        let rest = &buf[4..];
+        let first_nul = rest.iter().position(|b| *b == 0)?;
+        let mut pos = first_nul;
+        while pos < rest.len() && rest[pos] == 0 {
+            pos += 1;
+        }
+        let mut argv = Vec::with_capacity(argc as usize);
+        for _ in 0..argc {
+            let end = rest[pos..].iter().position(|b| *b == 0)?;
+            argv.push(String::from_utf8_lossy(&rest[pos..pos + end]).into_owned());
+            pos += end + 1;
+        }
+        Some(argv)
+    }
+
+    fn is_embedded_mcp_proxy_peer(
+        identity: MacosProcessIdentity,
+        direct_parent: Option<MacosProcessIdentity>,
+        self_exe_id: Option<(u64, u64)>,
+    ) -> bool {
+        let (Some(expected_parent), Some(self_exe_id)) = (direct_parent, self_exe_id) else {
+            return false;
+        };
+        let Some(ppid) = parent_pid(identity.pid) else {
+            return false;
+        };
+        if ppid != expected_parent.pid {
+            return false;
+        }
+        if process_identity(ppid).ok() != Some(expected_parent) {
+            return false;
+        }
+        let Ok(peer_exe) = pid_executable_path_bound(identity) else {
+            return false;
+        };
+        if executable_file_id(&peer_exe) != Some(self_exe_id) {
+            return false;
+        }
+        let Some(argv) = process_argv(identity.pid) else {
+            return false;
+        };
+        if process_identity(identity.pid).ok() != Some(identity) {
+            return false;
+        }
+        argv_is_embedded_mcp_proxy(&argv)
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_stat_ppid_and_start_time(stat: &str) -> Option<(i32, u64)> {
+    let close_paren = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
+    // After `(comm)`, index 0 is state (field 3), index 1 is ppid (field 4),
+    // and index 19 is starttime (field 22).
+    let ppid = fields.get(1)?.parse::<i32>().ok()?;
+    let start_time = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ppid, start_time))
 }
 
 #[cfg(target_os = "linux")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    std::fs::read_link(format!("/proc/{peer_pid}/exe"))
-        .map_err(|error| anyhow::anyhow!("history control peer executable is unavailable: {error}"))
+mod linux_peer_auth {
+    use super::{
+        argv_is_embedded_mcp_proxy, current_executable_file_id, executable_file_id,
+        parse_proc_stat_ppid_and_start_time, AuthorizedUnixPeer, UNAUTHORIZED_PEER_CODE,
+    };
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct LinuxProcessIdentity {
+        pub(super) pid: i32,
+        pub(super) start_time: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct UnixPeerAuthPolicy {
+        expected_uid: u32,
+        embedded: bool,
+        host_ancestors: Vec<LinuxProcessIdentity>,
+        direct_parent: Option<LinuxProcessIdentity>,
+        self_exe_id: Option<(u64, u64)>,
+    }
+
+    impl UnixPeerAuthPolicy {
+        pub(super) fn capture(embedded: bool, ancestor_depth: u8) -> anyhow::Result<Self> {
+            let expected_uid = unsafe { libc::geteuid() };
+            let mut host_ancestors = Vec::new();
+            let mut direct_parent = None;
+            if embedded {
+                let ppid = unsafe { libc::getppid() };
+                if ppid <= 1 {
+                    anyhow::bail!(
+                        "{UNAUTHORIZED_PEER_CODE}: embedded daemon has no valid parent process (ppid={ppid})"
+                    );
+                }
+                let (gppid, parent_start) = proc_stat_ppid_and_start_time(ppid)?;
+                let parent = LinuxProcessIdentity {
+                    pid: ppid,
+                    start_time: parent_start,
+                };
+                direct_parent = Some(parent);
+                host_ancestors.push(parent);
+                if ancestor_depth >= 2 && gppid > 1 {
+                    if let Ok((_, gp_start)) = proc_stat_ppid_and_start_time(gppid) {
+                        host_ancestors.push(LinuxProcessIdentity {
+                            pid: gppid,
+                            start_time: gp_start,
+                        });
+                    }
+                }
+            }
+            Ok(Self {
+                expected_uid,
+                embedded,
+                host_ancestors,
+                direct_parent,
+                self_exe_id: current_executable_file_id(),
+            })
+        }
+
+        pub(super) fn authorize_stream(
+            &self,
+            stream: &tokio::net::UnixStream,
+        ) -> anyhow::Result<AuthorizedUnixPeer> {
+            let cred = stream.peer_cred().map_err(|error| {
+                anyhow::anyhow!("{UNAUTHORIZED_PEER_CODE}: read SO_PEERCRED failed: {error}")
+            })?;
+            if cred.uid() != self.expected_uid {
+                anyhow::bail!(
+                    "{UNAUTHORIZED_PEER_CODE}: reject Unix peer uid {} for runtime owned by uid {}",
+                    cred.uid(),
+                    self.expected_uid
+                );
+            }
+            let pid = cred.pid().ok_or_else(|| {
+                anyhow::anyhow!("{UNAUTHORIZED_PEER_CODE}: peer PID unavailable")
+            })?;
+            if pid <= 0 {
+                anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: invalid peer pid {pid}");
+            }
+            // Pin peer via pidfd_open (when supported by kernel) + /proc/<pid>/stat start_time.
+            let pidfd = open_pidfd(pid)?;
+            let (ppid, start_time) = proc_stat_ppid_and_start_time(pid)?;
+            let identity = LinuxProcessIdentity { pid, start_time };
+            let history_cli_executable_path =
+                read_bound_exe_path(identity, pidfd.as_ref()).ok();
+            if !self.embedded {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: false,
+                    history_cli_executable_path,
+                });
+            }
+            if self.host_ancestors.contains(&identity) {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: true,
+                    history_cli_executable_path,
+                });
+            }
+            if is_embedded_mcp_proxy_peer(
+                identity,
+                ppid,
+                history_cli_executable_path.as_deref(),
+                self.direct_parent,
+                self.self_exe_id,
+                pidfd.as_ref(),
+            ) {
+                return Ok(AuthorizedUnixPeer {
+                    trusted_host_connection: false,
+                    history_cli_executable_path,
+                });
+            }
+            anyhow::bail!(
+                "{UNAUTHORIZED_PEER_CODE}: peer (pid={}, start_time={}) is not an authorized embedded host",
+                identity.pid,
+                identity.start_time
+            )
+        }
+    }
+
+    fn open_pidfd(pid: i32) -> anyhow::Result<Option<OwnedFd>> {
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if raw >= 0 {
+            return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return Ok(None);
+        }
+        anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: pidfd_open({pid}) failed: {err}")
+    }
+
+    fn pidfd_is_alive(pidfd: &OwnedFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc == 0
+    }
+
+    fn proc_stat_ppid_and_start_time(pid: i32) -> anyhow::Result<(i32, u64)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+            anyhow::anyhow!("{UNAUTHORIZED_PEER_CODE}: read /proc/{pid}/stat failed: {error}")
+        })?;
+        parse_proc_stat_ppid_and_start_time(&stat).ok_or_else(|| {
+            anyhow::anyhow!("{UNAUTHORIZED_PEER_CODE}: parse /proc/{pid}/stat failed")
+        })
+    }
+
+    fn read_bound_exe_path(
+        identity: LinuxProcessIdentity,
+        pidfd: Option<&OwnedFd>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let (_, before_start) = proc_stat_ppid_and_start_time(identity.pid)?;
+        if before_start != identity.start_time {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: peer start_time changed before exe read");
+        }
+        let exe = std::fs::read_link(format!("/proc/{}/exe", identity.pid))
+            .map_err(|error| anyhow::anyhow!("read /proc/{}/exe failed: {error}", identity.pid))?;
+        let (_, after_start) = proc_stat_ppid_and_start_time(identity.pid)?;
+        if after_start != identity.start_time {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: peer start_time changed during exe read");
+        }
+        if pidfd.is_some_and(|fd| !pidfd_is_alive(fd)) {
+            anyhow::bail!("{UNAUTHORIZED_PEER_CODE}: peer exited during exe read");
+        }
+        Ok(exe)
+    }
+
+    fn read_cmdline(pid: i32) -> Option<Vec<String>> {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args = bytes
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>();
+        (!args.is_empty()).then_some(args)
+    }
+
+    fn is_embedded_mcp_proxy_peer(
+        identity: LinuxProcessIdentity,
+        ppid: i32,
+        peer_exe: Option<&std::path::Path>,
+        direct_parent: Option<LinuxProcessIdentity>,
+        self_exe_id: Option<(u64, u64)>,
+        pidfd: Option<&OwnedFd>,
+    ) -> bool {
+        let (Some(expected_parent), Some(self_exe_id), Some(peer_exe)) =
+            (direct_parent, self_exe_id, peer_exe)
+        else {
+            return false;
+        };
+        if ppid != expected_parent.pid {
+            return false;
+        }
+        let Ok((_, parent_start)) = proc_stat_ppid_and_start_time(ppid) else {
+            return false;
+        };
+        if parent_start != expected_parent.start_time {
+            return false;
+        }
+        if executable_file_id(peer_exe) != Some(self_exe_id) {
+            return false;
+        }
+        let Some(argv) = read_cmdline(identity.pid) else {
+            return false;
+        };
+        if proc_stat_ppid_and_start_time(identity.pid).ok().map(|(_, s)| s)
+            != Some(identity.start_time)
+        {
+            return false;
+        }
+        if pidfd.is_some_and(|fd| !pidfd_is_alive(fd)) {
+            return false;
+        }
+        argv_is_embedded_mcp_proxy(&argv)
+    }
+}
+
+#[cfg(target_os = "macos")]
+use macos_peer_auth::UnixPeerAuthPolicy;
+
+#[cfg(target_os = "linux")]
+use linux_peer_auth::UnixPeerAuthPolicy;
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+struct UnixPeerAuthPolicy {
+    expected_uid: u32,
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+impl UnixPeerAuthPolicy {
+    fn capture(_embedded: bool, _ancestor_depth: u8) -> anyhow::Result<Self> {
+        Ok(Self {
+            expected_uid: unsafe { libc::geteuid() },
+        })
+    }
+
+    fn authorize_stream(
+        &self,
+        stream: &tokio::net::UnixStream,
+    ) -> anyhow::Result<AuthorizedUnixPeer> {
+        let cred = stream.peer_cred()?;
+        authenticate_unix_uid(self.expected_uid, cred.uid())?;
+        Ok(AuthorizedUnixPeer {
+            trusted_host_connection: false,
+            history_cli_executable_path: None,
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+fn authenticate_unix_peer(stream: &tokio::net::UnixStream) -> anyhow::Result<()> {
+    let policy = UnixPeerAuthPolicy::capture(false, 1)?;
+    policy.authorize_stream(stream).map(|_| ())
+}
+
+#[cfg(unix)]
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
+fn authenticate_unix_uid(expected_uid: u32, actual_uid: u32) -> anyhow::Result<()> {
+    if actual_uid != expected_uid {
+        anyhow::bail!(
+            "{UNAUTHORIZED_PEER_CODE}: reject Unix peer uid {actual_uid} for runtime owned by uid {expected_uid}"
+        );
+    }
+    Ok(())
 }
 
 fn history_cli_authentication_path(
@@ -1411,6 +2176,280 @@ mod peer_authentication_tests {
         assert!(!should_shutdown);
         assert_eq!(response.exit_code, Some(64));
     }
+
+    #[test]
+    fn peer_ancestor_depth_env_validation_allows_only_1_or_2() {
+        assert_eq!(super::parse_peer_ancestor_depth_env(None).unwrap(), 1);
+        assert_eq!(super::parse_peer_ancestor_depth_env(Some("")).unwrap(), 1);
+        assert_eq!(super::parse_peer_ancestor_depth_env(Some("1")).unwrap(), 1);
+        assert_eq!(super::parse_peer_ancestor_depth_env(Some("2")).unwrap(), 2);
+        let err = super::parse_peer_ancestor_depth_env(Some("3")).unwrap_err();
+        assert!(err.to_string().contains(super::UNAUTHORIZED_PEER_CODE));
+        let err = super::parse_peer_ancestor_depth_env(Some("0")).unwrap_err();
+        assert!(err.to_string().contains(super::UNAUTHORIZED_PEER_CODE));
+    }
+
+    #[test]
+    fn proc_stat_parser_handles_comm_with_spaces_and_parentheses() {
+        // 19 fields after state: ppid=1234, starttime=987654321
+        let stat = "4242 (weird (app) name) S 1234 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 100 10";
+        assert_eq!(
+            super::parse_proc_stat_ppid_and_start_time(stat),
+            Some((1234, 987654321))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_local_peertoken_reads_exact_process_pid_and_pidversion() {
+        let (left, _right) = tokio::net::UnixStream::pair().expect("Unix stream pair");
+        let token = super::macos_peer_auth::read_peer_audit_token(&left)
+            .expect("LOCAL_PEERTOKEN must succeed on Unix socketpair");
+        let current_pid = std::process::id() as i32;
+        let current_uid = unsafe { libc::geteuid() };
+        let current_id = super::macos_peer_auth::process_identity(current_pid)
+            .expect("current process identity");
+        assert_eq!(token.euid(), current_uid);
+        assert_eq!(token.pid(), current_pid);
+        assert_eq!(token.pidversion(), current_id.pidversion);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mocked_matching_pid_with_mismatched_pidversion_is_rejected() {
+        use super::macos_peer_auth::{AuditToken, MacosProcessIdentity, UnixPeerAuthPolicy};
+
+        let host_uid = 501;
+        let expected_parent = MacosProcessIdentity {
+            pid: 4242,
+            pidversion: 1001,
+        };
+        let policy = UnixPeerAuthPolicy::for_test(
+            host_uid,
+            true,
+            vec![expected_parent],
+            Some(expected_parent),
+        );
+
+        // Exact (pid, pidversion) passes as trusted host.
+        let matching = AuditToken {
+            val: [host_uid, host_uid, 20, host_uid, 20, 4242, 100002, 1001],
+        };
+        let auth = policy
+            .authorize_token(matching, |_| false)
+            .expect("exact host audit token must pass");
+        assert!(auth.trusted_host_connection);
+
+        // Same UID and same PID, but recycled pidversion MUST be rejected.
+        let recycled_pid = AuditToken {
+            val: [host_uid, host_uid, 20, host_uid, 20, 4242, 100002, 1002],
+        };
+        let err = policy
+            .authorize_token(recycled_pid, |_| false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(super::UNAUTHORIZED_PEER_CODE),
+            "{err}"
+        );
+
+        // Different UID with matching (pid, pidversion) MUST be rejected.
+        let wrong_uid = AuditToken {
+            val: [502, 502, 20, 502, 20, 4242, 100002, 1001],
+        };
+        let err = policy.authorize_token(wrong_uid, |_| false).unwrap_err();
+        assert!(
+            err.to_string().contains(super::UNAUTHORIZED_PEER_CODE),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launcher_shim_ancestor_depth_controls_grandparent_authorization() {
+        use super::macos_peer_auth::{AuditToken, MacosProcessIdentity, UnixPeerAuthPolicy};
+
+        let uid = 501;
+        let shim_parent = MacosProcessIdentity {
+            pid: 5000,
+            pidversion: 50,
+        };
+        let host_grandparent = MacosProcessIdentity {
+            pid: 4000,
+            pidversion: 40,
+        };
+        let grandparent_token = AuditToken {
+            val: [uid, uid, 20, uid, 20, 4000, 100002, 40],
+        };
+
+        // Depth 1 (default): only direct parent allowed, grandparent rejected.
+        let depth1 = UnixPeerAuthPolicy::for_test(uid, true, vec![shim_parent], Some(shim_parent));
+        let err = depth1
+            .authorize_token(grandparent_token, |_| false)
+            .unwrap_err();
+        assert!(err.to_string().contains(super::UNAUTHORIZED_PEER_CODE));
+
+        // Depth 2 (explicit launcher shim): grandparent allowed as trusted host.
+        let depth2 = UnixPeerAuthPolicy::for_test(
+            uid,
+            true,
+            vec![shim_parent, host_grandparent],
+            Some(shim_parent),
+        );
+        let auth = depth2
+            .authorize_token(grandparent_token, |_| false)
+            .expect("depth 2 must admit grandparent host");
+        assert!(auth.trusted_host_connection);
+    }
+
+    #[test]
+    fn embedded_daemon_accepts_parent_and_rejects_same_uid_sibling_before_frame_dispatch() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        const ROLE_ENV: &str = "CUA_DRIVER_PEER_AUTH_TEST_ROLE";
+        const SOCKET_ENV: &str = "CUA_DRIVER_PEER_AUTH_TEST_SOCKET";
+
+        match std::env::var(ROLE_ENV).ok().as_deref() {
+            Some("daemon") => {
+                let socket = std::env::var(SOCKET_ENV).expect("daemon socket env");
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                runtime.block_on(async {
+                    let (_driver, sdk, _calls) = crate::probe_sdk().await;
+                    super::run_serve(sdk.clone(), &socket, None)
+                        .await
+                        .expect("serve embedded");
+                    sdk.shutdown().await.unwrap();
+                });
+                return;
+            }
+            Some("sibling") => {
+                let socket = std::env::var(SOCKET_ENV).expect("sibling socket env");
+                let mut stream =
+                    std::os::unix::net::UnixStream::connect(&socket).expect("sibling connect");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let _ = stream.write_all(b"{\"method\":\"metadata\"}\n");
+                let _ = stream.flush();
+                let mut response = Vec::new();
+                let read_result = stream.read_to_end(&mut response);
+                // Daemon must close the connection BEFORE reading or replying to any frame.
+                assert!(
+                    response.is_empty(),
+                    "unrelated sibling must receive zero response bytes, got: {:?} (read_result={read_result:?})",
+                    String::from_utf8_lossy(&response)
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let directory = tempfile::Builder::new()
+            .prefix("cua-peer-")
+            .tempdir_in("/tmp")
+            .expect("socket dir");
+        let socket = directory.path().join("d.sock");
+
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut daemon = Reaped(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::peer_authentication_tests::embedded_daemon_accepts_parent_and_rejects_same_uid_sibling_before_frame_dispatch",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(ROLE_ENV, "daemon")
+                .env(SOCKET_ENV, &socket)
+                .env(cua_driver_core::EMBEDDED_ENV, "1")
+                .env_remove(super::PEER_ANCESTOR_DEPTH_ENV)
+                .env_remove(cua_driver_core::PARENT_LIVENESS_STDIN_ENV)
+                .env_remove("CUA_DRIVER_RS_MCP_HTTP_PORT")
+                .env_remove("CUA_DRIVER_ENVELOPE_HTTP_PORT")
+                .spawn()
+                .expect("spawn embedded daemon"),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline && daemon.0.try_wait().unwrap().is_none(),
+                "embedded daemon never bound {}",
+                socket.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 1. Exact launching parent connects and gets authorized response.
+        let mut parent_stream =
+            std::os::unix::net::UnixStream::connect(&socket).expect("parent connect");
+        parent_stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        parent_stream
+            .write_all(b"{\"method\":\"authorization_status\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&parent_stream)
+            .read_line(&mut line)
+            .expect("parent reply");
+        let auth_resp: super::DaemonResponse = serde_json::from_str(&line).expect("json reply");
+        assert!(auth_resp.ok, "parent must be authorized: {:?}", auth_resp.error);
+        assert_eq!(
+            auth_resp.result.unwrap()["session_mode_delegation_enabled"],
+            serde_json::Value::Bool(true)
+        );
+        drop(parent_stream);
+
+        // 2. Same-UID unrelated sibling is rejected before frame dispatch (0 bytes returned).
+        let sibling_status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve::peer_authentication_tests::embedded_daemon_accepts_parent_and_rejects_same_uid_sibling_before_frame_dispatch",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROLE_ENV, "sibling")
+            .env(SOCKET_ENV, &socket)
+            .status()
+            .expect("spawn sibling");
+        assert!(
+            sibling_status.success(),
+            "same-UID sibling test assertion failed: {sibling_status}"
+        );
+
+        // 3. Clean shutdown from the launching parent proves daemon stayed healthy.
+        let shutdown = super::send_request(
+            socket.to_str().unwrap(),
+            &super::DaemonRequest {
+                method: "shutdown".into(),
+                name: None,
+                args: None,
+                session_id: None,
+                observation_origin: None,
+                client_kind: None,
+            },
+        )
+        .expect("parent shutdown");
+        assert!(shutdown.ok);
+        let status = loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "embedded daemon did not exit after shutdown"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "embedded daemon exited with {status}");
+    }
 }
 
 /// Serve on a socket path [`claim_socket`] reserved. Binds `socket_path`,
@@ -1430,6 +2469,10 @@ async fn serve_claimed_socket(
     use tokio::net::UnixListener;
 
     cua_driver_core::authorization::validate_startup_authorization()?;
+    let peer_auth_policy = UnixPeerAuthPolicy::capture(
+        cua_driver_core::embedded_mode(),
+        configured_peer_ancestor_depth()?,
+    )?;
 
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();
@@ -1474,6 +2517,8 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let turn_ended_ledger: SharedTurnEndedLedger =
+        std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -1511,16 +2556,22 @@ async fn serve_claimed_socket(
             result = listener.accept() => {
                 let (stream, _) = result?;
                 reap_finished_connections(&mut connection_tasks);
-                if let Err(error) = authenticate_unix_peer(&stream) {
-                    tracing::warn!("service connection rejected before request parsing: {error}");
-                    continue;
-                }
-                let trusted_host_connection =
-                    authenticate_embedded_host_connection(&stream).is_ok();
-                let history_cli_executable_path = history_cli_executable_path(&stream).ok();
+                let authorized_peer = match peer_auth_policy.authorize_stream(&stream) {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        tracing::warn!(
+                            "service connection rejected before request parsing: {error}"
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                };
+                let trusted_host_connection = authorized_peer.trusted_host_connection;
+                let history_cli_executable_path = authorized_peer.history_cli_executable_path;
                 let reg = sdk.clone();
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
+                let turn_ended_ledger = turn_ended_ledger.clone();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -1879,6 +2930,18 @@ async fn serve_claimed_socket(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
                             }
+                            "turn_ended" => {
+                                let resp = handle_turn_ended_request(
+                                    &turn_ended_ledger,
+                                    &req,
+                                    trusted_host_connection,
+                                    &mut trusted_session,
+                                )
+                                .await;
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
                             other => {
                                 let resp = DaemonResponse::err(
                                     format!("Unknown method: {other}"), 65
@@ -2231,6 +3294,8 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let turn_ended_ledger: SharedTurnEndedLedger =
+        std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -2372,6 +3437,7 @@ async fn serve_claimed_socket(
                 let reg = sdk.clone();
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
+                let turn_ended_ledger = turn_ended_ledger.clone();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = tokio::io::split(server);
@@ -2697,6 +3763,18 @@ async fn serve_claimed_socket(
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_end": true})
                                 );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            "turn_ended" => {
+                                let resp = handle_turn_ended_request(
+                                    &turn_ended_ledger,
+                                    &req,
+                                    trusted_host_connection,
+                                    &mut trusted_session,
+                                )
+                                .await;
                                 let _ = writer.write_all(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
@@ -4982,6 +6060,230 @@ mod permission_gate_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(status.success(), "embedded daemon child failed: {status}");
+    }
+}
+
+#[cfg(test)]
+mod turn_ended_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn turn_ended_is_not_exposed_as_an_mcp_tool() {
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let tools = sdk.daemon_tools_list();
+        let names: Vec<&str> = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(
+            !names.contains(&"turn_ended"),
+            "turn_ended must remain host-only and never appear in MCP tools/list"
+        );
+        sdk.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_ended_rejects_mcp_proxy_origin_and_invalid_reasons() {
+        let ledger: SharedTurnEndedLedger =
+            std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+        let mut trusted_session = None;
+
+        let proxy_req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": "sess-proxy",
+                "turn_id": "turn-1",
+                "reason": "stop"
+            })),
+            session_id: Some("sess-proxy".into()),
+            observation_origin: Some(ToolObservationOrigin::McpProxy),
+            client_kind: None,
+        };
+        let resp = handle_turn_ended_request(&ledger, &proxy_req, true, &mut trusted_session).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.exit_code, Some(77));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("turn_ended_requires_host_connection")
+        );
+
+        let bad_reason_req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": "sess-1",
+                "turn_id": "turn-1",
+                "reason": "bogus"
+            })),
+            session_id: Some("sess-1".into()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        };
+        let resp =
+            handle_turn_ended_request(&ledger, &bad_reason_req, true, &mut trusted_session).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.exit_code, Some(64));
+    }
+
+    #[tokio::test]
+    async fn turn_ended_cleans_held_inputs_cursor_and_leases_idempotently() {
+        let ledger: SharedTurnEndedLedger =
+            std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+        let mut trusted_session = None;
+        let session_id = format!("turn-clean-sess-{}", std::process::id());
+        let hook_invocations = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_counter = hook_invocations.clone();
+        let expected_session = session_id.clone();
+
+        let _hook =
+            cua_driver_core::daemon::register_scoped_turn_cleanup_hook(move |sid, reason| {
+                if sid == expected_session && reason == cua_driver_core::daemon::TurnEndReason::Interrupt {
+                    hook_counter.fetch_add(1, Ordering::SeqCst);
+                    cua_driver_core::daemon::TurnCleanupReport {
+                        released_held_inputs: 3,
+                        handles_closed: true,
+                    }
+                } else {
+                    cua_driver_core::daemon::TurnCleanupReport::default()
+                }
+            });
+
+        // Seed cursor input origin for this session.
+        cua_driver_core::agent_cursor::set_input_origin(
+            &session_id,
+            cua_driver_core::agent_cursor::InputOrigin::Human,
+        );
+        assert!(cua_driver_core::agent_cursor::overlay_suppressed(
+            &session_id
+        ));
+
+        let req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": session_id,
+                "turn_id": "turn-99",
+                "reason": "interrupt"
+            })),
+            session_id: Some(session_id.clone()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        };
+
+        // First call performs cleanup atomically.
+        let first = handle_turn_ended_request(&ledger, &req, true, &mut trusted_session).await;
+        assert!(first.ok, "first turn_ended failed: {:?}", first.error);
+        let first_outcome: cua_driver_core::daemon::TurnEndedOutcome =
+            serde_json::from_value(first.result.unwrap()).unwrap();
+        assert!(!first_outcome.idempotent_replay);
+        assert_eq!(first_outcome.released_held_inputs, 3);
+        assert!(first_outcome.cursor_parked);
+        assert!(first_outcome.handles_closed);
+        assert_eq!(hook_invocations.load(Ordering::SeqCst), 1);
+        assert!(!cua_driver_core::agent_cursor::overlay_suppressed(
+            &session_id
+        ));
+
+        // Second call with the same (session_id, turn_id) is an idempotent no-op.
+        let second = handle_turn_ended_request(&ledger, &req, true, &mut trusted_session).await;
+        assert!(second.ok, "idempotent replay failed: {:?}", second.error);
+        let second_outcome: cua_driver_core::daemon::TurnEndedOutcome =
+            serde_json::from_value(second.result.unwrap()).unwrap();
+        assert!(second_outcome.idempotent_replay);
+        assert_eq!(second_outcome.released_held_inputs, 0);
+        assert_eq!(second_outcome.released_leases, 0);
+        assert_eq!(hook_invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_ended_rpc_keeps_daemon_running_over_unix_socket() {
+        let directory = tempfile::Builder::new()
+            .prefix("cua-turn-")
+            .tempdir_in("/tmp")
+            .expect("socket dir");
+        let socket = directory.path().join("d.sock");
+        let socket_str = socket.to_str().unwrap().to_owned();
+
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let server_sdk = sdk.clone();
+        let server_socket = socket_str.clone();
+        let server = tokio::spawn(async move {
+            super::run_serve(server_sdk, &server_socket, None)
+                .await
+                .expect("serve");
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(std::time::Instant::now() < deadline, "daemon never bound");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let turn_req = cua_driver_core::daemon::TurnEndedRequest {
+            session_id: "sock-turn-session".into(),
+            turn_id: "turn-1".into(),
+            reason: cua_driver_core::daemon::TurnEndReason::Stop,
+        };
+        let first = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            let req = turn_req.clone();
+            move || cua_driver_core::daemon::send_turn_ended(&s, &req)
+        })
+        .await
+        .unwrap()
+        .expect("first turn_ended over socket");
+        assert!(!first.idempotent_replay);
+        assert!(first.cursor_parked);
+        assert!(first.handles_closed);
+
+        // Idempotent replay over socket.
+        let second = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            let req = turn_req.clone();
+            move || cua_driver_core::daemon::send_turn_ended(&s, &req)
+        })
+        .await
+        .unwrap()
+        .expect("second turn_ended over socket");
+        assert!(second.idempotent_replay);
+
+        // Daemon is still alive and serves metadata after turn_ended.
+        let meta = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            move || cua_driver_core::daemon::request_daemon_metadata(&s)
+        })
+        .await
+        .unwrap()
+        .expect("daemon must stay alive after turn_ended");
+        assert_eq!(meta.pid, std::process::id());
+
+        // Clean shutdown.
+        let shutdown = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            move || {
+                super::send_request(
+                    &s,
+                    &DaemonRequest {
+                        method: "shutdown".into(),
+                        name: None,
+                        args: None,
+                        session_id: None,
+                        observation_origin: None,
+                        client_kind: None,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .expect("shutdown");
+        assert!(shutdown.ok);
+        server.await.unwrap();
     }
 }
 

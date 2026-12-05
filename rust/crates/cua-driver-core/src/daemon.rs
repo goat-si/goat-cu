@@ -8,6 +8,11 @@
 //! binary crate prevents language bindings from growing an independent
 //! implementation of the native transport.
 
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -118,6 +123,152 @@ impl DaemonResponse {
             exit_code: Some(exit_code),
         }
     }
+}
+
+/// Reason supplied by the embedding/controlling host when signalling `turn_ended`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnEndReason {
+    Stop,
+    Interrupt,
+    SubagentStop,
+}
+
+impl TurnEndReason {
+    pub const ALL: &'static [Self] = &[Self::Stop, Self::Interrupt, Self::SubagentStop];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Interrupt => "interrupt",
+            Self::SubagentStop => "subagent_stop",
+        }
+    }
+}
+
+/// Host-only daemon RPC payload for `turn_ended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnEndedRequest {
+    pub session_id: String,
+    pub turn_id: String,
+    pub reason: TurnEndReason,
+}
+
+impl TurnEndedRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.session_id.trim().is_empty() {
+            return Err("turn_ended requires a non-empty session_id");
+        }
+        if self.turn_id.trim().is_empty() {
+            return Err("turn_ended requires a non-empty turn_id");
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic cleanup summary returned by the host-only `turn_ended` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEndedOutcome {
+    pub session_id: String,
+    pub turn_id: String,
+    pub reason: TurnEndReason,
+    pub idempotent_replay: bool,
+    pub released_held_inputs: usize,
+    pub released_leases: usize,
+    pub cursor_parked: bool,
+    pub handles_closed: bool,
+}
+
+/// Result returned by a registered platform or runtime turn-cleanup hook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnCleanupReport {
+    pub released_held_inputs: usize,
+    pub handles_closed: bool,
+}
+
+type TurnCleanupHook = Arc<dyn Fn(&str, TurnEndReason) -> TurnCleanupReport + Send + Sync>;
+
+static TURN_CLEANUP_HOOKS: OnceLock<Mutex<HashMap<u64, TurnCleanupHook>>> = OnceLock::new();
+static NEXT_TURN_CLEANUP_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII registration guard for a scoped turn-cleanup callback.
+pub struct TurnCleanupHookRegistration {
+    id: u64,
+}
+
+impl Drop for TurnCleanupHookRegistration {
+    fn drop(&mut self) {
+        if let Some(hooks) = TURN_CLEANUP_HOOKS.get() {
+            hooks.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+/// Register a process-local callback invoked during host-only `turn_ended`
+/// cleanup (for example, to release session-owned held inputs and update the
+/// held journal). Automatically deregisters on drop.
+pub fn register_scoped_turn_cleanup_hook(
+    hook: impl Fn(&str, TurnEndReason) -> TurnCleanupReport + Send + Sync + 'static,
+) -> TurnCleanupHookRegistration {
+    let id = NEXT_TURN_CLEANUP_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+    TURN_CLEANUP_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(id, Arc::new(hook));
+    TurnCleanupHookRegistration { id }
+}
+
+/// Run all registered turn-cleanup hooks for `session_id` and aggregate their
+/// deterministic cleanup counts.
+pub fn run_turn_cleanup_hooks(session_id: &str, reason: TurnEndReason) -> TurnCleanupReport {
+    let callbacks: Vec<TurnCleanupHook> = TURN_CLEANUP_HOOKS
+        .get()
+        .map(|hooks| hooks.lock().unwrap().values().cloned().collect())
+        .unwrap_or_default();
+    let mut aggregate = TurnCleanupReport::default();
+    for callback in callbacks {
+        let report = callback(session_id, reason);
+        aggregate.released_held_inputs = aggregate
+            .released_held_inputs
+            .saturating_add(report.released_held_inputs);
+        aggregate.handles_closed |= report.handles_closed;
+    }
+    aggregate
+}
+
+/// Send the host-only `turn_ended` lifecycle RPC to a running daemon.
+pub fn send_turn_ended(
+    socket_path: &str,
+    request: &TurnEndedRequest,
+) -> anyhow::Result<TurnEndedOutcome> {
+    request
+        .validate()
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
+    let response = send_request(
+        socket_path,
+        &DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::to_value(request)?),
+            session_id: Some(request.session_id.clone()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        },
+    )?;
+    if !response.ok {
+        anyhow::bail!(
+            "daemon turn_ended request failed: {}",
+            response.error.unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    serde_json::from_value(
+        response
+            .result
+            .ok_or_else(|| anyhow::anyhow!("daemon turn_ended response omitted result"))?,
+    )
+    .map_err(Into::into)
 }
 
 /// Perform the daemon identity/version handshake used by embedded startup and
@@ -505,6 +656,48 @@ mod tests {
             metadata.mcp_protocol_version,
             cua_driver_contract::MCP_PROTOCOL_VERSION
         );
+    }
+
+    #[test]
+    fn turn_ended_request_validates_closed_reasons_and_runs_scoped_hooks() {
+        let valid: super::TurnEndedRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-1",
+            "turn_id": "turn-42",
+            "reason": "subagent_stop"
+        }))
+        .unwrap();
+        assert_eq!(valid.reason, super::TurnEndReason::SubagentStop);
+        assert!(valid.validate().is_ok());
+
+        let invalid_reason: Result<super::TurnEndedRequest, _> =
+            serde_json::from_value(serde_json::json!({
+                "session_id": "sess-1",
+                "turn_id": "turn-42",
+                "reason": "unknown_reason"
+            }));
+        assert!(invalid_reason.is_err());
+
+        let blank_turn = super::TurnEndedRequest {
+            session_id: "sess-1".into(),
+            turn_id: "   ".into(),
+            reason: super::TurnEndReason::Interrupt,
+        };
+        assert!(blank_turn.validate().is_err());
+
+        let _hook = super::register_scoped_turn_cleanup_hook(|session, reason| {
+            if session == "sess-turn-hook" && reason == super::TurnEndReason::Interrupt {
+                super::TurnCleanupReport {
+                    released_held_inputs: 2,
+                    handles_closed: true,
+                }
+            } else {
+                super::TurnCleanupReport::default()
+            }
+        });
+        let report =
+            super::run_turn_cleanup_hooks("sess-turn-hook", super::TurnEndReason::Interrupt);
+        assert_eq!(report.released_held_inputs, 2);
+        assert!(report.handles_closed);
     }
 
     #[test]

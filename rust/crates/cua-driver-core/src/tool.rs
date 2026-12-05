@@ -8390,6 +8390,7 @@ allow:
                     serde_json::json!({
                         "code": "background_unavailable",
                         "effect": "refused",
+                        "recovery_action": "use_different_tool",
                         "suggestion": "Retry this action with delivery_mode:\"foreground\".",
                         "escalation": {
                             "recommended": "foreground",

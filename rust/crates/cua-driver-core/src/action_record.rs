@@ -17,6 +17,148 @@ pub enum ActionEffect {
     Refused,
 }
 
+impl ActionEffect {
+    pub const ALL: &'static [Self] = &[
+        Self::Confirmed,
+        Self::Partial,
+        Self::Unverifiable,
+        Self::SuspectedNoop,
+        Self::Refused,
+    ];
+}
+
+/// Closed 4-class machine-actionable recovery classification for structured
+/// action errors and refusals.
+///
+/// Hard invariant: [`ActionEffect::Partial`] and [`ActionEffect::Unverifiable`]
+/// MUST NEVER map to [`RecoveryAction::Retry`]; callers must inspect or switch
+/// tools (`use_different_tool`) rather than blindly re-issuing an action whose
+/// side effects may already have started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    Retry,
+    AskUser,
+    UseDifferentTool,
+    Stop,
+}
+
+impl RecoveryAction {
+    pub const ALL: &'static [Self] = &[
+        Self::Retry,
+        Self::AskUser,
+        Self::UseDifferentTool,
+        Self::Stop,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::AskUser => "ask_user",
+            Self::UseDifferentTool => "use_different_tool",
+            Self::Stop => "stop",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "retry" => Some(Self::Retry),
+            "ask_user" => Some(Self::AskUser),
+            "use_different_tool" => Some(Self::UseDifferentTool),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// Classify a refusal error code into the closed 4-class [`RecoveryAction`].
+///
+/// Only strictly transient, pre-dispatch contention or timing codes map to
+/// [`RecoveryAction::Retry`]. Consent/permission/prompt codes map to
+/// [`RecoveryAction::AskUser`]. Terminal/revoked/aborted/security-boundary
+/// failures map to [`RecoveryAction::Stop`]. Route/target/delivery mismatches
+/// and unknown non-fatal codes default conservatively to
+/// [`RecoveryAction::UseDifferentTool`].
+pub fn recovery_action_for_refusal_code(code: Option<&str>) -> RecoveryAction {
+    match code.map(str::trim) {
+        Some(
+            "desktop_busy"
+            | "user_interacting"
+            | "foreground_user_active"
+            | "permissions_pending"
+            | "window_moving"
+            | "stale_snapshot"
+            | "capture_expired"
+            | "hit_test_unstable"
+            | "temporary_unavailable"
+            | "session_cleanup_pending",
+        ) => RecoveryAction::Retry,
+        Some(
+            "permission_denied"
+            | "accessibility_denied"
+            | "screen_recording_denied"
+            | "automation_denied"
+            | "security_prompt_protected"
+            | "confirmation_required"
+            | "consent_required"
+            | "approval_required"
+            | "interactive_auth_required"
+            | "requires_user_approval",
+        ) => RecoveryAction::AskUser,
+        Some(
+            "aborted_by_user"
+            | "session_ended"
+            | "session_revoked"
+            | "unauthorized_peer"
+            | "lease_root_unavailable"
+            | "desktop_lease_unavailable"
+            | "capture_masking_unavailable"
+            | "unsupported_platform"
+            | "unrestricted_disabled"
+            | "action_outcome_mismatch"
+            | "typed_output_mismatch",
+        ) => RecoveryAction::Stop,
+        _ => RecoveryAction::UseDifferentTool,
+    }
+}
+
+/// Map an [`ActionEffect`] and optional refusal code to a machine-actionable
+/// [`RecoveryAction`].
+///
+/// Hard invariant: [`ActionEffect::Partial`] and [`ActionEffect::Unverifiable`]
+/// ALWAYS return `Some(RecoveryAction::UseDifferentTool)` and NEVER
+/// [`RecoveryAction::Retry`], regardless of any accompanying error code.
+pub fn recovery_action_for_effect(
+    effect: ActionEffect,
+    refusal_code: Option<&str>,
+) -> Option<RecoveryAction> {
+    match effect {
+        ActionEffect::Confirmed => None,
+        ActionEffect::Partial | ActionEffect::Unverifiable | ActionEffect::SuspectedNoop => {
+            Some(RecoveryAction::UseDifferentTool)
+        }
+        ActionEffect::Refused => Some(recovery_action_for_refusal_code(refusal_code)),
+    }
+}
+
+/// Attach `recovery_action` to a structured JSON error/refusal object when
+/// [`recovery_action_for_effect`] yields a recovery class.
+pub fn attach_recovery_action(
+    structured: &mut serde_json::Value,
+    effect: ActionEffect,
+    refusal_code: Option<&str>,
+) {
+    if let (Some(object), Some(action)) = (
+        structured.as_object_mut(),
+        recovery_action_for_effect(effect, refusal_code),
+    ) {
+        object.insert(
+            "recovery_action".to_owned(),
+            serde_json::Value::String(action.as_str().to_owned()),
+        );
+    }
+}
+
 impl From<ActionEffect> for cua_driver_contract::ActionEffect {
     fn from(effect: ActionEffect) -> Self {
         match effect {
@@ -362,6 +504,15 @@ impl ActionExecutionRecord {
         }
     }
 
+    /// Derive the closed 4-class machine-actionable recovery classification for
+    /// this execution record.
+    pub fn recovery_action(&self) -> Option<RecoveryAction> {
+        recovery_action_for_effect(
+            self.effect,
+            self.refusal.as_ref().map(|refusal| refusal.code.as_str()),
+        )
+    }
+
     pub fn stable_projection(
         &self,
     ) -> Result<ActionOutcomeProjection, ActionRecordValidationError> {
@@ -375,6 +526,7 @@ impl ActionExecutionRecord {
             }),
             evidence: projected_evidence(&self.evidence),
             escalation: self.escalation.clone(),
+            recovery_action: self.recovery_action(),
         })
     }
 
@@ -672,6 +824,7 @@ impl ActionExecutionRecord {
                 "code": refusal.code,
                 "hint": refusal.hint,
             })),
+            "recovery_action": self.recovery_action().map(RecoveryAction::as_str),
         })
     }
 }
@@ -1236,6 +1389,7 @@ pub struct ActionOutcomeProjection {
     pub delivery: Option<ActionDeliveryProjection>,
     pub evidence: Option<Vec<ActionEvidenceProjection>>,
     pub escalation: Option<ActionEscalation>,
+    pub recovery_action: Option<RecoveryAction>,
 }
 
 /// Published delivery accounting; the original request is intentionally absent.
@@ -1272,6 +1426,73 @@ pub enum ActionRecordValidationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhaustive_effect_to_recovery_action_never_maps_partial_or_unverifiable_to_retry() {
+        let codes = [
+            None,
+            Some("desktop_busy"),
+            Some("user_interacting"),
+            Some("foreground_user_active"),
+            Some("permissions_pending"),
+            Some("security_prompt_protected"),
+            Some("confirmation_required"),
+            Some("aborted_by_user"),
+            Some("unauthorized_peer"),
+            Some("lease_root_unavailable"),
+            Some("background_unavailable"),
+            Some("unknown_custom_code"),
+        ];
+
+        for &effect in ActionEffect::ALL {
+            for code in codes {
+                let action = recovery_action_for_effect(effect, code);
+                match effect {
+                    ActionEffect::Confirmed => assert_eq!(action, None),
+                    ActionEffect::Partial | ActionEffect::Unverifiable => {
+                        assert_eq!(
+                            action,
+                            Some(RecoveryAction::UseDifferentTool),
+                            "effect={effect:?} code={code:?} must map to use_different_tool, never retry"
+                        );
+                        assert_ne!(action, Some(RecoveryAction::Retry));
+                    }
+                    ActionEffect::SuspectedNoop => {
+                        assert_eq!(action, Some(RecoveryAction::UseDifferentTool));
+                    }
+                    ActionEffect::Refused => {
+                        let resolved = action.expect("refused effect must yield a recovery_action");
+                        assert!(RecoveryAction::ALL.contains(&resolved));
+                    }
+                }
+            }
+        }
+
+        // Verify all 4 classes are reachable for Refused.
+        assert_eq!(
+            recovery_action_for_effect(ActionEffect::Refused, Some("desktop_busy")),
+            Some(RecoveryAction::Retry)
+        );
+        assert_eq!(
+            recovery_action_for_effect(ActionEffect::Refused, Some("security_prompt_protected")),
+            Some(RecoveryAction::AskUser)
+        );
+        assert_eq!(
+            recovery_action_for_effect(ActionEffect::Refused, Some("background_unavailable")),
+            Some(RecoveryAction::UseDifferentTool)
+        );
+        assert_eq!(
+            recovery_action_for_effect(ActionEffect::Refused, Some("aborted_by_user")),
+            Some(RecoveryAction::Stop)
+        );
+
+        // Verify wire round-trip of all 4 closed values.
+        for &variant in RecoveryAction::ALL {
+            let wire = serde_json::to_value(variant).unwrap();
+            assert_eq!(wire, serde_json::json!(variant.as_str()));
+            assert_eq!(RecoveryAction::from_wire(variant.as_str()), Some(variant));
+        }
+    }
 
     #[test]
     fn opened_surfaces_invalid_record_is_rejected_before_publication() {
