@@ -1455,6 +1455,17 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::ok(json!({}))
                 }
             }
+            "Page.setWebLifecycleState" if is_tab => MockReply::ok(json!({})),
+            "Emulation.setDeviceMetricsOverride" if is_tab => {
+                if let Some(w) = call.params["width"].as_f64() {
+                    st.viewport_css_width = w;
+                }
+                if let Some(h) = call.params["height"].as_f64() {
+                    st.viewport_css_height = h;
+                }
+                MockReply::ok(json!({}))
+            }
+            "Emulation.clearDeviceMetricsOverride" if is_tab => MockReply::ok(json!({})),
             other => MockReply::method_not_found(other),
         }
     })
@@ -7877,4 +7888,51 @@ async fn semantic_diff_validates_args_produces_incremental_diff_and_clears_on_na
     let s3 = structured(&after_nav);
     assert_eq!(s3["snapshot"]["mode"], "full", "{s3}");
     assert_eq!(s3["snapshot"]["fallback_reason"], "no_baseline", "{s3}");
+}
+
+#[tokio::test]
+async fn viewport_lock_stabilizes_only_driver_owned_tabs_and_clears_on_session_end() {
+    // 1. EmbeddedApplication (fixture default) with small 800x600 viewport:
+    //    MUST NOT send Page.setWebLifecycleState or Emulation.setDeviceMetricsOverride.
+    let embedded = fixture().await;
+    let (et, etab) = bind(&embedded).await;
+    let embedded_snap = semantic_snapshot(&embedded, &et, &etab).await;
+    assert_eq!(embedded_snap["snapshot"]["viewport_stabilized"], false);
+    assert!(recorded_calls(&embedded, "Page.setWebLifecycleState").is_empty());
+    assert!(recorded_calls(&embedded, "Emulation.setDeviceMetricsOverride").is_empty());
+    assert!(recorded_calls(&embedded, "Emulation.clearDeviceMetricsOverride").is_empty());
+
+    // 2. DriverOwned tab with small 800x600 viewport (< 960x540 floor):
+    //    MUST wake lifecycle + override to 1440x900, report viewport_stabilized=true,
+    //    and clear override unconditionally on session end.
+    let driver = fixture().await;
+    let (dt, dtab) = bind(&driver).await;
+    driver.engine.store.update_target(SESSION, &dt, |rec| {
+        rec.endpoint_access_class = super::types::EndpointAccessClass::DriverOwned;
+    });
+    let driver_snap = semantic_snapshot(&driver, &dt, &dtab).await;
+    assert_eq!(driver_snap["snapshot"]["viewport_stabilized"], true);
+    let wakes = recorded_calls(&driver, "Page.setWebLifecycleState");
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].1["state"], "active");
+    let overrides = recorded_calls(&driver, "Emulation.setDeviceMetricsOverride");
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].1["width"], 1440);
+    assert_eq!(overrides[0].1["height"], 900);
+    assert_eq!(overrides[0].1["deviceScaleFactor"], 1);
+    assert_eq!(overrides[0].1["mobile"], false);
+
+    // Release session -> clearDeviceMetricsOverride fires unconditionally.
+    driver.engine.viewport_locks.release_session_sync(SESSION);
+    // Give the background cleanup task a moment to complete the loopback CDP call.
+    for _ in 0..20 {
+        if !recorded_calls(&driver, "Emulation.clearDeviceMetricsOverride").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        recorded_calls(&driver, "Emulation.clearDeviceMetricsOverride").len(),
+        1
+    );
 }

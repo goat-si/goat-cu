@@ -69,6 +69,7 @@ use super::types::{
     BindingQuality, BrowserClassification, BrowserEngineFamily, BrowserProcessRole,
     EndpointAccessClass, NativeWindowInfo, OwnedEndpoint, Rect,
 };
+use super::viewport_lock::ViewportLockRegistry;
 
 /// Bounds tolerance (device pixels) for native ↔ CDP window correlation.
 /// Absorbs window-shadow and DIP-rounding differences.
@@ -97,6 +98,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     /// Tabs holding values `browser_fill_secret` delivered.
     pub(crate) secret_fences: super::secret_fence::SecretFences,
+    pub(crate) viewport_locks: ViewportLockRegistry,
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
@@ -570,6 +572,7 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub continuation: Option<String>,
     pub oopif: OopifStatus,
     pub diff: Option<SemanticDiffOutcome>,
+    pub viewport_stabilized: bool,
 }
 
 pub(crate) struct BrowserTabScreenshot {
@@ -864,6 +867,7 @@ impl BrowserEngine {
             approval_broker,
             protected_resource_ownership,
             secret_fences: Default::default(),
+            viewport_locks: ViewportLockRegistry::new(),
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
             session_end_hook: Mutex::new(None),
@@ -876,6 +880,7 @@ impl BrowserEngine {
             register_scoped_fallible_session_end_hook("browser_state", move |session_id| {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
+                    engine.viewport_locks.release_session_sync(session_id);
                     engine.store.remove_session(session_id);
                     engine.cleanup_prepared_session(session_id);
                     let ended = engine.existing_profile_grants.end_session(session_id);
@@ -3024,7 +3029,7 @@ impl BrowserEngine {
         document: &Value,
         tree: Option<&LocalFrameTree>,
         oopif_target_id: Option<&str>,
-    ) -> Result<SemanticDocument, BrowserRefusal> {
+    ) -> Result<(SemanticDocument, Option<(f64, f64)>), BrowserRefusal> {
         let root = document.get("root").cloned().unwrap_or(Value::Null);
         let styles = SEMANTIC_COMPUTED_STYLES
             .iter()
@@ -3046,6 +3051,7 @@ impl BrowserEngine {
         let dom = build_dom_index(&root);
         let layout = build_layout_index(&layout);
         let viewport = parse_viewport(&metrics);
+        let viewport_dims = viewport.dimensions();
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();
         let mut result = SemanticDocument::default();
@@ -3095,7 +3101,7 @@ impl BrowserEngine {
                 result.extend(frame_document);
             }
         }
-        Ok(result)
+        Ok((result, viewport_dims))
     }
 
     async fn semantic_document(
@@ -3256,6 +3262,7 @@ impl BrowserEngine {
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
                 oopif,
                 diff: None,
+                viewport_stabilized: false,
             },
             stored_refs,
         )
@@ -3350,7 +3357,7 @@ impl BrowserEngine {
             let next_offset = page.next_offset;
             let title =
                 sanitize_and_scrub_text(document.document_title().unwrap_or(&tab.title));
-            let (outcome, new_refs) = self.semantic_outcome(
+            let (mut outcome, new_refs) = self.semantic_outcome(
                 snapshot.id,
                 sanitize_url(&snapshot.url),
                 title,
@@ -3360,6 +3367,7 @@ impl BrowserEngine {
                 oopif,
                 start_index,
             );
+            outcome.viewport_stabilized = self.viewport_locks.is_locked(session, &tab.cdp_target_id);
             let next_token = outcome.continuation.clone();
             self.store.update_target(session, target_id, |record| {
                 if let Some(stored) = record
@@ -3422,10 +3430,51 @@ impl BrowserEngine {
             }
         };
         let semantic_root_identity = local_tree.as_ref().map(LocalFrameTree::main_identity);
-        let mut semantic = self
+        let (mut semantic, initial_viewport_dims) = self
             .collect_semantic_session(&conn, &cdp_session, &document, local_tree.as_ref(), None)
             .await?;
         semantic.complete &= document_complete;
+
+        let stabilized_now = if record.endpoint_access_class == EndpointAccessClass::DriverOwned {
+            let initial_not_rendered = !semantic.nodes.iter().any(|node| {
+                matches!(
+                    node.visibility,
+                    BrowserVisibility::InViewport
+                        | BrowserVisibility::NearViewport
+                        | BrowserVisibility::Offscreen
+                )
+            }) && !tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tab_visibility_proven(&conn, &cdp_session),
+            )
+            .await
+            .unwrap_or(false);
+            self.viewport_locks
+                .stabilize_if_driver_owned(
+                    session,
+                    record.endpoint_access_class,
+                    &conn,
+                    &cdp_session,
+                    &tab.cdp_target_id,
+                    initial_viewport_dims.map(|(w, _)| w),
+                    initial_viewport_dims.map(|(_, h)| h),
+                    initial_not_rendered,
+                )
+                .await
+        } else {
+            false
+        };
+        if stabilized_now {
+            if let Ok((refreshed, _)) = self
+                .collect_semantic_session(&conn, &cdp_session, &document, local_tree.as_ref(), None)
+                .await
+            {
+                semantic = refreshed;
+                semantic.complete &= document_complete;
+            }
+        }
+        let viewport_stabilized =
+            stabilized_now || self.viewport_locks.is_locked(session, &tab.cdp_target_id);
         // The stored tab title is the bind-time one. Prefer the document's own
         // title, then the browser's live target title.
         let title = match semantic.document_title() {
@@ -3466,8 +3515,7 @@ impl BrowserEngine {
                             )
                             .await
                         {
-                            Ok(document) => {
-                                let mut document = document;
+                            Ok((mut document, _)) => {
                                 document.complete &= child_complete;
                                 semantic.extend(document);
                                 attached += 1;
@@ -3554,6 +3602,7 @@ impl BrowserEngine {
             oopif,
             0,
         );
+        outcome.viewport_stabilized = viewport_stabilized;
         let listed_for_baseline: Vec<(String, &SemanticNode)> = outcome
             .refs
             .iter()

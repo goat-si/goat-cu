@@ -75,6 +75,12 @@ pub(crate) struct Viewport {
     rect: Option<Rect>,
 }
 
+impl Viewport {
+    pub(crate) fn dimensions(&self) -> Option<(f64, f64)> {
+        self.rect.map(|r| (r.width, r.height))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SemanticNode {
     pub(crate) ax_id: String,
@@ -142,6 +148,8 @@ pub(crate) struct SemanticPage {
     pub(crate) omissions: OmissionCounts,
 }
 
+type FrameKey = (FrameKind, Option<String>, Option<String>);
+
 /// Compact, post-redaction node record stored inside one tab's single
 /// `semantic_v2` baseline for incremental `diff: true` snapshots.
 #[derive(Debug, Clone)]
@@ -149,7 +157,7 @@ pub(crate) struct SemanticBaselineNode {
     pub(crate) external_ref: String,
     pub(crate) backend_node_id: Option<i64>,
     pub(crate) frame_kind: FrameKind,
-    pub(crate) frame_key: (FrameKind, Option<String>, Option<String>),
+    pub(crate) frame_key: FrameKey,
     pub(crate) role: String,
     pub(crate) name: Option<String>,
     pub(crate) value: Option<String>,
@@ -236,8 +244,7 @@ pub(crate) fn build_semantic_baseline(
     scope: Option<SemanticScope>,
     listed: &[(String, &SemanticNode)],
 ) -> SemanticBaseline {
-    let mut sig_counts: HashMap<((FrameKind, Option<String>, Option<String>), String, String), usize> =
-        HashMap::new();
+    let mut sig_counts: HashMap<(FrameKey, String, String), usize> = HashMap::new();
     let mut nodes = Vec::with_capacity(listed.len());
     for (external_ref, node) in listed {
         let frame_key = (
@@ -396,8 +403,7 @@ pub(crate) fn compute_semantic_diff(
         };
     }
 
-    let mut prev_by_backend: HashMap<(i64, (FrameKind, Option<String>, Option<String>)), usize> =
-        HashMap::new();
+    let mut prev_by_backend: HashMap<(i64, FrameKey), usize> = HashMap::new();
     for (idx, node) in prev.nodes.iter().enumerate() {
         if let Some(backend) = node.backend_node_id {
             prev_by_backend
@@ -422,10 +428,7 @@ pub(crate) fn compute_semantic_diff(
     }
 
     // Pass 2: deterministic signature `(frame_key, role, normalized_name, nth_same_signature)`.
-    let mut prev_by_sig: HashMap<
-        ((FrameKind, Option<String>, Option<String>), String, String, usize),
-        usize,
-    > = HashMap::new();
+    let mut prev_by_sig: HashMap<(FrameKey, String, String, usize), usize> = HashMap::new();
     for (idx, node) in prev.nodes.iter().enumerate() {
         if !prev_matched[idx] {
             let key = (

@@ -62,6 +62,74 @@ impl Drop for PendingSocketProbe {
     }
 }
 
+#[derive(Debug)]
+struct ColdBootConsentRevoked(BrowserRefusal);
+
+impl std::fmt::Display for ColdBootConsentRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for ColdBootConsentRevoked {}
+
+const MAX_EARLY_DENIAL_RETRIES: usize = 5;
+const EARLY_DENIAL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const EARLY_DENIAL_WINDOW: Duration = Duration::from_secs(3);
+
+fn is_http_403_handshake_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+        {
+            if response.status().as_u16() == 403 {
+                return true;
+            }
+        }
+        let msg = cause.to_string();
+        if msg.contains("403 Forbidden")
+            || msg.contains("HTTP error: 403")
+            || msg.contains("status 403")
+            || msg.contains("status code 403")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Retries cold-boot HTTP `403` handshakes up to [`MAX_EARLY_DENIAL_RETRIES`]
+/// times (at [`EARLY_DENIAL_RETRY_INTERVAL`]) **only** while total elapsed time
+/// is strictly below [`EARLY_DENIAL_WINDOW`] (`3 s`). Any `403` arriving at
+/// `>= 3 s` is treated as a real user decline and aborts immediately with
+/// [`BrowserRefusalCode::BrowserConsentRevoked`].
+async fn claim_with_cold_boot_403_retry<T, Dial, DialFut>(
+    mut dial: Dial,
+) -> Result<anyhow::Result<T>, BrowserRefusal>
+where
+    Dial: FnMut() -> DialFut,
+    DialFut: Future<Output = anyhow::Result<T>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut early_retries = 0usize;
+    loop {
+        match dial().await {
+            Ok(value) => return Ok(Ok(value)),
+            Err(error) if is_http_403_handshake_error(&error) => {
+                if started.elapsed() >= EARLY_DENIAL_WINDOW {
+                    return Err(declined_consent_refusal(&error, None));
+                }
+                if early_retries >= MAX_EARLY_DENIAL_RETRIES {
+                    return Ok(Err(error));
+                }
+                early_retries += 1;
+                tokio::time::sleep(EARLY_DENIAL_RETRY_INTERVAL).await;
+            }
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+}
+
 async fn claim_responsive_existing_profile_socket(
     pool: &super::cdp_ws::CdpPool,
     ws_url: &str,
@@ -1068,7 +1136,9 @@ fn isolated_browser_command(executable: &str, profile: &Path, managed_extensions
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--disable-default-apps");
+        .arg("--disable-default-apps")
+        .arg("--disable-session-crashed-bubble")
+        .arg("--disable-blink-features=AutomationControlled");
     if !managed_extensions {
         command.args(EXTENSION_AND_BACKGROUND_SWITCHES);
     }
@@ -2135,11 +2205,20 @@ impl BrowserEngine {
             PERSON_CONSENT_BOUND
         };
         let (claimed, displayed_consent_prompt) = match claim_with_delayed_consent(
-            claim_responsive_existing_profile_socket(
-                &self.pool,
-                &endpoint.ws_url,
-                grant.generation,
-            ),
+            async {
+                match claim_with_cold_boot_403_retry(|| {
+                    claim_responsive_existing_profile_socket(
+                        &self.pool,
+                        &endpoint.ws_url,
+                        grant.generation,
+                    )
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(refusal) => Err(anyhow::Error::new(ColdBootConsentRevoked(refusal))),
+                }
+            },
             |action| {
                 self.platform
                     .handle_existing_profile_consent(BrowserConsentRequest {
@@ -2153,6 +2232,23 @@ impl BrowserEngine {
         )
         .await
         {
+            Ok((Err(error), _)) if error.downcast_ref::<ColdBootConsentRevoked>().is_some() => {
+                let refusal = error
+                    .downcast::<ColdBootConsentRevoked>()
+                    .expect("checked above")
+                    .0;
+                let error = self
+                    .close_abandoned_consent_prompt(pid, window_id, refusal)
+                    .await;
+                self.revoke_existing_profile_grant(
+                    &request.session,
+                    request.transport_session.as_deref(),
+                    pid,
+                )
+                .await;
+                let error = with_setup_side_effects(error, &setup);
+                return Err(rollback_pending_setup(pending_setup, error).await);
+            }
             Ok(result) => result,
             Err(error) => {
                 // The helper owns and cancels the connection future before it
@@ -3162,6 +3258,8 @@ mod tests {
             "--disable-component-update",
             "--disable-default-apps",
             "--disable-extensions",
+            "--disable-session-crashed-bubble",
+            "--disable-blink-features=AutomationControlled",
             "about:blank",
         ] {
             assert!(args.iter().any(|arg| arg == required), "missing {required}");
@@ -3485,5 +3583,46 @@ mod tests {
             "ok\n"
         );
         assert!(!outside.path().join("planted").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_boot_403_retries_within_three_seconds_and_succeeds() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let outcome = claim_with_cold_boot_403_retry(move || {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n < 3 {
+                    Err::<u8, _>(anyhow::anyhow!("HTTP error: 403 Forbidden"))
+                } else {
+                    Ok(42_u8)
+                }
+            }
+        })
+        .await
+        .expect("cold-boot 403 within 3s must not abort with consent revoked");
+        assert_eq!(outcome.unwrap(), 42);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_403_at_or_after_three_seconds_aborts_immediately_as_consent_revoked() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let err = claim_with_cold_boot_403_retry(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Err::<u8, _>(anyhow::anyhow!("HTTP error: 403 Forbidden"))
+            }
+        })
+        .await
+        .expect_err("403 at >= 3s must immediately abort with BrowserConsentRevoked");
+        assert_eq!(err.code, BrowserRefusalCode::BrowserConsentRevoked);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must not retry a 403 that arrived at >= 3s"
+        );
     }
 }
