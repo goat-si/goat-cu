@@ -1853,6 +1853,10 @@ fn tree_output_fields(
         }
         tree.walk.apply_with_owner_mapping(&mut structured, &owners);
         apply_offscreen_rows(&mut structured, &tree.offscreen_rows);
+        let redaction = summarize_tree_redactions(&tree.nodes);
+        if !redaction.is_empty() {
+            structured["redaction"] = serde_json::json!(redaction);
+        }
     } else {
         structured["observation_complete"] = serde_json::json!(false);
         structured["observation_incomplete_reasons"] = serde_json::json!([
@@ -1864,6 +1868,39 @@ fn tree_output_fields(
             serde_json::json!(cua_driver_core::element_token::format_snapshot_id(sid));
     }
     structured
+}
+
+/// Collect a deduplicated, value-free [`RedactionSummary`] across redacted
+/// nodes in a macOS AX walk. Never inspects or retains raw secret text.
+fn summarize_tree_redactions(
+    nodes: &[crate::ax::tree::AXNode],
+) -> cua_driver_core::snapshot_compaction::RedactionSummary {
+    use cua_driver_core::snapshot_compaction::{
+        classify_secure_field_rule, FieldSecurityMeta, RedactionSummary, REDACTED_VALUE,
+        REDACTION_RULE_SECURE_FIELD,
+    };
+
+    let mut summary = RedactionSummary::default();
+    for node in nodes {
+        let was_redacted = node.value.as_deref() == Some(REDACTED_VALUE)
+            || node.value_state.as_deref() == Some(REDACTED_VALUE);
+        if !was_redacted {
+            continue;
+        }
+        let meta = FieldSecurityMeta {
+            role: &node.role,
+            subrole: node.subrole.as_deref(),
+            title: node.title.as_deref(),
+            description: node.description.as_deref(),
+            placeholder: node.placeholder.as_deref(),
+            identifier: node.identifier.as_deref(),
+            help: node.help.as_deref(),
+            is_password_flag: false,
+        };
+        let rule = classify_secure_field_rule(&meta).unwrap_or(REDACTION_RULE_SECURE_FIELD);
+        summary.record(rule);
+    }
+    summary
 }
 
 /// A read that left offscreen list rows unwalked says so: `partial_walk`, and
@@ -4379,6 +4416,142 @@ mod canonical_output_tests {
         assert_eq!(
             second["elements"][0]["states"],
             serde_json::json!(["disabled"])
+        );
+    }
+
+    #[test]
+    fn get_window_state_emits_value_free_redaction_summary_only_when_redacted() {
+        fn make_node(
+            role: &str,
+            subrole: Option<&str>,
+            title: Option<&str>,
+            value: Option<&str>,
+        ) -> crate::ax::tree::AXNode {
+            crate::ax::tree::AXNode {
+                owned_row_label: None,
+                canonical: Default::default(),
+                element_index: Some(0),
+                role: role.into(),
+                title: title.map(str::to_owned),
+                value: value.map(str::to_owned),
+                description: None,
+                placeholder: None,
+                subrole: subrole.map(str::to_owned),
+                identifier: None,
+                help: None,
+                actions: vec![],
+                custom_actions: vec![],
+                element_ptr: 0,
+                depth: 0,
+                parent_element_index: None,
+                frame: None,
+                value_state: value.map(str::to_owned),
+                value_description: None,
+                min_value: None,
+                max_value: None,
+                enabled: Some(true),
+                selected: None,
+                url: None,
+                in_web_content: false,
+            }
+        }
+
+        // Plain tree: no redacted fields -> `redaction` key omitted.
+        let plain_tree = crate::ax::tree::TreeWalkResult {
+            tree_markdown: "- [0] AXTextField \"Search\" = \"hello\"\n".into(),
+            nodes: vec![make_node("AXTextField", None, Some("Search"), Some("hello"))],
+            truncated: false,
+            nodes_skipped: false,
+            depth_truncated: false,
+            walk: cua_driver_core::walk_budget::WalkBudget::new(1000, 100).outcome(),
+            window_scope: Some(crate::ax::window_scope::WindowScope::Matched),
+            ax_enumeration: None,
+            offscreen_rows: vec![],
+        };
+        let plain_out = tree_output_fields(
+            10,
+            100,
+            1,
+            1,
+            true,
+            plain_tree.tree_markdown.clone(),
+            vec![],
+            false,
+            Some(&plain_tree),
+            None,
+            100,
+            None,
+        );
+        assert!(plain_out.get("redaction").is_none());
+
+        // Redacted tree: deduplicated value-free summary emitted and contract-valid.
+        let secret_sentinel = "NEVER_LEAK_SECRET_TOKEN_994411";
+        let redacted_tree = crate::ax::tree::TreeWalkResult {
+            tree_markdown: "- [0] AXTextField = \"[redacted]\"\n".into(),
+            nodes: vec![
+                make_node(
+                    "AXTextField",
+                    Some("AXSecureTextField"),
+                    Some("Password"),
+                    Some("[redacted]"),
+                ),
+                make_node(
+                    "AXTextField",
+                    Some("AXSecureTextField"),
+                    Some("Confirm Password"),
+                    Some("[redacted]"),
+                ),
+                make_node(
+                    "AXTextField",
+                    None,
+                    Some("One-time code"),
+                    Some("[redacted]"),
+                ),
+            ],
+            truncated: false,
+            nodes_skipped: false,
+            depth_truncated: false,
+            walk: cua_driver_core::walk_budget::WalkBudget::new(1000, 100).outcome(),
+            window_scope: Some(crate::ax::window_scope::WindowScope::Matched),
+            ax_enumeration: None,
+            offscreen_rows: vec![],
+        };
+        let redacted_elements: Vec<Value> = redacted_tree
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut node = n.clone();
+                node.element_index = Some(i);
+                element_entry(&node, None, None)
+            })
+            .collect();
+        let redacted_out = tree_output_fields(
+            10,
+            100,
+            3,
+            3,
+            true,
+            redacted_tree.tree_markdown.clone(),
+            redacted_elements,
+            false,
+            Some(&redacted_tree),
+            None,
+            100,
+            None,
+        );
+        assert_eq!(
+            redacted_out["redaction"],
+            serde_json::json!({
+                "redacted_count": 3,
+                "rules": ["otp_code", "secure_field"]
+            })
+        );
+        let serialized = serde_json::to_string(&redacted_out).unwrap();
+        assert!(!serialized.contains(secret_sentinel));
+        assert!(
+            cua_driver_contract::validate_success_output("get_window_state", redacted_out).unwrap(),
+            "get_window_state output with additive redaction summary must satisfy contract schema"
         );
     }
 }

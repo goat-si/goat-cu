@@ -407,7 +407,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file: "tools/get_desktop_state.rs",
         item: "GetDesktopStateTool::invoke",
         primitive: "tokio::task::spawn_blocking",
-        fingerprint: 18270366829925170545,
+        fingerprint: 7243754970674474306,
         occurrence: 1,
         category: Category::Read,
         reason: "desktop capture",
