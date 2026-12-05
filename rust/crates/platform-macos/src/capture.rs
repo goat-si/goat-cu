@@ -65,7 +65,7 @@ use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1581,8 +1581,7 @@ fn screencapture_disabled() -> bool {
 
 /// Set once for the life of a runtime a host app owns without `--embedded`:
 /// the SDK's private worker, whose cleared environment has no embedded marker.
-static HOST_OWNED_RUNTIME: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static HOST_OWNED_RUNTIME: AtomicBool = AtomicBool::new(false);
 
 /// Gives this process the embedded default for `screencapture` (off unless the
 /// host sets `CUA_DRIVER_DISABLE_SCREENCAPTURE=0`), without the rest of
@@ -1605,7 +1604,6 @@ fn screencapture_command(disabled: bool) -> anyhow::Result<Command> {
     }
     Ok(Command::new(SCREENCAPTURE))
 }
-
 /// Capture a window by its `window_id` (CGWindowID).
 /// Returns (base64-encoded PNG, width, height) or an error.
 pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
@@ -1778,6 +1776,7 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 )> {
     use cursor_overlay::capture_exclusion::capture_excluding_overlays;
     refuse_without_direct_capture_consent()?;
+    crate::display_awake::wake_for_capture()?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let mut policy = DisplayMaskPolicy::default_security();
         if let Some(&overlay_window_id) = overlay {
@@ -2011,6 +2010,9 @@ pub fn capture_probe_frame() -> bool {
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
+    if crate::display_awake::wake_for_capture().is_err() {
+        return false;
+    }
     let Ok(content) = SCShareableContent::get() else {
         return false;
     };

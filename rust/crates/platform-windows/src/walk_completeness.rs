@@ -113,6 +113,8 @@ pub(crate) struct WalkState<'a> {
     #[cfg(target_os = "windows")]
     pub(crate) not_supported: Option<windows::core::IUnknown>,
 }
+pub const DEFAULT_MAX_DEPTH: usize = 25;
+
 impl<'a> WalkState<'a> {
     pub(crate) fn new(budget: &'a mut WalkBudget, max_depth: usize) -> Self {
         Self {
@@ -127,8 +129,14 @@ impl<'a> WalkState<'a> {
     /// Admit one node to the walk. Reaching a bound exactly is not itself
     /// truncation; completeness changes only when a node beyond that bound is
     /// actually encountered and skipped.
-    pub(crate) fn enter(&mut self, depth: usize) -> bool {
-        if depth > self.max_depth {
+    ///
+    /// `max_depth` bounds `logical_depth`, which anonymous wrappers do not
+    /// spend (see [`crate::uia::child_depths`]); the raw `depth` stays bounded
+    /// by the platform cap, or by `max_depth` when the caller asked for more.
+    pub(crate) fn enter(&mut self, depth: usize, logical_depth: usize) -> bool {
+        if logical_depth > self.max_depth
+            || depth > self.max_depth.max(DEFAULT_MAX_DEPTH)
+        {
             self.mark(Omission::DepthLimit);
             return false;
         }

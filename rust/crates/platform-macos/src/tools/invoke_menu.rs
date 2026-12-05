@@ -583,6 +583,8 @@ enum BackgroundPressError {
 #[derive(Debug, Clone, Copy)]
 struct PressedItem {
     is_save: bool,
+    /// The item was pressed from its opened menu, not resolved without one.
+    opened_menus: bool,
 }
 
 /// Whether a menu item's key equivalent is plain Command-S, the Save
@@ -662,7 +664,10 @@ fn dispatch_final_item(
 ) -> Result<PressedItem, BackgroundPressError> {
     let error = perform();
     if error == kAXErrorSuccess {
-        Ok(PressedItem { is_save })
+        Ok(PressedItem {
+            is_save,
+            opened_menus: false,
+        })
     } else {
         Err(BackgroundPressError::SentWithError(format!(
             "the native action for the final menu item returned AX error {error}"
@@ -878,6 +883,7 @@ fn unbound_menu_window(
     if let Some(structured) = result.structured_content.as_mut() {
         structured["hint"] = serde_json::Value::String(UNBOUND_MENU_HINT.to_owned());
     }
+    add_key_window(&mut result, focused.filter(|_| focused == main));
     result
 }
 
@@ -886,6 +892,30 @@ const UNBOUND_MENU_HINT: &str = "The app runs its menu commands against its key 
     could have gone to another of its windows. Act on the window's own control instead, by its \
     element_token from get_window_state (its close button, a toolbar button). If the user allows \
     taking the screen, call bring_to_front for this window first, then invoke_menu.";
+
+/// Name the app's key window in a `window_not_key` refusal. An app-wide
+/// command (View, Window, Help) runs the same from any of the app's windows,
+/// so binding the call to this window works in the background; foreground is
+/// only needed for a command about the requested window's own document.
+fn add_key_window(result: &mut ToolResult, key: Option<u32>) {
+    let Some(key) = key else {
+        return;
+    };
+    let Some(data) = result.structured_content.as_mut() else {
+        return;
+    };
+    if data["code"] != super::WINDOW_NOT_KEY || data["window_id"] == key {
+        return;
+    }
+    data["key_window_id"] = serde_json::json!(key);
+    result
+        .content
+        .push(cua_driver_core::protocol::Content::text(format!(
+            "The app's key window is {key}. For an app-wide command, retry in the background with \
+         window_id {key}; use delivery_mode:\"foreground\" only for a command about the \
+         requested window's own document."
+        )));
+}
 
 /// What one background press did: its result, what menu validation posted,
 /// the key hold still to hand back, and a failed hold's side effects.
@@ -1130,6 +1160,12 @@ impl MenuRequest {
 /// instead (TextEdit disables Save while it is behind the user's window).
 /// A Save is verified on disk. Anything else that is disabled is refused
 /// with `background_unavailable`.
+///
+/// `make_key`: first make `window_id` the app's key window inside the app
+/// (no activation, no raise), as `hotkey` does (CUA-1767), and leave it key,
+/// as a click on it would. Done in the admitted worker, under the pid's
+/// mutation lease, and skipped when the app has come to the front since the
+/// route was chosen or the window already is the menu context.
 pub(super) async fn run_in_background(
     pid: i32,
     window_id: u32,
@@ -1202,7 +1238,7 @@ pub(super) async fn run_in_background_with_lease(
         entry.records_posted > 0 || entry.records_uncertain || entry.ax_write
     }) || validation.is_some_and(RouteValidation::posted_anything);
     let mut result = match outcome {
-        Ok(Ok(PressedItem { is_save: true })) if document.is_some() => {
+        Ok(Ok(PressedItem { is_save: true, .. })) if document.is_some() => {
             let file = document.clone().expect("checked");
             let written = latency::spawn_action_blocking(move || {
                 crate::apple_events::wait_for_new_mtime(&file, before, Duration::from_secs(2))
@@ -1236,14 +1272,20 @@ pub(super) async fn run_in_background_with_lease(
                 )
             }
         }
-        Ok(Ok(_)) => background_success(
+        Ok(Ok(PressedItem { opened_menus, .. })) => background_success(
             format!(
                 "{preface}Invoked {} through accessibility without activating the app; verify the command's semantic effect from fresh state.",
                 path.join(" > ")
             ),
             ActionEffect::Unverifiable,
             ActionTransport::MacosAxAction,
-            "Every menu hop resolved uniquely without opening it and AX accepted the final action",
+            if opened_menus {
+                "The menu levels above the item were opened so AppKit re-validated it, and AX \
+                 accepted the final action"
+            } else {
+                "Every menu hop resolved uniquely without opening it and AX accepted the final \
+                 action"
+            },
         ),
         Ok(Err(BackgroundPressError::Disabled {
             is_save: true,
@@ -1584,6 +1626,32 @@ fn menu_validation_failure(
         }))
 }
 
+/// Mark `result` of a call whose opened menu could not be confirmed closed,
+/// whatever it reports otherwise: the menu may still take the next input.
+#[cfg(test)]
+fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
+    let warning = format!(
+        "The {top} menu this call opened may still be open: press escape on the window before \
+         other input."
+    );
+    match result.content.first_mut() {
+        Some(cua_driver_core::protocol::Content::Text { text, .. }) => {
+            *text = format!("{warning} {text}");
+        }
+        _ => result
+            .content
+            .insert(0, cua_driver_core::protocol::Content::text(warning)),
+    }
+    if result.action_record.is_none() {
+        let data = result
+            .structured_content
+            .get_or_insert_with(|| serde_json::json!({}));
+        if data.is_object() {
+            data["menu_may_be_open"] = serde_json::json!(true);
+        }
+    }
+}
+
 /// The command was, or may have been, sent and its outcome is not known.
 /// Retrying could run it twice, so the result says to read fresh state
 /// first.
@@ -1720,14 +1788,17 @@ impl Tool for InvokeMenuTool {
         // A background target: invoke the item without activating the app or
         // raising its window. When macOS keeps the item unavailable to a
         // background app, refuse and say so instead of activating it.
-        let route = latency::spawn_action_blocking(move || {
-            menu_route(
-                live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid),
+        let (_app_in_front, route) = latency::spawn_action_blocking(move || {
+            let app_in_front =
+                live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid);
+            let route = menu_route(
+                app_in_front,
                 crate::windows::window_on_current_space_by_id(window_id),
-            )
+            );
+            (app_in_front, route)
         })
         .await
-        .unwrap_or(MenuRoute::Background);
+        .unwrap_or((false, MenuRoute::Background));
         if route == MenuRoute::Background {
             return run_in_background(pid, window_id, path, MenuRequest::Path, KeyOwner::Direct)
                 .await;
@@ -2289,6 +2360,77 @@ mod tests {
         );
         assert!(hint.contains("element_token"), "{hint}");
         assert!(hint.contains("bring_to_front"), "{hint}");
+        // Focused and main disagree: no single key window to name.
+        assert!(data.get("key_window_id").is_none());
+    }
+
+    #[test]
+    fn unbound_menu_names_the_key_window_for_a_background_retry() {
+        let result = unbound_menu_window(42, 7, Some(8), Some(8), false);
+        let data = result.structured_content.as_ref().unwrap();
+        assert_eq!(data["code"], "window_not_key");
+        assert_eq!(data["key_window_id"], 8);
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|content| serde_json::to_value(content).ok())
+            .filter_map(|value| value["text"].as_str().map(str::to_owned))
+            .collect();
+        assert!(text.contains("retry in the background with window_id 8"));
+    }
+
+    #[test]
+    fn a_menu_left_open_is_flagged_on_every_result() {
+        let leads_with_warning = |result: &ToolResult, rest: &str| {
+            let first = serde_json::to_value(&result.content[0]).unwrap();
+            let text = first["text"].as_str().unwrap();
+            assert!(text.starts_with("The Window menu this call opened may still be open"));
+            assert!(text.contains(rest), "{text}");
+        };
+        for mut result in [
+            background_unavailable("invoke_menu: path segment 2 is disabled".into(), false),
+            refusal("invoke_menu: failed".into()),
+        ] {
+            warn_menu_may_be_open(&mut result, "Window");
+            assert_eq!(
+                result.structured_content.as_ref().unwrap()["menu_may_be_open"],
+                true
+            );
+            leads_with_warning(&result, "invoke_menu:");
+        }
+        // A success: the public result is rebuilt from the action record and
+        // carries only the first text block, so the outcome and the warning
+        // share it.
+        let mut saved = background_success(
+            "Saved the document.".into(),
+            ActionEffect::Confirmed,
+            ActionTransport::MacosAppleEvent,
+            "The app's scripting interface reported the document saved",
+        );
+        warn_menu_may_be_open(&mut saved, "Window");
+        assert_eq!(saved.content.len(), 1);
+        leads_with_warning(&saved, "Saved the document.");
+    }
+
+    #[test]
+    fn a_key_window_is_named_only_on_window_not_key_for_another_window() {
+        // The requested window is the focused one but was not confirmed key:
+        // retrying with the same id would not help.
+        let result = unbound_menu_window(42, 8, Some(8), Some(8), false);
+        assert!(result
+            .structured_content
+            .unwrap()
+            .get("key_window_id")
+            .is_none());
+        // Another refusal code gets no retry advice.
+        let mut other = refusal("invoke_menu: unrelated".into());
+        add_key_window(&mut other, Some(8));
+        assert!(other
+            .structured_content
+            .unwrap()
+            .get("key_window_id")
+            .is_none());
+        assert_eq!(other.content.len(), 1);
     }
 
     /// Issue #4635: an off-Space window whose sibling holds the menu context
@@ -2479,7 +2621,7 @@ mod tests {
         assert!(error.contains("-25204"), "{error}");
         assert!(matches!(
             dispatch_final_item(|| kAXErrorSuccess, true),
-            Ok(PressedItem { is_save: true })
+            Ok(PressedItem { is_save: true, .. })
         ));
 
         let path = vec!["Edit".to_owned(), "Select All".to_owned()];

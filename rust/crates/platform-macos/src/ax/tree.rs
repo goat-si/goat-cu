@@ -1496,6 +1496,13 @@ where
             }
         }
 
+        // A query read spends `max_elements` on matching rows only, so a
+        // match past a long run of other rows is still reached within
+        // `timeout_ms` (#6270).
+        if let Some(q) = query {
+            budget.count_matches(q);
+        }
+
         let top_count = walk_these.len();
         let shares = SiblingShares::reserve(&mut budget, false, top_count);
         for (position, child) in walk_these.into_iter().enumerate() {
@@ -3433,6 +3440,7 @@ fn walk_element<S: AxTreeSource>(
     } else {
         format_node_line(&node)
     };
+    observe_surviving_row(budget, lines, depth, &line);
     lines.push((depth, line));
     nodes.push(node);
     if collapse_here {
@@ -4662,6 +4670,52 @@ fn prune_echo_text_rows(
     });
 }
 
+fn quoted_text_contains(line: &str, text: &str) -> bool {
+    line.split('"')
+        .skip(1)
+        .step_by(2)
+        .any(|quoted| quoted.contains(text))
+}
+
+/// Whether `line`, about to follow `before`, is a bare static-text row whose
+/// text its indexed parent row already shows. [`prune_echo_text_rows`] drops
+/// such a row when it turns out to be a leaf.
+fn echoes_its_parent(before: &[(usize, String)], depth: usize, line: &str) -> bool {
+    let Some(text) = echo_text_of(line) else {
+        return false;
+    };
+    if depth == 0 {
+        return false;
+    }
+    before
+        .iter()
+        .rev()
+        .find(|(d, _)| *d + 1 == depth)
+        .is_some_and(|(_, parent_line)| {
+            parent_line.starts_with("- [") && quoted_text_contains(parent_line, text)
+        })
+}
+
+/// Report `line`, about to be pushed after `lines`, to a query budget the
+/// way the tree will show it: an echo row counts only once a child below it
+/// shows [`prune_echo_text_rows`] will keep it, so a pruned duplicate never
+/// spends one of `max_elements` (#6270).
+fn observe_surviving_row(
+    budget: &mut WalkBudget,
+    lines: &[(usize, String)],
+    depth: usize,
+    line: &str,
+) {
+    if let Some(((previous_depth, previous), before)) = lines.split_last() {
+        if depth > *previous_depth && echoes_its_parent(before, *previous_depth, previous) {
+            budget.observe_row(previous);
+        }
+    }
+    if !echoes_its_parent(lines, depth, line) {
+        budget.observe_row(line);
+    }
+}
+
 /// The text of a bare static-text row: `- [N] AXStaticText = "text"` with
 /// nothing else on the row.
 fn echo_text_of(line: &str) -> Option<&str> {
@@ -5319,8 +5373,10 @@ mod tests {
 mod lean_row_tests {
     use super::{
         align_line_nodes, echo_text_of, filter_tree_with_original_text, format_node_line,
-        prune_echo_text_rows, role_only_node, AXNode, COLLAPSED_MENU_NOTE, MAX_NODE_LINE_BYTES,
+        observe_surviving_row, prune_echo_text_rows, role_only_node, AXNode, COLLAPSED_MENU_NOTE,
+        MAX_NODE_LINE_BYTES,
     };
+    use cua_driver_core::walk_budget::WalkBudget;
 
     fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
         lines.iter().map(|(d, l)| (*d, l.to_string())).collect()
@@ -5355,6 +5411,79 @@ mod lean_row_tests {
             .collect()
     }
 
+    /// A query budget counts the rows pruning keeps: an echo of a matching
+    /// button does not spend a slot, so a later match still fits (#6270).
+    #[test]
+    fn a_query_budget_counts_only_rows_that_survive_pruning() {
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        let mut push = |budget: &mut WalkBudget, depth: usize, line: &str| {
+            assert!(budget.admit(), "{line}");
+            observe_surviving_row(budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        };
+        push(&mut budget, 0, "- AXWindow \"Doc\"");
+        push(
+            &mut budget,
+            1,
+            "- [0] AXButton \"Save\" [actions=[AXPress]]",
+        );
+        push(&mut budget, 2, "- AXStaticText = \"Save\"");
+        push(
+            &mut budget,
+            1,
+            "- [1] AXButton \"Save As\" [actions=[AXPress]]",
+        );
+        assert!(!budget.admit(), "two surviving matches spend the budget");
+        let nodes = vec![
+            node("AXWindow", None, Some("Doc"), None, &[]),
+            node("AXButton", Some(0), Some("Save"), None, &["AXPress"]),
+            node("AXStaticText", None, None, Some("Save"), &[]),
+            node("AXButton", Some(1), Some("Save As"), None, &["AXPress"]),
+        ];
+        prune(&mut lines, &nodes);
+        assert_eq!(lines.len(), 3);
+
+        // An echo row that has a child is kept, and counts once it does.
+        let mut budget = WalkBudget::new(60_000, 2);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+        ] {
+            assert!(budget.admit());
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        assert!(budget.admit(), "the leaf echo has not counted");
+        observe_surviving_row(&mut budget, &lines, 2, "- AXImage");
+        assert!(!budget.admit(), "its child made it count");
+
+        // A matching child confirms its echo parent at the same admission,
+        // so the walk ends one match over; the capped filter cuts it.
+        let mut budget = WalkBudget::new(60_000, 1);
+        budget.count_matches("Save");
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        for (depth, line) in [
+            (0, "- [0] AXButton \"Save\" [actions=[AXPress]]"),
+            (1, "- AXStaticText = \"Save\""),
+            (2, "- AXStaticText = \"Save draft\""),
+        ] {
+            observe_surviving_row(&mut budget, &lines, depth, line);
+            lines.push((depth, line.to_owned()));
+        }
+        let nodes = vec![
+            node("AXButton", Some(0), Some("Save"), None, &["AXPress"]),
+            node("AXStaticText", None, None, Some("Save"), &[]),
+            node("AXStaticText", None, None, Some("Save draft"), &[]),
+        ];
+        prune(&mut lines, &nodes);
+        let tree = budget.filter_query_rows(&lines, "Save");
+        assert_eq!(tree.lines().count(), 1, "{tree}");
+        assert!(budget.outcome().truncated());
+    }
     #[test]
     fn wave_400b_echo_text_rows_with_only_partial_parent_matches_are_kept() {
         let mut lines = rows(&[

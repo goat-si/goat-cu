@@ -24,6 +24,7 @@ mod session;
 mod verification;
 mod visual;
 mod vocabulary;
+pub mod window_id;
 mod windows;
 pub use vocabulary::{Role, State};
 pub mod witness;
@@ -66,14 +67,14 @@ pub use inputs::{
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, derive_error_disposition,
-    is_refusal_envelope, refusal_envelope_schema, validate_opened_surfaces, ActionDelivery,
-    ActionDeliveryMode, ActionEffect, ActionError, ActionEscalation, ActionEscalationReason,
-    ActionEscalationTarget, ActionEvidence, ActionEvidenceKind, ActionFocusRestoration,
-    ActionFocusRestorationReason, ActionFocusRestorationStatus, ActionNextCall, ActionResult,
-    ActionResultValidationError, ActionRoute, AgentOverlayCapture, AgentOverlayCaptureStatus,
-    ClipboardReadOutput, ClipboardWriteOutput, CursorBadgeOutput, CursorMotionOutput,
-    CursorPointOutput, CursorPositionOutput, CursorThemeOutput, CursorVisualOutput,
-    DesktopStateOutput, EffectiveScope, EndSessionOutput, ErrorDisposition,
+    is_refusal_envelope, refusal_envelope_schema, validate_opened_surfaces, ActionCommit,
+    ActionDelivery, ActionDeliveryMode, ActionEffect, ActionError, ActionEscalation,
+    ActionEscalationReason, ActionEscalationTarget, ActionEvidence, ActionEvidenceKind,
+    ActionFocusRestoration, ActionFocusRestorationReason, ActionFocusRestorationStatus,
+    ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute, AgentOverlayCapture,
+    AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput, CursorBadgeOutput,
+    CursorMotionOutput, CursorPointOutput, CursorPositionOutput, CursorThemeOutput,
+    CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput, ErrorDisposition,
     GetAgentCursorStateOutput, InputDelivery, ListSessionsOutput, OpenedSurface,
     OpenedSurfaceBounds, OpenedSurfaceKind, OpenedSurfaceTarget, OpenedSurfacesStatus, RetrySafety,
     ScreenSizeOutput, SessionClientKindOutput,

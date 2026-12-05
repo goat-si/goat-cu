@@ -69,7 +69,7 @@ where
 }
 
 pub(super) async fn post_return(
-    lease: super::BackgroundMutationLease,
+    lease: std::sync::Arc<super::BackgroundMutationLease>,
     window_id: u32,
     element: crate::ax::snapshot::RetainedElement,
     key: &'static str,
@@ -82,7 +82,7 @@ pub(super) async fn post_return(
 }
 
 async fn post_return_inner(
-    lease: super::BackgroundMutationLease,
+    lease: std::sync::Arc<super::BackgroundMutationLease>,
     window_id: u32,
     element: crate::ax::snapshot::RetainedElement,
     key: &'static str,

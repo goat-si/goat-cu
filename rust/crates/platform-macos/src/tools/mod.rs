@@ -869,18 +869,35 @@ impl BackgroundMutationLease {
         element_ptr: Option<usize>,
         action: cua_driver_core::background_input::BackgroundAction,
     ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-        decide_background_window_action(self.pid, window_id, element_ptr, action).await
+        decide_background_window_action(self.pid, window_id, element_ptr, action, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn gate_again_under_lock(
+        &self,
+        window_id: u32,
+        element_ptr: Option<usize>,
+        action: cua_driver_core::background_input::BackgroundAction,
+        locked_input: bool,
+    ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+        decide_background_window_action(self.pid, window_id, element_ptr, action, locked_input)
+            .await
     }
 }
 
+/// Decides one background action; `Ok(true)` when it runs under a lock because
+/// the caller passed `locked_input`.
 async fn decide_background_window_action(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
-        BackgroundInputDecision, ElementAncestry, ExactWindowTarget,
+        decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
+        ExactWindowTarget,
     };
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
@@ -907,13 +924,15 @@ async fn decide_background_window_action(
             )));
         }
     };
-    match decide_with_open_menu(
-        ExactWindowTarget { pid, window_id },
-        &facts,
-        action,
-        menu_open,
-    ) {
-        BackgroundInputDecision::Execute { .. } => Ok(()),
+    let target = ExactWindowTarget { pid, window_id };
+    let under_lock = locked_input && facts.screen_locked;
+    let decision = if under_lock {
+        decide_background_input_under_lock(target, &facts, action)
+    } else {
+        decide_with_open_menu(target, &facts, action, menu_open)
+    };
+    match decision {
+        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
@@ -1085,21 +1104,44 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
     match crate::goat::action_latency::spawn_blocking(move || {
         let _span =
             crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
-        if eligible && crate::input::skylight::is_focus_without_raise_available() {
-            crate::input::skylight::enter_untargeted_key_scope(pid, wid)
-                .map(Some)
-                .map_err(|error| error.reason)
-        } else {
-            key_scope(pid, Some(wid))
-        }
+        key_scope_or_refusal_with_eligibility(pid, wid, eligible)
     })
     .await
     {
-        Ok(Ok(scope)) => Ok(scope),
-        Ok(Err(_)) if crate::input::skylight::windowserver_connection_invalid() => {
+        Ok(scope) => scope,
+        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not prepare the key window for pid {pid}: {error}"
+        ))),
+    }
+}
+
+/// Blocking [`acquire_key_scope`] for a background window, for callers that
+/// already run off the runtime.
+pub(crate) fn key_scope_or_refusal(
+    pid: i32,
+    wid: u32,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    key_scope_or_refusal_with_eligibility(pid, wid, false)
+}
+
+fn key_scope_or_refusal_with_eligibility(
+    pid: i32,
+    wid: u32,
+    eligible: bool,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    let result = if eligible && crate::input::skylight::is_focus_without_raise_available() {
+        crate::input::skylight::enter_untargeted_key_scope(pid, wid)
+            .map(Some)
+            .map_err(|error| error.reason)
+    } else {
+        key_scope(pid, Some(wid))
+    };
+    match result {
+        Ok(scope) => Ok(scope),
+        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Ok(Err(reason)) => Err(background_refusal_result(
+        Err(reason) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
@@ -1108,9 +1150,6 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
                 advice: Some("foreground"),
             },
         )),
-        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not prepare the key window for pid {pid}: {error}"
-        ))),
     }
 }
 
@@ -1225,6 +1264,52 @@ pub(crate) async fn gate_background_window_action(
     lease.gate_again(window_id, element_ptr, action).await?;
     Ok(lease)
 }
+
+/// Schema of the `locked_input` argument of the keyboard tools.
+pub(crate) fn locked_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "boolean",
+        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
+    })
+}
+
+/// Under `locked_input`: the session is still locked and `window_id` is still
+/// its pid's sole on-screen window, as the gate found it. Checked before every
+/// key goes out, since a window can open or the Mac unlock mid-call.
+pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
+    crate::session::screen_locked()
+        && crate::ax::exact_target::locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(pid),
+        ) == Some(0)
+}
+
+/// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
+pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
+     came on screen, so no more keys were sent. Check a window screenshot, then retry \
+     (without locked_input once unlocked)";
+
+/// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
+/// input, which the lock leaves blind.
+pub(crate) fn locked_pixel_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: cua_driver_core::background_input::refusal_codes::SCREEN_LOCKED,
+            reason: "locked_input cannot focus by x,y: the focus click is pointer input, \
+                     which the lock leaves blind. Address the window alone"
+                .to_owned(),
+            advice: None,
+        },
+    )
+}
+
+/// Marks a keyboard result sent under a lock: unverified, nothing could be read.
+pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
 
 pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
     BackgroundMutationLease {
@@ -2570,6 +2655,7 @@ mod open_menu_refusal_tests {
             competing_keyboard_destinations: 0,
             element,
             screen_locked,
+            locked_on_screen_siblings: None,
         }
     }
 

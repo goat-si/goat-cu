@@ -110,6 +110,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -814,6 +837,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -2918,6 +2964,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -3425,6 +3494,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -4180,6 +4272,12 @@
                 "is_on_screen": {
                   "type": "boolean"
                 },
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "layer": {
                   "format": "int32",
                   "type": [
@@ -4338,6 +4436,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -5344,6 +5465,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -5790,7 +5934,8 @@
       ],
       "capabilities": [
         "input.pointer.scroll",
-        "accessibility.element_tokens"
+        "accessibility.element_tokens",
+        "input.delivery_mode"
       ],
       "annotations": {
         "read_only": false,
@@ -5814,6 +5959,14 @@
             "enum": [
               "line",
               "page"
+            ],
+            "type": "string"
+          },
+          "delivery_mode": {
+            "description": "`background` keeps the user's pointer and focus; `foreground` may use the real pointer.\nA desktop target scrolls with the real pointer, so it refuses `background` with\n`background_unavailable`; pass `foreground` there, as for a desktop click.",
+            "enum": [
+              "background",
+              "foreground"
             ],
             "type": "string"
           },
@@ -5882,6 +6035,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -6858,6 +7034,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {
@@ -7765,6 +7964,29 @@
       "success_output_schema": {
         "additionalProperties": false,
         "properties": {
+          "committed": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "const": "committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_committed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unproven",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {

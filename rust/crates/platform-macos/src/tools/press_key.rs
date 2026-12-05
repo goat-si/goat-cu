@@ -654,7 +654,8 @@ fn def() -> &'static ToolDef {
                 "x": { "type": "number", "description": "Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token." },
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land.")
+                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land."),
+                "locked_input": super::locked_input_schema()
             },
             "additionalProperties": false
         }),
@@ -871,6 +872,7 @@ impl Tool for PressKeyTool {
             }
         }
 
+        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
         let mut _mutation_lease = if !fg && window_id.is_some() {
             Some(
                 latency::timed(
@@ -1077,7 +1079,7 @@ impl Tool for PressKeyTool {
         // ambiguity; exact-window keys do not use the competing count.
         // The final focused-window sample and conflict check are separate and
         // still run immediately before key delivery.
-        if !fg {
+        let under_lock = if !fg {
             if let (Some(wid), Some(lease)) = (window_id, _mutation_lease.as_ref()) {
                 if pre_focus_ptr.is_some_and(|ptr| {
                     !super::type_text::element_in_requested_window(pid, wid, ptr)
@@ -1098,25 +1100,31 @@ impl Tool for PressKeyTool {
                     .filter(|ptr| super::type_text::element_in_requested_window(pid, wid, *ptr))
                     .map(|ptr| super::type_text::gate_window_id_for_element(ptr, wid))
                     .unwrap_or(wid);
-                if let Err(refusal) = latency::timed(
+                match latency::timed(
                     latency::Stage::KeyGateAgain,
-                    lease.gate_again(gate_window_id, pre_focus_ptr, action),
+                    lease.gate_again_under_lock(gate_window_id, pre_focus_ptr, action, locked_input),
                 )
                 .await
                 {
-                    return refusal;
+                    Ok(under_lock) => under_lock,
+                    Err(refusal) => return refusal,
                 }
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
 
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
+        // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match latency::timed(
             latency::Stage::KeyEntry,
             super::acquire_key_scope_with_eligibility(
                 pid,
                 window_id,
-                fg,
+                fg || under_lock,
                 pre_focus_ptr.is_none() && px.is_none() && py.is_none(),
             ),
         )
@@ -1126,10 +1134,14 @@ impl Tool for PressKeyTool {
             Err(refusal) => return refusal,
         };
 
+        if let (true, Some(wid), Some(_), Some(_)) = (under_lock, window_id, px, py) {
+            return super::locked_pixel_refusal(pid, wid);
+        }
+
         let printable = printable_request(&key, &modifiers);
         // CELL rule for untargeted printable keys: a non-editing cell (or an
         // unreadable focused element) refuses the call before any key.
-        if printable && pre_focus_guard.is_none() && px.is_none() {
+        if !under_lock && printable && pre_focus_guard.is_none() && px.is_none() {
             if let Some(refusal) = latency::timed(
                 latency::Stage::KeyGuardUntargeted,
                 super::not_editable::guard_untargeted(pid, window_id),
@@ -1308,6 +1320,16 @@ impl Tool for PressKeyTool {
                             )
                         });
                     }
+                    // locked_input under a lock: the key alone, only while the
+                    // gate still holds, with nothing read back.
+                    if let Some(wid) = window_id.filter(|_| under_lock) {
+                        if !crate::input::keyboard::press_key_while(pid, &key, &m, || {
+                            super::locked_keys_may_send(pid, wid)
+                        })? {
+                            anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
+                        }
+                        return Ok(false);
+                    }
                     // background (default): auth-envelope post, no raise.
                     dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                         with_confirmed_key_focus_or_fallback(
@@ -1406,18 +1428,22 @@ impl Tool for PressKeyTool {
                 };
                 let chromium_embedder = !fg
                     && !confirmed
+                    && !under_lock
                     && tokio::task::spawn_blocking(move || {
                         super::type_text::is_chromium_embedder(pid)
                     })
                     .await
                     .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
-                let note = if chromium_embedder {
+                changes.add_window_identity(&mut structured);
+                let note = if under_lock {
+                    structured["locked_input"] = true.into();
+                    super::UNDER_LOCK_NOTE.to_owned()
+                } else if chromium_embedder {
                     format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
                 } else {
                     String::new()
                 };
-                changes.add_window_identity(&mut structured);
                 ToolResult::text(format!(
                     "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
                     changes.result_suffix()
@@ -3714,6 +3740,14 @@ pub(super) mod tests {
         });
         assert!(result.is_err());
         assert_eq!(sends.get(), 1);
+    }
+
+    #[test]
+    fn locked_input_is_an_advertised_boolean() {
+        assert_eq!(
+            def().input_schema["properties"]["locked_input"]["type"],
+            "boolean"
+        );
     }
 
     #[test]

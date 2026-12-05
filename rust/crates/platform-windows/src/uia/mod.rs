@@ -4,8 +4,12 @@
 //! UI Automation (UIA) tree walking for Windows.
 //!
 //! Produces the same Markdown format as the macOS AX tree:
-//!   `INDENT- [N] ControlType "Name" [value="..." id=... actions=[...]]`
-//!   `INDENT- ControlType = "Value"` (non-indexed read-only elements)
+//!   `INDENT- [N] ControlType "Name" [value="..." id=... selected=true actions=[...]]`
+//!   `INDENT- ControlType "Name" = "Value" [id=... enabled=false]` (non-indexed read-only elements)
+//!
+//! `selected=true|false` appears when the element exposes a toggle or
+//! selection state (TogglePattern or SelectionItemPattern), matching the
+//! `selected` field of the structured `elements` entry.
 //!
 //! Uses IUIAutomation COM interface (available Windows 7+).
 //! Uses IUIAutomationCacheRequest to batch-fetch all properties in one RPC
@@ -61,7 +65,7 @@ pub mod windows_enum;
 pub use snapshot::Snapshots;
 
 /// Default cap; callers can override via [`walk_tree_bounded`].
-pub const DEFAULT_MAX_DEPTH: usize = 25;
+pub use crate::walk_completeness::DEFAULT_MAX_DEPTH;
 /// Default cap; callers can override via [`walk_tree_bounded`].
 pub const DEFAULT_MAX_TOTAL_ELEMENTS: usize = 5000;
 
@@ -196,6 +200,44 @@ pub struct UiaTreeResult {
     pub elements_complete: bool,
 }
 
+/// A generic container UIA reports with nothing of its own: no name, value,
+/// automation id, help text or action. Chromium and Electron expose every
+/// nested `<div>` this way, so counting each one against `max_depth` spent
+/// the depth budget before the walk reached the panes and toolbars inside
+/// (#6270). Such a node has no row, as before; it also spends no `max_depth`.
+/// The macOS walker collapses unnamed `AXGroup`/`AXScrollArea` the same way.
+pub(crate) fn is_anonymous_wrapper(
+    control_type: &str,
+    name: Option<&str>,
+    value: Option<&str>,
+    automation_id: Option<&str>,
+    help_text: Option<&str>,
+    has_actions: bool,
+) -> bool {
+    let blank = |text: Option<&str>| text.is_none_or(|text| text.trim().is_empty());
+    matches!(control_type, "Group" | "Pane" | "Custom")
+        && !has_actions
+        && blank(name)
+        && blank(value)
+        && blank(automation_id)
+        && blank(help_text)
+}
+
+/// Raw and logical depth of a node's children. The rendered indent follows
+/// the raw depth; `max_depth` bounds the logical depth, which an anonymous
+/// wrapper passes through unchanged.
+pub(crate) fn child_depths(
+    depth: usize,
+    logical_depth: usize,
+    anonymous_wrapper: bool,
+) -> (usize, usize) {
+    let logical = if anonymous_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+    (depth + 1, logical)
+}
 /// Walk the UIA tree for the window with the given HWND.
 pub fn walk_tree(hwnd: u64, query: Option<&str>) -> UiaTreeResult {
     walk_tree_bounded(hwnd, query, DEFAULT_MAX_TOTAL_ELEMENTS, DEFAULT_MAX_DEPTH)
@@ -481,6 +523,21 @@ unsafe fn walk_tree_unsafe(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
+    // Layered + noactivate + toolwindow overlays (the Wails floating ball in
+    // #5783) have been seen to crash uiautomationcore.dll during the subtree
+    // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
+        let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        if style & mask == mask {
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
+        }
+    }
+
     if let Err(e) = ensure_com() {
         return UiaTreeResult {
             tree_markdown: e,
@@ -551,7 +608,7 @@ unsafe fn walk_tree_unsafe(
         n > 0 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("SAL")
     };
     if sal_class {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, budget);
+        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
 
     let failure = match client::probe_root(hwnd_win) {
@@ -630,6 +687,11 @@ unsafe fn walk_tree_unsafe(
         .ReservedNotSupportedValue()
         .ok()
         .and_then(|v| v.cast().ok());
+    // A query read spends `max_elements` on matching rows only, so a match
+    // past a long run of other rows is still reached within `timeout_ms`.
+    if let Some(q) = query {
+        walk_state.budget.count_matches(q);
+    }
     if !cache_request_complete {
         walk_state.mark(Omission::CacheRequestIncomplete);
     }
@@ -637,6 +699,7 @@ unsafe fn walk_tree_unsafe(
 
     walk_cached_bounded_with_priority(
         &root_elem,
+        0,
         0,
         None,
         false,
@@ -673,6 +736,9 @@ unsafe fn walk_tree_unsafe(
                 let mut fallback_nodes: Vec<UiaNode> = Vec::new();
                 let mut fallback_lines: Vec<(usize, String)> = Vec::new();
                 let mut fallback_counter = 0usize;
+                // The fallback's rows replace the primary walk's, so its
+                // matches start from a full `max_elements`.
+                walk_state.budget.restart_matches();
 
                 tracing::debug!(
                     target: "uia",
@@ -704,11 +770,10 @@ unsafe fn walk_tree_unsafe(
 
     fold_actionless_text_subtrees(&mut lines, &mut nodes);
     nodes.retain(|n| n.control_type != "UiaTabStripSummary");
-    let raw_md = render_lines(&lines);
     let tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_md, q)
+        walk_state.budget.filter_query_rows(&lines, q)
     } else {
-        raw_md
+        render_lines(&lines)
     };
 
     UiaTreeResult {
@@ -844,7 +909,7 @@ unsafe fn walk_list_view_level(
     state: &mut WalkState<'_>,
     search_offscreen: bool,
 ) {
-    if !state.enter(depth) {
+    if !state.enter(depth, depth) {
         return;
     }
     let emitted = {
@@ -1197,6 +1262,7 @@ unsafe fn walk_root_by_pid(
         walk_cached_bounded_with_priority(
             &cached,
             0,
+            0,
             None,
             false,
             nodes,
@@ -1212,6 +1278,7 @@ unsafe fn walk_root_by_pid(
 unsafe fn walk_cached_bounded(
     element: &IUIAutomationElement,
     depth: usize,
+    logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
@@ -1222,6 +1289,7 @@ unsafe fn walk_cached_bounded(
     walk_cached_bounded_with_priority(
         element,
         depth,
+        logical_depth,
         parent_index,
         in_web_content,
         nodes,
@@ -1234,6 +1302,7 @@ unsafe fn walk_cached_bounded(
 
 struct DeferredUiaRow {
     element: IUIAutomationElement,
+    logical_depth: usize,
     in_web_content: bool,
     chunk: DeferredChunk<UiaNode>,
 }
@@ -1251,6 +1320,7 @@ struct PrewalkedChild {
 unsafe fn walk_cached_bounded_with_priority(
     element: &IUIAutomationElement,
     depth: usize,
+    logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
@@ -1263,6 +1333,7 @@ unsafe fn walk_cached_bounded_with_priority(
     walk_cached_element(
         element,
         depth,
+        logical_depth,
         parent_index,
         in_web_content,
         nodes,
@@ -1288,6 +1359,7 @@ unsafe fn walk_cached_bounded_with_priority(
                 walk_cached_element(
                     &row.element,
                     row.chunk.depth,
+                    row.logical_depth,
                     row.chunk.parent_index,
                     row.in_web_content,
                     &mut chunk_nodes,
@@ -1320,6 +1392,7 @@ unsafe fn walk_cached_bounded_with_priority(
 unsafe fn walk_cached_element(
     element: &IUIAutomationElement,
     depth: usize,
+    logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     nodes: &mut Vec<UiaNode>,
@@ -1331,10 +1404,11 @@ unsafe fn walk_cached_element(
 ) {
     // Node and time budget: a refused node is counted as discovered but not
     // visited, and the walk unwinds with the partial tree it has.
-    if !walk_state.enter(depth) {
+    if !walk_state.enter(depth, logical_depth) {
         return;
     }
 
+    let rows_before = lines.len();
     let emitted = {
         let ctx = UiaReadCtx {
             log: &walk_state.reads,
@@ -1353,11 +1427,18 @@ unsafe fn walk_cached_element(
             &ctx,
         )
     };
+    if lines.len() > rows_before {
+        if let Some((_, row)) = lines.last() {
+            walk_state.budget.observe_row(row);
+        }
+    }
     if emitted.dropped_offscreen_content {
         walk_state.mark(Omission::OffscreenContentDropped);
     }
     let (control_type, emitted_parent) = (emitted.control_type, emitted.emitted_parent);
     let next_web = in_web_content || control_type.eq_ignore_ascii_case("Document");
+    let (child_depth, child_logical_depth) =
+        child_depths(depth, logical_depth, emitted.anonymous_wrapper);
 
     let children = match cached_children(element) {
         Ok(Some(children)) => children,
@@ -1464,7 +1545,8 @@ unsafe fn walk_cached_element(
             let mut child = PrewalkedChild::default();
             walk_cached_element(
                 &child_elems[index],
-                depth + 1,
+                child_depth,
+                child_logical_depth,
                 emitted_parent,
                 next_web,
                 &mut child.nodes,
@@ -1527,11 +1609,12 @@ unsafe fn walk_cached_element(
         match action {
             UiaChildPlan::Defer { visible } => deferred.push(DeferredUiaRow {
                 element: child,
+                logical_depth: child_logical_depth,
                 in_web_content: next_web,
                 chunk: DeferredChunk {
                     anchor: nodes.len(),
                     seq: deferred.len(),
-                    depth: depth + 1,
+                    depth: child_depth,
                     parent_index: emitted_parent,
                     visible,
                     walked: None,
@@ -1539,7 +1622,8 @@ unsafe fn walk_cached_element(
             }),
             UiaChildPlan::WalkNow => walk_cached_element(
                 &child,
-                depth + 1,
+                child_depth,
+                child_logical_depth,
                 emitted_parent,
                 next_web,
                 nodes,
@@ -1735,6 +1819,7 @@ struct EmitOutcome {
     control_type: String,
     emitted_parent: Option<usize>,
     dropped_offscreen_content: bool,
+    anonymous_wrapper: bool,
 }
 
 struct EmitLocation {
@@ -1809,6 +1894,14 @@ fn emit_cached_node(
     let checked = read_cached_checked(element, ctx);
     let expanded = read_cached_expanded(element, ctx);
     let is_actionable = !actions.is_empty();
+    let anonymous_wrapper = is_anonymous_wrapper(
+        &control_type,
+        name.as_deref(),
+        value.as_deref(),
+        automation_id.as_deref(),
+        help_text.as_deref(),
+        is_actionable,
+    );
     let has_content = name
         .as_deref()
         .map(|s| !s.trim().is_empty())
@@ -1823,6 +1916,7 @@ fn emit_cached_node(
             control_type,
             emitted_parent: parent_index,
             dropped_offscreen_content: raw_has_content,
+            anonymous_wrapper,
         };
     }
 
@@ -1890,6 +1984,7 @@ fn emit_cached_node(
         control_type,
         emitted_parent,
         dropped_offscreen_content: false,
+        anonymous_wrapper,
     }
 }
 
@@ -2264,6 +2359,9 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
         }
         // States are part of the row so a state-only change shows up in incremental reads,
         // which compare rows.
+        if let Some(selected) = node.selected {
+            attrs.push(format!("selected={selected}"));
+        }
         if let Some(checked) = node.checked {
             attrs.push(format!("toggle={}", checked.as_str()));
         }
@@ -2287,8 +2385,21 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
         if let Some(v) = &node.value {
             s.push_str(&format!(" = \"{}\"", v));
         }
+        let mut attrs = Vec::new();
+        if let Some(id) = &node.automation_id {
+            attrs.push(format!("id={}", id));
+        }
+        if node.enabled == Some(false) {
+            attrs.push("enabled=false".to_owned());
+        }
+        if let Some(selected) = node.selected {
+            attrs.push(format!("selected={selected}"));
+        }
         if node.is_password == Some(true) {
-            s.push_str(" [password]");
+            attrs.push("password".to_owned());
+        }
+        if !attrs.is_empty() {
+            s.push_str(&format!(" [{}]", attrs.join(" ")));
         }
     }
     s
@@ -2337,7 +2448,7 @@ mod tests {
         };
         assert_eq!(
             format_node_line(&node),
-            "- [7] CheckBox \"Reset\" [id=chk-reset enabled=false actions=[toggle]]"
+            "- [7] CheckBox \"Reset\" [id=chk-reset enabled=false selected=false actions=[toggle]]"
         );
         let enabled = UiaNode {
             enabled: Some(true),
@@ -2345,7 +2456,63 @@ mod tests {
         };
         assert_eq!(
             format_node_line(&enabled),
-            "- [7] CheckBox \"Reset\" [id=chk-reset actions=[toggle]]"
+            "- [7] CheckBox \"Reset\" [id=chk-reset selected=false actions=[toggle]]"
+        );
+    }
+
+    #[test]
+    fn a_row_shows_its_toggle_or_selection_state() {
+        // A toggle's on/off state and a radio item's selection appear on the
+        // same row as its automation ID, so a caller holding the ID can read
+        // the state without matching an `elements` entry by label (#6385).
+        let toggle = UiaNode {
+            element_index: Some(115),
+            control_type: "Button".into(),
+            name: Some("Rapid charge".into()),
+            value: None,
+            automation_id: Some("rapid-charge-checkbox".into()),
+            help_text: None,
+            actions: vec!["toggle".into(), "set_value".into()],
+            enabled: Some(true),
+            selected: Some(true),
+            is_password: None,
+            element_ptr: 0,
+            center_x: 0,
+            center_y: 0,
+            rect: None,
+            msaa_role: None,
+            depth: 0,
+            parent_element_index: None,
+            in_web_content: false,
+        };
+        assert_eq!(
+            format_node_line(&toggle),
+            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox selected=true actions=[toggle,set_value]]"
+        );
+        let off = UiaNode {
+            selected: Some(false),
+            ..toggle
+        };
+        assert_eq!(
+            format_node_line(&off),
+            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox selected=false actions=[toggle,set_value]]"
+        );
+        // No toggle or selection pattern: no state is claimed.
+        let plain = UiaNode {
+            selected: None,
+            ..off
+        };
+        assert_eq!(
+            format_node_line(&plain),
+            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox actions=[toggle,set_value]]"
+        );
+
+        // A read-only row with a state shows it too.
+        let mut item = display_only("ListItem", "Archived", "itmArchived");
+        item.selected = Some(true);
+        assert_eq!(
+            format_node_line(&item),
+            "- ListItem \"Archived\" [id=itmArchived selected=true]"
         );
     }
 
@@ -2383,6 +2550,212 @@ mod tests {
         .unwrap();
     }
 
+    fn star(child_count: usize) -> Vec<Vec<usize>> {
+        let mut children = vec![Vec::new(); child_count + 1];
+        children[0] = (1..=child_count).collect();
+        children
+    }
+
+    fn chain(len: usize) -> Vec<Vec<usize>> {
+        let mut children = vec![Vec::new(); len];
+        for (i, slot) in children.iter_mut().enumerate().take(len.saturating_sub(1)) {
+            *slot = vec![i + 1];
+        }
+        children
+    }
+
+    fn walk_synthetic_tree(
+        children: &[Vec<usize>],
+        node: usize,
+        depth: usize,
+        state: &mut WalkState<'_>,
+    ) {
+        walk_synthetic_wrappers(children, &[], node, depth, depth, state);
+    }
+
+    /// Walk a synthetic tree whose `wrappers` are anonymous wrappers, with
+    /// the walker's own depth rule. Returns the nodes visited, in order.
+    fn walk_synthetic_wrappers(
+        children: &[Vec<usize>],
+        wrappers: &[usize],
+        node: usize,
+        depth: usize,
+        logical_depth: usize,
+        state: &mut WalkState<'_>,
+    ) -> Vec<usize> {
+        if !state.enter(depth, logical_depth) {
+            return Vec::new();
+        }
+        let (child_depth, child_logical) =
+            child_depths(depth, logical_depth, wrappers.contains(&node));
+        let mut seen = vec![node];
+        for child in &children[node] {
+            seen.extend(walk_synthetic_wrappers(
+                children,
+                wrappers,
+                *child,
+                child_depth,
+                child_logical,
+                state,
+            ));
+        }
+        seen
+    }
+
+    #[test]
+    fn only_generic_containers_with_nothing_of_their_own_are_wrappers() {
+        assert!(is_anonymous_wrapper("Group", None, None, None, None, false));
+        assert!(is_anonymous_wrapper(
+            "Pane",
+            Some(" "),
+            None,
+            Some(""),
+            None,
+            false
+        ));
+        assert!(is_anonymous_wrapper(
+            "Custom", None, None, None, None, false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            Some("Toolbar"),
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            None,
+            Some("3"),
+            None,
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Pane",
+            None,
+            None,
+            Some("sidebar"),
+            None,
+            false
+        ));
+        assert!(!is_anonymous_wrapper(
+            "Group",
+            None,
+            None,
+            None,
+            Some("tip"),
+            false
+        ));
+        assert!(!is_anonymous_wrapper("Group", None, None, None, None, true));
+        assert!(!is_anonymous_wrapper("List", None, None, None, None, false));
+        assert!(!is_anonymous_wrapper(
+            "Document", None, None, None, None, false
+        ));
+    }
+
+    /// Nested anonymous `<div>` wrappers (Electron, Chromium) spend no
+    /// `max_depth`, so a shallow read reaches the pane inside them (#6270);
+    /// the platform cap still bounds the raw depth.
+    #[test]
+    fn anonymous_wrappers_spend_no_max_depth() {
+        // window(0) > wrapper(1) > wrapper(2) > wrapper(3) > pane(4) > button(5)
+        let tree = chain(6);
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&tree, &[1, 2, 3], 0, 0, 0, &mut state);
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+        assert!(state.complete);
+
+        // The same chain without wrappers stops at max_depth.
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&tree, &[], 0, 0, 0, &mut state);
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert!(!state.complete);
+
+        // A chain of wrappers deeper than the platform cap stops there.
+        let deep = chain(DEFAULT_MAX_DEPTH + 3);
+        let wrappers: Vec<usize> = (0..deep.len()).collect();
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 2);
+        let seen = walk_synthetic_wrappers(&deep, &wrappers, 0, 0, 0, &mut state);
+        assert_eq!(seen.len(), DEFAULT_MAX_DEPTH + 1);
+        assert!(!state.complete);
+    }
+
+    #[test]
+    fn walk_state_is_complete_only_when_no_bound_skips_a_node() {
+        struct Case {
+            name: &'static str,
+            children: Vec<Vec<usize>>,
+            max_elements: usize,
+            max_depth: usize,
+            expected_visited: usize,
+            expected_complete: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "default bounds admit a 55-node tree",
+                children: star(54),
+                max_elements: DEFAULT_MAX_TOTAL_ELEMENTS,
+                max_depth: DEFAULT_MAX_DEPTH,
+                expected_visited: 55,
+                expected_complete: true,
+            },
+            Case {
+                name: "visiting exactly max_elements is still complete",
+                children: star(54),
+                max_elements: 55,
+                max_depth: DEFAULT_MAX_DEPTH,
+                expected_visited: 55,
+                expected_complete: true,
+            },
+            Case {
+                name: "skipping a node past max_elements is incomplete",
+                children: star(54),
+                max_elements: 54,
+                max_depth: DEFAULT_MAX_DEPTH,
+                expected_visited: 54,
+                expected_complete: false,
+            },
+            Case {
+                name: "a leaf at exactly max_depth is still complete",
+                children: chain(3),
+                max_elements: 10,
+                max_depth: 2,
+                expected_visited: 3,
+                expected_complete: true,
+            },
+            Case {
+                name: "skipping a descendant past max_depth is incomplete",
+                children: chain(3),
+                max_elements: 10,
+                max_depth: 1,
+                expected_visited: 2,
+                expected_complete: false,
+            },
+        ];
+
+        for case in cases {
+            let mut budget = WalkBudget::nodes_only(case.max_elements);
+            let mut state = WalkState::new(&mut budget, case.max_depth);
+            walk_synthetic_tree(&case.children, 0, 0, &mut state);
+            assert_eq!(
+                state.budget.outcome().nodes_visited,
+                case.expected_visited,
+                "{}: visited",
+                case.name
+            );
+            assert_eq!(
+                state.complete, case.expected_complete,
+                "{}: complete",
+                case.name
+            );
+        }
+    }
     #[test]
     fn native_list_view_detection_does_not_select_listbox() {
         assert!(native_list_view_class("SysListView32"));
@@ -2393,5 +2766,59 @@ mod tests {
         assert!(!native_list_view_class(
             "WindowsForms10.LISTBOX.app.0.34f5582_r7_ad1"
         ));
+    }
+
+    fn display_only(control_type: &str, name: &str, automation_id: &str) -> UiaNode {
+        UiaNode {
+            element_index: None,
+            control_type: control_type.to_owned(),
+            name: Some(name.to_owned()),
+            value: None,
+            automation_id: Some(automation_id.to_owned()),
+            help_text: None,
+            actions: vec![],
+            enabled: Some(true),
+            selected: None,
+            is_password: None,
+            element_ptr: 0,
+            center_x: 0,
+            center_y: 0,
+            rect: None,
+            msaa_role: None,
+            depth: 2,
+            parent_element_index: None,
+            in_web_content: false,
+        }
+    }
+
+    #[test]
+    fn display_only_rows_keep_their_automation_id() {
+        // A read-only label: the text alone cannot say which label it is.
+        let label = display_only("Text", "RP-20417", "lblAgent");
+        assert_eq!(
+            format_node_line(&label),
+            "- Text \"RP-20417\" [id=lblAgent]"
+        );
+
+        // A disabled read-only row says so, as an indexed row does.
+        let mut status = display_only("Text", "Offline", "lblStatus");
+        status.value = Some("since 10:15".to_owned());
+        status.enabled = Some(false);
+        assert_eq!(
+            format_node_line(&status),
+            "- Text \"Offline\" = \"since 10:15\" [id=lblStatus enabled=false]"
+        );
+
+        let mut secret = display_only("Edit", "PIN", "txtPin");
+        secret.is_password = Some(true);
+        assert_eq!(
+            format_node_line(&secret),
+            "- Edit \"PIN\" [id=txtPin password]"
+        );
+
+        let mut bare = display_only("Text", "Agent:", "");
+        bare.automation_id = None;
+        bare.enabled = None;
+        assert_eq!(format_node_line(&bare), "- Text \"Agent:\"");
     }
 }

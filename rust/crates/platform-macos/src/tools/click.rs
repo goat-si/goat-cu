@@ -91,6 +91,31 @@ where
     super::actionability::dispatch_semantic(clock, budget, context, probe, perform).await
 }
 
+/// The completed dispatch path, not proof of focus or the click's effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiddleClickDelivery {
+    BackgroundCgEvent,
+    ForegroundAssistedCgEvent,
+    ForegroundHid,
+}
+
+fn middle_click_result(pid: i32, idx: usize, delivery: MiddleClickDelivery) -> ToolResult {
+    let (label, path) = match delivery {
+        MiddleClickDelivery::BackgroundCgEvent => ("background CGEvent", "cgevent"),
+        MiddleClickDelivery::ForegroundAssistedCgEvent => (
+            "CGEvent with foreground assist; activation not verified",
+            "cgevent_fg",
+        ),
+        MiddleClickDelivery::ForegroundHid => ("foreground HID", "cgevent_fg"),
+    };
+    ToolResult::text(format!(
+        "✅ Posted middle-click to pid {pid} at element [{idx}] center \
+         ({label}; not driver-verified — confirm via screenshot)."
+    ))
+    .with_structured(serde_json::json!({
+        "path": path, "verified": false, "effect": "unverifiable"
+    }))
+}
 #[derive(Debug)]
 struct SheetBlockedTarget;
 impl std::fmt::Display for SheetBlockedTarget {
@@ -349,6 +374,7 @@ fn selection_readback_confirms(
     }
 }
 
+const SELECTION_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 const SELECTION_READBACK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 /// How long a menu-opening press waits for its menu to reach the AX tree.
 const MENU_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -436,6 +462,16 @@ unsafe fn menu_beside(element: AXUIElementRef, deadline: std::time::Instant) -> 
     found
 }
 
+/// Whether an element-token AXPress would be a silent no-op that a routed
+/// pixel click should replace. AX returns success for a press the element
+/// never advertised; on web content that press is hollow, because Chromium
+/// advertises and performs AXPress only in screen-reader mode, which an
+/// embedder such as Dia never enters. `in_web_content` is only evaluated for
+/// an unadvertised press.
+fn press_is_hollow(advertised: &[String], in_web_content: impl FnOnce() -> bool) -> bool {
+    !advertised.iter().any(|action| action == "AXPress") && in_web_content()
+}
+
 /// AXPress on a radio button or checkbox that advertises it: a press whose
 /// effect the control's own AXValue shows.
 fn is_toggle_press(ax_action: &str, role: &str, advertised: &[String]) -> bool {
@@ -469,6 +505,42 @@ struct WindowTitleProbe {
     window: AXUIElementRef,
     before: String,
     target: String,
+}
+
+/// Whether WindowServer's description of a pressed window says it closed.
+///
+/// Only a missing record is a close. A window that is merely hidden (an
+/// ordered-out panel, a minimized window, one made fully transparent) still
+/// has a record, off screen or at alpha 0, and can come back, so it counts as
+/// open: reporting it closed would hide a dialog that is still there.
+fn window_closed(description: Option<&crate::windows::WindowDescription>) -> bool {
+    description.is_none()
+}
+
+/// Whether the press closed its own window: the window existed just before
+/// the press and is gone after it. A window that was already gone when the
+/// press ran (closed between the snapshot and the press) did not close because
+/// of it, so a dead element's error is not reported as a press that landed.
+fn press_closed_its_window(open_before_press: bool, closes_after: impl FnOnce() -> bool) -> bool {
+    open_before_press && closes_after()
+}
+
+/// Whether a window `exists` no longer within `timeout`, polled every `poll`.
+fn window_closes_within(
+    mut exists: impl FnMut() -> bool,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !exists() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 impl WindowTitleProbe {
@@ -2350,6 +2422,7 @@ impl ClickTool {
                                 )
                             },
                         )
+                        .map(|()| MiddleClickDelivery::ForegroundHid)
                     } else if foreground {
                         crate::input::skylight::with_foreground_assist(
                             pid as libc::pid_t,
@@ -2360,20 +2433,24 @@ impl ClickTool {
                                 routed_middle_click()
                             },
                         )
-                        .map(|_| ())
+                        .map(|assisted| {
+                            // The helper's bool reports its SPI path, not
+                            // whether the target's focus was observed.
+                            if assisted {
+                                MiddleClickDelivery::ForegroundAssistedCgEvent
+                            } else {
+                                MiddleClickDelivery::BackgroundCgEvent
+                            }
+                        })
                     } else {
                         ensure_observed_identity(&middle_guard)?;
                         ensure_enabled()?;
-                        routed_middle_click()
+                        routed_middle_click().map(|()| MiddleClickDelivery::BackgroundCgEvent)
                     }
                 })
                 .await;
                 return match result {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Posted middle-click to pid {pid} at element [{idx}] center \
-                         (background CGEvent; not driver-verified — confirm via screenshot)."
-                    ))
-                    .with_structured(serde_json::json!({ "path": "cgevent", "verified": false, "effect": "unverifiable" })),
+                    Ok(Ok(delivery)) => middle_click_result(pid, idx, delivery),
                     Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => {
                         if foreground {
                             click_task_failure(format!("{e} Foreground activation may have changed focus; no click was sent."))
@@ -2385,7 +2462,7 @@ impl ClickTool {
                     Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                         .or_else(|| super::element_disabled_error(pid, wid, &e, foreground))
                         .unwrap_or_else(|| ToolResult::error(format!("Middle-click failed: {e}"))),
-                    Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                    Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
 
@@ -2625,6 +2702,50 @@ impl ClickTool {
                 selection_pixel = None;
             }
 
+            // A hollow web-content press is replaced by a routed pixel click at
+            // the element's center, behind the same WindowPointer gate.
+            let mut web_pixel = None;
+            if effective_action == "press" && modifiers.is_empty() {
+                if let Some(screen_center) = center {
+                    let web_guard = element_guard.clone();
+                    let hollow = latency::spawn_action_blocking(move || {
+                        let el = web_guard.as_ptr();
+                        press_is_hollow(&unsafe { copy_action_names(el as AXUIElementRef) }, || {
+                            super::type_text::target_in_web_area(pid, Some((el, None)), Some(wid))
+                        })
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if hollow {
+                        web_pixel =
+                            super::px_frame::resolve_or_refuse(wid)
+                                .await
+                                .ok()
+                                .map(|frame| {
+                                    selection_pixel_target(
+                                        screen_center,
+                                        (frame.bounds.x, frame.bounds.y),
+                                    )
+                                });
+                    }
+                }
+            }
+            if web_pixel.is_some()
+                && !delivery_mode.is_foreground()
+                && _mutation_lease
+                    .as_ref()
+                    .expect("background element actions hold the per-pid lease")
+                    .gate_again(
+                        wid,
+                        Some(element_ptr),
+                        cua_driver_core::background_input::BackgroundAction::WindowPointer,
+                    )
+                    .await
+                    .is_err()
+            {
+                web_pixel = None;
+            }
+
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // Capture prior frontmost, arm the wildcard suppressor in the
             // snapshot, then arm a targeted suppressor across the AX action
@@ -2687,6 +2808,7 @@ impl ClickTool {
                                             &dispatch_action,
                                             &ck,
                                             selection_pixel,
+                                            web_pixel,
                                             &selection_modifiers,
                                             foreground,
                                             read_back,
@@ -2737,6 +2859,7 @@ impl ClickTool {
                                         &dispatch_action,
                                         &ck,
                                         selection_pixel,
+                                        web_pixel,
                                         &selection_modifiers,
                                         false,
                                         read_back,
@@ -4292,6 +4415,34 @@ struct PressRequest {
     /// A selectable container answers for the element: the selection
     /// fallback owns the press.
     selection_container: bool,
+}
+
+/// The element at `target`'s screen point, owned, when it is `element` or
+/// inside it, so a pixel click there lands on `element` rather than on
+/// whatever covers it.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef`.
+unsafe fn aimed_hit(
+    pid: i32,
+    target: &SelectionPixelTarget,
+    element: AXUIElementRef,
+) -> Option<AXUIElementRef> {
+    let hit = element_at_screen_position(pid, target.screen_x, target.screen_y)?;
+    if crate::fast_path_guard::is_self_or_ancestor(hit, element) {
+        return Some(hit);
+    }
+    CFRelease(hit as CFTypeRef);
+    None
+}
+
+/// Whether the element under the click point at mouse-down is the one that was
+/// there when the click was aimed. Checking only that it sits inside the
+/// target would let a child the hover reveals, such as a card's Delete button,
+/// take a click meant for the card.
+fn hit_unchanged<T>(aimed: &T, now: Option<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+    now.is_some_and(|now| same(aimed, &now))
 }
 
 /// The three reads the route makes. The actionability reader reads AXRole
@@ -7582,6 +7733,7 @@ fn perform_ax_click(
     ax_action: &str,
     cursor_key: &str,
     selection_pixel: Option<SelectionPixelTarget>,
+    web_pixel: Option<SelectionPixelTarget>,
     modifiers: &[String],
     foreground: bool,
     read_back: bool,
@@ -7759,6 +7911,50 @@ fn perform_ax_click(
                 &format!("before_selected={before}, last_readback={last_observation:?}"),
             )));
         }
+
+        // An overlay can cover the centre without changing the element's AX
+        // identity, before the click or once the cursor primer hovers it. The
+        // element under the point is pinned here and must still be there right
+        // before mouse-down; on a miss no button event reaches it and the AX
+        // press below runs instead.
+        if let Some((target, aimed)) = web_pixel
+            .and_then(|target| unsafe { aimed_hit(pid, &target, element) }.map(|hit| (target, hit)))
+        {
+            let still_aimed = || unsafe {
+                let now = element_at_screen_position(pid, target.screen_x, target.screen_y);
+                let same = hit_unchanged(&aimed, now, |a, b| {
+                    CFEqual(*a as CFTypeRef, *b as CFTypeRef) != 0
+                });
+                if let Some(now) = now {
+                    CFRelease(now as CFTypeRef);
+                }
+                same
+            };
+            let clicked = crate::input::mouse::click_at_xy_with_window_local_if(
+                pid,
+                target.screen_x,
+                target.screen_y,
+                target.window_x,
+                target.window_y,
+                window_id,
+                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                &still_aimed,
+            );
+            unsafe { CFRelease(aimed as CFTypeRef) };
+            if clicked? {
+                return Ok(AxClickStep::Done((
+                    format!(
+                        "✅ Posted a click at the center of [{idx}] {role} \"{title}\": this web \
+                         content does not advertise AXPress, so the press would be a no-op \
+                         (not driver-verified). Check a fresh screenshot; if the page did not \
+                         react, click by pixel (x,y) off that screenshot."
+                    ),
+                    false,
+                    None,
+                    true,
+                )));
+            }
+        }
     }
 
     let toggle = is_toggle_press(ax_action, &role, &advertised);
@@ -7892,6 +8088,8 @@ fn perform_ax_click(
     unsafe { ensure_sheet_clear(element) }?;
     let current_actions = unsafe { copy_action_names(element) };
     revalidate_click_action(action_str, &current_actions, foreground, ax_action)?;
+    let window_open_before_press =
+        !window_closed(crate::windows::describe_window(window_id).as_ref());
     let pressed_at = std::time::Instant::now();
     let err = latency::section(latency::Stage::AxPerform, || unsafe {
         crate::ax::bindings::perform_action(element, ax_action)
@@ -7964,6 +8162,27 @@ fn perform_ax_click(
                 message: format!("AXUIElementPerformAction({ax_action}) returned {err}; no fallback was available"),
                 disposition: chain.error_disposition(cua_driver_core::mutation::Postcondition::Indeterminate, false).expect("unconfirmed write"),
             }.into());
+        }
+        // A button that closes its own window (a dialog's OK, an open panel's
+        // Open) can return an error because the window is gone before the app
+        // answers. The press ran; reporting it as failed invites a retry.
+        if press_closed_its_window(window_open_before_press, || {
+            window_closes_within(
+                || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+                SELECTION_READBACK_TIMEOUT,
+                SELECTION_READBACK_POLL,
+            )
+        }) {
+            return Ok(AxClickStep::Done((
+                format!(
+                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {window_id} \
+                     closed, although the app returned AX error {err}. Read the app's windows \
+                     before acting again."
+                ),
+                false,
+                None,
+                false,
+            )));
         }
         return unresolved_perform_error(ax_action, err, (idx, &role, &title))
             .map(AxClickStep::Done);
@@ -9687,7 +9906,6 @@ mod click_evidence_tests {
         now: Cell<Instant>,
         sleeps: RefCell<Vec<Duration>>,
     }
-
     impl crate::ax::scroll_area::Clock for FakeClock {
         fn now(&self) -> Instant {
             self.now.get()
@@ -10476,6 +10694,120 @@ mod checked_pointer_press_tests {
             .collect()
     }
 
+    #[test]
+    fn a_child_the_hover_reveals_does_not_take_the_click() {
+        let (label, delete_button) = ("card label", "delete button");
+        let same = |a: &&str, b: &&str| a == b;
+        assert!(super::hit_unchanged(&label, Some(label), same));
+        assert!(!super::hit_unchanged(&label, Some(delete_button), same));
+        assert!(!super::hit_unchanged(&label, None, same));
+    }
+
+    #[test]
+    fn only_an_unadvertised_press_on_a_hollow_surface_is_replaced() {
+        let unadvertised = vec!["AXShowMenu".to_owned(), "AXScrollToVisible".to_owned()];
+        let advertised = vec!["AXPress".to_owned(), "AXShowMenu".to_owned()];
+        assert!(super::press_is_hollow(&unadvertised, || true));
+        assert!(!super::press_is_hollow(&unadvertised, || false));
+        assert!(!super::press_is_hollow(&advertised, || panic!(
+            "probed an advertised press"
+        )));
+    }
+
+    #[test]
+    fn middle_click_result_reports_dispatch_without_verifying_focus_or_effect() {
+        for (delivery, path, label) in [
+            (
+                super::MiddleClickDelivery::BackgroundCgEvent,
+                "cgevent",
+                "background CGEvent",
+            ),
+            (
+                super::MiddleClickDelivery::ForegroundAssistedCgEvent,
+                "cgevent_fg",
+                "CGEvent with foreground assist; activation not verified",
+            ),
+            (
+                super::MiddleClickDelivery::ForegroundHid,
+                "cgevent_fg",
+                "foreground HID",
+            ),
+        ] {
+            let result = super::middle_click_result(42, 7, delivery);
+            let structured = result.structured_content.as_ref().expect("delivery facts");
+            assert_eq!(structured["path"], path);
+            assert_eq!(structured["verified"], false);
+            assert_eq!(structured["effect"], "unverifiable");
+            let serialized = serde_json::to_value(&result).expect("serializable tool result");
+            let text = serialized["content"][0]["text"]
+                .as_str()
+                .expect("text result");
+            assert!(text.contains("pid 42 at element [7]"));
+            assert!(text.contains(label));
+            assert!(text.contains("not driver-verified"));
+            assert_eq!(result.is_error, None);
+        }
+    }
+
+    #[test]
+    fn only_a_window_open_before_the_press_counts_as_closed_by_it() {
+        assert!(super::press_closed_its_window(true, || true));
+        assert!(!super::press_closed_its_window(true, || false));
+        assert!(!super::press_closed_its_window(false, || panic!(
+            "a window missing before the press must not be polled"
+        )));
+    }
+
+    #[test]
+    fn a_hidden_window_is_still_open_and_only_a_missing_one_is_closed() {
+        let open = crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Open".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.,
+                y: 0.,
+                width: 400.,
+                height: 300.,
+            },
+            layer: 8,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        assert!(!super::window_closed(Some(&open)));
+        let ordered_out = crate::windows::WindowDescription {
+            is_on_screen: false,
+            ..open.clone()
+        };
+        assert!(!super::window_closed(Some(&ordered_out)));
+        let transparent = crate::windows::WindowDescription {
+            is_on_screen: false,
+            alpha: 0.0,
+            ..open
+        };
+        assert!(!super::window_closed(Some(&transparent)));
+        assert!(super::window_closed(None));
+    }
+
+    #[test]
+    fn a_window_that_closes_late_still_counts_and_one_that_stays_does_not() {
+        let tick = std::time::Duration::from_millis(1);
+        let mut reads = 0;
+        assert!(super::window_closes_within(
+            || {
+                reads += 1;
+                reads < 3
+            },
+            std::time::Duration::from_millis(200),
+            tick,
+        ));
+        assert!(!super::window_closes_within(
+            || true,
+            std::time::Duration::from_millis(5),
+            tick
+        ));
+    }
     #[test]
     fn checked_pointer_press_battery_passes_a_stable_visible_button_without_axpress() {
         let verdicts = verdicts(&mut Button::plain(), &mut Window::clear(), &[0, 17, 34]);
