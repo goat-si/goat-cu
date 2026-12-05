@@ -44,6 +44,7 @@ pub mod reveal_scroll;
 pub mod scroll_area;
 pub mod settle;
 pub mod snapshot;
+pub mod text_geometry;
 pub mod tree;
 mod tree_source;
 pub(crate) mod vocabulary;
