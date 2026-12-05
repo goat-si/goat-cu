@@ -695,17 +695,20 @@ impl Tool for ClickTool {
                 return result;
             }
             let send_result = tokio::task::spawn_blocking(move || {
-                crate::input::escape_abort::capture(|| -> anyhow::Result<u64> {
-                    let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::input::send_click_synthesized_desktop_mods(
-                        hwnd_u, sx, sy, count, &button, &mod_refs,
-                    )?;
-                    Ok(hwnd_u)
-                })
+                let sensitive_hit = probe_uia_sensitive_point(hwnd_u, sx, sy);
+                let (res, unavailable) =
+                    crate::input::escape_abort::capture(|| -> anyhow::Result<u64> {
+                        let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                        crate::input::send_click_synthesized_desktop_mods(
+                            hwnd_u, sx, sy, count, &button, &mod_refs,
+                        )?;
+                        Ok(hwnd_u)
+                    });
+                (res, unavailable, sensitive_hit)
             })
             .await;
             return match send_result {
-                Ok((result, unavailable)) => crate::input::escape_abort::annotate(
+                Ok((result, unavailable, sensitive_hit)) => crate::input::escape_abort::annotate(
                     match result {
                         Ok(hwnd_u) => {
                             let click_word = match count {
@@ -718,11 +721,16 @@ impl Tool for ClickTool {
                             } else {
                                 ""
                             };
+                            let mut structured = json!({ "path": "pixel", "verified": false, "effect": "unverifiable" });
+                            cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                                &mut structured,
+                                sensitive_hit.as_ref(),
+                            );
                             ToolResult::text(format!(
                         "✅ Sent {click_word} via SendInput at screen ({sx},{sy}) on HWND 0x{hwnd_u:x} (desktop scope).{note}"
                     ))
                     // SendInput dispatched but is not driver-verifiable (no read-back).
-                    .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+                    .with_structured(structured)
                         }
                         Err(e) => crate::input_refusal::error_result(&e),
                     },
@@ -1619,20 +1627,22 @@ impl Tool for ClickTool {
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
-                        crate::input::escape_abort::capture(|| {
+                        let sensitive_hit = probe_uia_sensitive_point(hwnd, sx as i32, sy as i32);
+                        let (res, unavailable) = crate::input::escape_abort::capture(|| {
                             let _admission = &admitted;
                             let mod_refs: Vec<&str> =
                                 mods_owned.iter().map(String::as_str).collect();
                             crate::input::send_click_synthesized_active_mods(
                                 hwnd, sx as i32, sy as i32, count, &btn, &mod_refs,
                             )
-                        })
+                        });
+                        (res, unavailable, sensitive_hit)
                     }
                 })
                 .await;
                 tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
-                    Ok((result, unavailable)) => crate::input::escape_abort::annotate(
+                    Ok((result, unavailable, sensitive_hit)) => crate::input::escape_abort::annotate(
                         match result {
                             Ok(()) => {
                                 let click_word = match count {
@@ -1640,10 +1650,15 @@ impl Tool for ClickTool {
                                     3 => "triple-click",
                                     _ => "click",
                                 };
+                                let mut structured = json!({ "path": "pixel", "verified": false, "effect": "unverifiable" });
+                                cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                                    &mut structured,
+                                    sensitive_hit.as_ref(),
+                                );
                                 ToolResult::text(format!(
                             "✅ Sent {click_word} via SendInput to pid {pid} at ({sx},{sy}) (delivery_mode:foreground)."
                         ))
-                        .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+                        .with_structured(structured)
                             }
                             Err(e) => crate::input_refusal::error_result(&e),
                         },
@@ -1681,21 +1696,30 @@ impl Tool for ClickTool {
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
-                        crate::input::post_click_screen(hwnd, sx_i, sy_i, count, &btn)
+                        let sensitive_hit = probe_uia_sensitive_point(hwnd, sx_i, sy_i);
+                        let res = crate::input::post_click_screen(hwnd, sx_i, sy_i, count, &btn);
+                        (res, sensitive_hit)
                     }
                 })
                 .await;
                 return match posted {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Posted click to Chromium pid {pid} at ({sx},{sy}) \
-                         (background, no foreground swap)."
-                    ))
-                    .with_structured(json!({
-                        "path": "post_message",
-                        "verified": false,
-                        "effect": "unverifiable"
-                    })),
-                    Ok(Err(error)) => crate::input_refusal::error_result(&error),
+                    Ok((Ok(()), sensitive_hit)) => {
+                        let mut structured = json!({
+                            "path": "post_message",
+                            "verified": false,
+                            "effect": "unverifiable"
+                        });
+                        cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                            &mut structured,
+                            sensitive_hit.as_ref(),
+                        );
+                        ToolResult::text(format!(
+                            "✅ Posted click to Chromium pid {pid} at ({sx},{sy}) \
+                             (background, no foreground swap)."
+                        ))
+                        .with_structured(structured)
+                    }
+                    Ok((Err(error), _)) => crate::input_refusal::error_result(&error),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -2168,5 +2192,151 @@ mod w2b_action_record_tests {
             assert!(record.actual_delivery.is_some());
             assert!(record.validate().is_ok());
         }
+    }
+}
+
+/// Owned value-free UIA metadata captured during a point or focus password hit-test.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct UiaSensitiveHitFields {
+    pub is_password: bool,
+    pub window_id: Option<String>,
+    pub element_id: Option<String>,
+}
+
+/// Pure testable sensitive-hit seam for Windows UIA point/focus probes.
+/// Never reads or logs control plaintext values.
+pub(super) fn observe_uia_sensitive_hit_with<F>(
+    probe_fn: F,
+    tracker: &mut cua_driver_core::snapshot_compaction::SensitiveFieldTracker,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation>
+where
+    F: FnOnce() -> Option<UiaSensitiveHitFields>,
+{
+    let Some(fields) = probe_fn() else {
+        tracker.observe_non_sensitive();
+        return None;
+    };
+    let probe = cua_driver_core::snapshot_compaction::SensitiveHitProbe {
+        role: None,
+        subrole: None,
+        is_password_flag: fields.is_password,
+        dom_input_type: None,
+        window_id: fields.window_id,
+        element_id: fields.element_id,
+    };
+    match tracker.observe_hit(&probe) {
+        Some(observation) => Some(observation),
+        None => {
+            tracker.observe_non_sensitive();
+            None
+        }
+    }
+}
+
+/// Probe UIA `ElementFromPoint(sx, sy)` strictly for `CurrentIsPassword` and
+/// `CurrentAutomationId` (never `ValuePattern`) and record into the global
+/// deduplicating tracker.
+pub(super) fn probe_uia_sensitive_point(
+    hwnd: u64,
+    sx: i32,
+    sy: i32,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let probe = (|| -> Option<UiaSensitiveHitFields> {
+        let uia = crate::uia::client::new_uia_client().ok()?;
+        let elem = unsafe { uia.ElementFromPoint(POINT { x: sx, y: sy }) }.ok()?;
+        let is_password = unsafe { elem.CurrentIsPassword() }
+            .ok()
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+        let element_id = unsafe { elem.CurrentAutomationId() }
+            .ok()
+            .map(|b| b.to_string())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Some(format!("uia-hwnd-0x{hwnd:x}")));
+        Some(UiaSensitiveHitFields {
+            is_password,
+            window_id: Some(format!("0x{hwnd:x}")),
+            element_id,
+        })
+    })();
+    if coinit_ok {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    cua_driver_core::snapshot_compaction::with_global_sensitive_field_tracker(|tracker| {
+        observe_uia_sensitive_hit_with(|| probe, tracker)
+    })
+}
+
+#[cfg(test)]
+mod windows_sensitive_hit_tests {
+    use super::{observe_uia_sensitive_hit_with, UiaSensitiveHitFields};
+    use cua_driver_core::snapshot_compaction::{
+        attach_sensitive_field_event, SensitiveFieldTracker, SECURE_RULE_UIA_IS_PASSWORD,
+    };
+
+    #[test]
+    fn uia_point_sensitive_hit_emits_canonical_rule_and_deduplicates() {
+        let mut tracker = SensitiveFieldTracker::new();
+        let secret = "WinSecret!99";
+
+        let first = observe_uia_sensitive_hit_with(
+            || {
+                Some(UiaSensitiveHitFields {
+                    is_password: true,
+                    window_id: Some("0x1234".into()),
+                    element_id: Some("PasswordBox".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("password element classifies");
+        assert_eq!(first.secure_rule, SECURE_RULE_UIA_IS_PASSWORD);
+        assert!(first.emitted_event.is_some());
+
+        let mut structured = serde_json::json!({ "path": "pixel" });
+        attach_sensitive_field_event(&mut structured, Some(&first));
+        let json = serde_json::to_string(&structured).unwrap();
+        assert!(!json.contains(secret));
+        assert_eq!(
+            structured["sensitive_field_event"]["secure_rule"],
+            SECURE_RULE_UIA_IS_PASSWORD
+        );
+
+        // Repeat on same target deduplicates.
+        let repeat = observe_uia_sensitive_hit_with(
+            || {
+                Some(UiaSensitiveHitFields {
+                    is_password: true,
+                    window_id: Some("0x1234".into()),
+                    element_id: Some("PasswordBox".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("repeat remains classified");
+        assert!(repeat.emitted_event.is_none());
+
+        // Different element emits again.
+        let other = observe_uia_sensitive_hit_with(
+            || {
+                Some(UiaSensitiveHitFields {
+                    is_password: true,
+                    window_id: Some("0x1234".into()),
+                    element_id: Some("PinBox".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("changed element classifies");
+        assert_eq!(
+            other.emitted_event.as_ref().map(|e| e.element_id.as_str()),
+            Some("PinBox")
+        );
     }
 }

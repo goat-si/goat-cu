@@ -661,7 +661,11 @@ fn def() -> &'static ToolDef {
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land."),
-                "locked_input": super::locked_input_schema()
+                "locked_input": super::locked_input_schema(),
+                "guard_affirmative_submit": {
+                    "type": "boolean",
+                    "description": "When true, refuse Return/Enter on an active modal sheet's default/affirmative button or a host-designated messaging composer (code:\"confirmation_required\", recovery_action:\"ask_user\"). Escape remains permitted. Default false."
+                }
             },
             "additionalProperties": false
         }),
@@ -687,6 +691,10 @@ impl Tool for PressKeyTool {
         if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
             return refusal;
         }
+        let guard_affirmative_submit = match parse_guard_affirmative_submit(&args) {
+            Ok(flag) => flag,
+            Err(refusal) => return refusal,
+        };
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -715,6 +723,16 @@ impl Tool for PressKeyTool {
                         key: &key,
                         modifiers: &modifier_refs,
                     },
+                ) {
+                    return refusal;
+                }
+            }
+            if guard_affirmative_submit {
+                if let Err(refusal) = guard_affirmative_submit_key(
+                    "press_key",
+                    &key,
+                    crate::apps::frontmost_pid(),
+                    None,
                 ) {
                     return refusal;
                 }
@@ -831,6 +849,13 @@ impl Tool for PressKeyTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        if guard_affirmative_submit {
+            if let Err(refusal) =
+                guard_affirmative_submit_key("press_key", &key, Some(pid), window_id)
+            {
+                return refusal;
+            }
+        }
         {
             let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             if let Err(refusal) = crate::save_panel::guard_target_action(
@@ -4539,4 +4564,362 @@ mod wp3c_review_tests {
             .and_then(serde_json::Value::as_str);
         assert_ne!(escape_code, Some(crate::save_panel::SAVE_PANEL_RESTRICTED));
     }
+
+    #[tokio::test]
+    async fn guard_affirmative_submit_refuses_sheet_return_allows_escape_and_default_off() {
+        use super::{
+            guard_affirmative_submit_key, parse_guard_affirmative_submit,
+            with_test_affirmative_submit_context, AffirmativeSubmitContext, PressKeyTool, ToolState,
+        };
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel = crate::save_panel::fixture::PanelShown::unreadable_folder().install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = PressKeyTool::new(state);
+
+        let sheet_ctx = AffirmativeSubmitContext {
+            active_modal_sheet_default_button: Some("Delete".into()),
+            messaging_composer: None,
+        };
+
+        // Opt-in guard_affirmative_submit: true refuses Return on an active modal sheet.
+        let refused = with_test_affirmative_submit_context(sheet_ctx.clone(), || {
+            tool.invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "key": "return",
+                "guard_affirmative_submit": true
+            }))
+        })
+        .await;
+        assert_eq!(refused.is_error, Some(true));
+        let structured = refused.structured_content.expect("structured refusal");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["code"], "confirmation_required");
+        assert_eq!(structured["recovery_action"], "ask_user");
+        assert_eq!(
+            refused.disposition,
+            Some(cua_driver_contract::ErrorDisposition::NOT_DELIVERED)
+        );
+
+        // Escape stays permitted even when guard_affirmative_submit is true.
+        with_test_affirmative_submit_context(sheet_ctx.clone(), || async {
+            assert!(
+                guard_affirmative_submit_key("press_key", "escape", Some(1), Some(1)).is_ok()
+            );
+            assert!(guard_affirmative_submit_key("press_key", "esc", Some(1), Some(1)).is_ok());
+            assert!(guard_affirmative_submit_key("press_key", "a", Some(1), Some(1)).is_ok());
+        })
+        .await;
+
+        // Default behavior (omitted / false) does not opt into the affirmative-submit guard.
+        assert!(!parse_guard_affirmative_submit(&serde_json::json!({"key": "return"})).unwrap());
+        assert!(
+            !parse_guard_affirmative_submit(
+                &serde_json::json!({"key": "return", "guard_affirmative_submit": false})
+            )
+            .unwrap()
+        );
+
+        // Host-designated messaging composer refuses Return/Enter under opt-in guard.
+        let composer_ctx = AffirmativeSubmitContext {
+            active_modal_sheet_default_button: None,
+            messaging_composer: Some("com.example.messaging".into()),
+        };
+        let composer_refused = with_test_affirmative_submit_context(composer_ctx, || {
+            tool.invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "key": "enter",
+                "guard_affirmative_submit": true
+            }))
+        })
+        .await;
+        assert_eq!(composer_refused.is_error, Some(true));
+        let composer_structured = composer_refused
+            .structured_content
+            .expect("composer structured refusal");
+        assert_eq!(composer_structured["dispatched"], false);
+        assert_eq!(composer_structured["code"], "confirmation_required");
+        assert_eq!(composer_structured["recovery_action"], "ask_user");
+    }
+
+    #[test]
+    fn host_designated_messaging_composer_list_matches_case_insensitively() {
+        assert!(super::matches_designated_composer_bundle(
+            "com.example.ChatApp",
+            "com.example.mail, com.example.chatapp"
+        ));
+        assert!(!super::matches_designated_composer_bundle(
+            "com.apple.TextEdit",
+            "com.example.mail, com.example.chatapp"
+        ));
+        assert!(!super::matches_designated_composer_bundle("com.apple.TextEdit", ""));
+    }
+}
+
+/// Target surface facts evaluated when `guard_affirmative_submit: true` is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AffirmativeSubmitContext {
+    pub active_modal_sheet_default_button: Option<String>,
+    pub messaging_composer: Option<String>,
+}
+
+/// Environment variable listing comma-separated bundle IDs designated by the
+/// host as messaging composers for `guard_affirmative_submit`.
+#[cfg(not(test))]
+const HOST_MESSAGING_COMPOSER_BUNDLES_ENV: &str = "CUA_MESSAGING_COMPOSER_BUNDLES";
+
+pub(super) fn parse_guard_affirmative_submit(args: &Value) -> Result<bool, ToolResult> {
+    match args.get("guard_affirmative_submit") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(super::invalid_arguments(
+            "`guard_affirmative_submit` must be a boolean (true or false).",
+        )),
+    }
+}
+
+pub(super) fn is_return_submit_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "return" | "enter" | "kp_enter" | "keypad_enter"
+    )
+}
+
+pub(super) fn is_escape_key(key: &str) -> bool {
+    matches!(key.trim().to_ascii_lowercase().as_str(), "escape" | "esc")
+}
+
+pub(super) fn text_triggers_submit(text: &str) -> bool {
+    text.contains('\n') || text.contains('\r')
+}
+
+pub(super) fn matches_designated_composer_bundle(bundle_id: &str, configured_csv: &str) -> bool {
+    let needle = bundle_id.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    configured_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| entry.eq_ignore_ascii_case(needle))
+}
+
+pub(super) fn evaluate_affirmative_submit_guard(
+    tool_name: &str,
+    submit_trigger: bool,
+    escape_key: bool,
+    ctx: &AffirmativeSubmitContext,
+) -> Result<(), ToolResult> {
+    if escape_key || !submit_trigger {
+        return Ok(());
+    }
+    if let Some(button) = ctx.active_modal_sheet_default_button.as_deref() {
+        return Err(ToolResult::error(format!(
+            "{tool_name}: refused affirmative submission targeting active modal sheet default button ({button}); ask the user for confirmation."
+        ))
+        .with_structured(serde_json::json!({
+            "dispatched": false,
+            "effect": "refused",
+            "code": "confirmation_required",
+            "recovery_action": "ask_user",
+            "reason": "modal_sheet_affirmative_default",
+            "button": button,
+        }))
+        .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED));
+    }
+    if let Some(composer) = ctx.messaging_composer.as_deref() {
+        return Err(ToolResult::error(format!(
+            "{tool_name}: refused submission targeting host-designated messaging composer ({composer}); ask the user for confirmation."
+        ))
+        .with_structured(serde_json::json!({
+            "dispatched": false,
+            "effect": "refused",
+            "code": "confirmation_required",
+            "recovery_action": "ask_user",
+            "reason": "messaging_composer_submit",
+            "composer": composer,
+        }))
+        .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED));
+    }
+    Ok(())
+}
+
+pub(super) fn guard_affirmative_submit_key(
+    tool_name: &str,
+    key: &str,
+    pid: Option<i32>,
+    window_id: Option<u32>,
+) -> Result<(), ToolResult> {
+    if is_escape_key(key) || !is_return_submit_key(key) {
+        return Ok(());
+    }
+    let ctx = probe_affirmative_submit_context(pid, window_id);
+    evaluate_affirmative_submit_guard(tool_name, true, false, &ctx)
+}
+
+pub(super) fn guard_affirmative_submit_text(
+    tool_name: &str,
+    text: &str,
+    pid: Option<i32>,
+    window_id: Option<u32>,
+) -> Result<(), ToolResult> {
+    if !text_triggers_submit(text) {
+        return Ok(());
+    }
+    let ctx = probe_affirmative_submit_context(pid, window_id);
+    evaluate_affirmative_submit_guard(tool_name, true, false, &ctx)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_AFFIRMATIVE_SUBMIT_CTX: AffirmativeSubmitContext;
+}
+
+#[cfg(test)]
+pub(super) async fn with_test_affirmative_submit_context<F: std::future::Future>(
+    ctx: AffirmativeSubmitContext,
+    f: impl FnOnce() -> F,
+) -> F::Output {
+    TEST_AFFIRMATIVE_SUBMIT_CTX.scope(ctx, f()).await
+}
+
+#[cfg(test)]
+fn probe_affirmative_submit_context(
+    _pid: Option<i32>,
+    _window_id: Option<u32>,
+) -> AffirmativeSubmitContext {
+    TEST_AFFIRMATIVE_SUBMIT_CTX
+        .try_with(Clone::clone)
+        .unwrap_or_default()
+}
+
+#[cfg(not(test))]
+fn probe_affirmative_submit_context(
+    pid: Option<i32>,
+    window_id: Option<u32>,
+) -> AffirmativeSubmitContext {
+    let Some(pid) = pid else {
+        return AffirmativeSubmitContext::default();
+    };
+    let active_modal_sheet_default_button =
+        unsafe { active_modal_sheet_default_button_for_target(pid, window_id) };
+    let messaging_composer = probe_host_designated_messaging_composer(pid);
+    AffirmativeSubmitContext {
+        active_modal_sheet_default_button,
+        messaging_composer,
+    }
+}
+
+#[cfg(not(test))]
+fn probe_host_designated_messaging_composer(pid: i32) -> Option<String> {
+    let configured = std::env::var(HOST_MESSAGING_COMPOSER_BUNDLES_ENV).ok()?;
+    let bundle_id = crate::apps::bundle_id_for_pid(pid)?;
+    matches_designated_composer_bundle(&bundle_id, &configured).then_some(bundle_id)
+}
+
+#[cfg(not(test))]
+unsafe fn active_modal_sheet_default_button_for_target(
+    pid: i32,
+    window_id: Option<u32>,
+) -> Option<String> {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows_or_error, copy_string_attr, kAXErrorSuccess,
+        AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetTypeID,
+        AXUIElementRef, AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::{
+        array::CFArray,
+        base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType},
+        string::CFString,
+    };
+
+    const PROBE_TIMEOUT_SECS: f32 = 0.15;
+    if pid <= 0 {
+        return None;
+    }
+
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    AXUIElementSetMessagingTimeout(app, PROBE_TIMEOUT_SECS);
+    let Ok(windows) = copy_ax_windows_or_error(app) else {
+        CFRelease(app as CFTypeRef);
+        return None;
+    };
+    CFRelease(app as CFTypeRef);
+
+    let elem_type = AXUIElementGetTypeID();
+    let sheets_attr = CFString::from_static_string("AXSheets");
+    let default_btn_attr = CFString::from_static_string("AXDefaultButton");
+    let mut found_button: Option<String> = None;
+
+    for win in windows {
+        AXUIElementSetMessagingTimeout(win, PROBE_TIMEOUT_SECS);
+        let matches_wid = window_id.is_none_or(|wid| ax_get_window_id(win) == Some(wid));
+        if found_button.is_none() {
+            let mut sheets_val: CFTypeRef = std::ptr::null();
+            if AXUIElementCopyAttributeValue(win, sheets_attr.as_concrete_TypeRef(), &mut sheets_val)
+                == kAXErrorSuccess
+                && !sheets_val.is_null()
+            {
+                if CFGetTypeID(sheets_val) == CFArray::<CFTypeRef>::type_id() {
+                    let sheets = CFArray::<CFTypeRef>::wrap_under_create_rule(sheets_val as _);
+                    for i in 0..sheets.len() {
+                        let Some(item) = sheets.get(i) else {
+                            continue;
+                        };
+                        let sheet_ptr = *item;
+                        if sheet_ptr.is_null() || CFGetTypeID(sheet_ptr) != elem_type {
+                            continue;
+                        }
+                        let sheet = sheet_ptr as AXUIElementRef;
+                        AXUIElementSetMessagingTimeout(sheet, PROBE_TIMEOUT_SECS);
+                        let sheet_matches = window_id
+                            .is_none_or(|wid| ax_get_window_id(sheet) == Some(wid) || matches_wid);
+                        if !sheet_matches {
+                            continue;
+                        }
+                        let mut btn_val: CFTypeRef = std::ptr::null();
+                        if AXUIElementCopyAttributeValue(
+                            sheet,
+                            default_btn_attr.as_concrete_TypeRef(),
+                            &mut btn_val,
+                        ) == kAXErrorSuccess
+                            && !btn_val.is_null()
+                        {
+                            if CFGetTypeID(btn_val) == elem_type {
+                                let label =
+                                    copy_string_attr(btn_val as AXUIElementRef, "AXTitle")
+                                        .or_else(|| {
+                                            copy_string_attr(
+                                                btn_val as AXUIElementRef,
+                                                "AXDescription",
+                                            )
+                                        })
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "default".to_owned());
+                                found_button = Some(label);
+                            }
+                            CFRelease(btn_val);
+                            if found_button.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    CFRelease(sheets_val);
+                }
+            }
+        }
+        CFRelease(win as CFTypeRef);
+    }
+
+    found_button
 }

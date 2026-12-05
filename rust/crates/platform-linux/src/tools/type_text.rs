@@ -982,11 +982,16 @@ impl Tool for TypeTextTool {
         // can't, then fall through to the focused-element type path below (it
         // escalates AT-SPI → key events and lands once focused). Reuses ClickTool's
         // exact coordinate translation + delivery_mode.
+        let mut sensitive_hit: Option<
+            cua_driver_core::snapshot_compaction::SensitiveHitObservation,
+        > = None;
         if let (Some(cx), Some(cy)) = (px, py) {
             if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
                 return refusal;
             }
             let from_zoom = args.bool_or("from_zoom", false);
+            let sensitive_before_px =
+                cua_driver_core::snapshot_compaction::current_global_sensitive_field();
             if let Err(e) = focus_by_pixel(
                 &self.state,
                 pid,
@@ -1000,9 +1005,17 @@ impl Tool for TypeTextTool {
             {
                 return e;
             }
+            sensitive_hit = cua_driver_core::snapshot_compaction::sensitive_hit_from_transition(
+                sensitive_before_px.as_ref(),
+                cua_driver_core::snapshot_compaction::current_global_sensitive_field(),
+            );
             // resolved_elem_idx stays None → the type path below writes to the now-
             // focused element via the background key / AT-SPI rung.
         }
+        if sensitive_hit.is_none() && resolved_elem_idx.is_none() {
+            sensitive_hit = probe_atspi_sensitive_focused(pid, xid);
+        }
+        let secret = secret || sensitive_hit.is_some();
 
         if resolved_elem_idx.is_some() {
             if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
@@ -1259,20 +1272,21 @@ impl Tool for TypeTextTool {
             .await;
             return match result {
                 Ok(Ok(((), report))) => {
-                    let mut extra = serde_json::Map::new();
-                    extra.insert("characters".into(), json!(text_len));
-                    ToolResult::text(format!(
+                    let msg = format!(
                         "Typed {text_len} character(s) as real key events \
                          (delivery_mode=foreground, focus_after={}); not verified — \
                          confirm with a screenshot.{}",
                         report.focus_after.as_str(),
                         report.focus_note()
-                    ))
-                    .with_structured(foreground_structured(
-                        "key_events_fg",
-                        report,
-                        extra,
-                    ))
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("characters".into(), json!(text_len));
+                    let mut structured = foreground_structured("key_events_fg", report, extra);
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        &mut structured,
+                        sensitive_hit.as_ref(),
+                    );
+                    ToolResult::text(msg).with_structured(structured)
                 }
                 Ok(Err(e)) => text_route_error_result("type_text", e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1398,14 +1412,17 @@ impl Tool for TypeTextTool {
             )
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) into the focused widget."
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
+                Ok(Ok(())) => {
+                    let mut structured = type_text_structured("key_events", text_len, false);
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        &mut structured,
+                        sensitive_hit.as_ref(),
+                    );
+                    ToolResult::text(format!(
+                        "Typed {text_len} character(s) into the focused widget."
+                    ))
+                    .with_structured(structured)
+                }
                 Ok(Err(e)) => text_route_error_result("type_text", e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -1553,7 +1570,7 @@ impl Tool for TypeTextTool {
         } else {
             "background"
         };
-        match result {
+        let mut final_result = match result {
             // AT-SPI's boolean acknowledges the EditableText call; it is not a
             // fresh value readback. Keep the result unverifiable and apply the
             // stricter Chromium escalation where appropriate.
@@ -1571,8 +1588,36 @@ impl Tool for TypeTextTool {
             Ok(Err(e)) => text_write_stop_result("type_text", None, &e)
                 .unwrap_or_else(|| input_error_result(e)),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
+        };
+        if let Some(structured) = final_result.structured_content.as_mut() {
+            cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                structured,
+                sensitive_hit.as_ref(),
+            );
         }
+        final_result
     }
+}
+
+/// Probe the in-memory AT-SPI focus log for `pid` using strictly value-free
+/// role metadata (`PasswordText`) and record into the global deduplicator.
+fn probe_atspi_sensitive_focused(
+    pid: u32,
+    xid: u64,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    let Some((role, _)) = crate::atspi::focused_control(pid) else {
+        cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(None);
+        return None;
+    };
+    let probe = cua_driver_core::snapshot_compaction::SensitiveHitProbe {
+        role: Some(role.as_str()),
+        subrole: None,
+        is_password_flag: false,
+        dom_input_type: None,
+        window_id: Some(format!("0x{xid:x}")),
+        element_id: Some(format!("atspi-focused-0x{xid:x}")),
+    };
+    cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(Some(&probe))
 }
 
 /// Background text delivery through the XI2 virtual master keyboard. `None`

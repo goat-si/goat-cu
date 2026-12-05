@@ -39,6 +39,273 @@ pub const REDACTION_RULE_OTP_CODE: &str = "otp_code";
 /// Redaction rule identifier for credential-labeled text inputs (e.g. password/passcode).
 pub const REDACTION_RULE_CREDENTIAL_PATTERN: &str = "credential_pattern";
 
+/// Canonical point-hit sensitive-field rule for macOS Accessibility secure text fields.
+pub const SECURE_RULE_AX_SECURE_TEXT_FIELD: &str = "ax-subrole:secure-text-field";
+
+/// Canonical point-hit sensitive-field rule for Windows UI Automation password controls.
+pub const SECURE_RULE_UIA_IS_PASSWORD: &str = "uia:is-password";
+
+/// Canonical point-hit sensitive-field rule for Linux AT-SPI2 password text controls.
+pub const SECURE_RULE_ATSPI_PASSWORD_TEXT: &str = "atspi:role-password-text";
+
+/// Canonical point-hit sensitive-field rule for DOM `<input type="password">` controls.
+pub const SECURE_RULE_DOM_PASSWORD: &str = "dom:input-type-password";
+
+/// Value-free metadata gathered from a point or focus accessibility hit-test.
+///
+/// Intentionally carries no field value or typed text so classification and
+/// telemetry can never log or echo plaintext secrets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SensitiveHitProbe<'a> {
+    pub role: Option<&'a str>,
+    pub subrole: Option<&'a str>,
+    pub is_password_flag: bool,
+    pub dom_input_type: Option<&'a str>,
+    pub window_id: Option<String>,
+    pub element_id: Option<String>,
+}
+
+/// Structured, value-free sensitive-field event record emitted when a point or
+/// focus guard classifies a password/secure control.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SensitiveFieldEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    pub element_id: String,
+    pub secure_rule: String,
+}
+
+/// Classify a point/focus hit probe into its canonical platform `secure_rule`,
+/// or `None` when the probed element is not a secure password control.
+pub fn classify_point_sensitive_rule(probe: &SensitiveHitProbe<'_>) -> Option<&'static str> {
+    if probe
+        .dom_input_type
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("password"))
+    {
+        return Some(SECURE_RULE_DOM_PASSWORD);
+    }
+
+    if probe.is_password_flag {
+        return Some(SECURE_RULE_UIA_IS_PASSWORD);
+    }
+
+    let subrole_lower = probe.subrole.map(|value| value.trim().to_ascii_lowercase());
+    let role_lower = probe.role.map(|value| value.trim().to_ascii_lowercase());
+
+    if matches!(subrole_lower.as_deref(), Some("axsecuretextfield"))
+        || matches!(role_lower.as_deref(), Some("axsecuretextfield"))
+    {
+        return Some(SECURE_RULE_AX_SECURE_TEXT_FIELD);
+    }
+
+    if matches!(role_lower.as_deref(), Some("passwordedit")) {
+        return Some(SECURE_RULE_UIA_IS_PASSWORD);
+    }
+
+    if matches!(
+        role_lower.as_deref(),
+        Some("password text" | "password_text" | "passwordtext" | "role_password_text")
+    ) {
+        return Some(SECURE_RULE_ATSPI_PASSWORD_TEXT);
+    }
+
+    None
+}
+
+/// Build a value-free [`SensitiveFieldEvent`] from a [`SensitiveHitProbe`] when
+/// the probe matches a canonical sensitive-field rule.
+pub fn classify_sensitive_hit(probe: &SensitiveHitProbe<'_>) -> Option<SensitiveFieldEvent> {
+    let secure_rule = classify_point_sensitive_rule(probe)?;
+    let element_id = probe
+        .element_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("focused")
+        .to_owned();
+    Some(SensitiveFieldEvent {
+        window_id: probe.window_id.clone(),
+        element_id,
+        secure_rule: secure_rule.to_owned(),
+    })
+}
+
+/// Stateful deduplicator for sensitive-field probe events.
+///
+/// Tracks `last_sensitive_field` so repeated probes hitting the same
+/// `(window_id, element_id, secure_rule)` emit once until the target or rule
+/// changes (or a non-sensitive probe clears the active sensitive target).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SensitiveFieldTracker {
+    last_sensitive_field: Option<SensitiveFieldEvent>,
+}
+
+impl SensitiveFieldTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The last observed sensitive-field tuple, if the most recent probe hit a
+    /// sensitive control.
+    pub fn last_sensitive_field(&self) -> Option<&SensitiveFieldEvent> {
+        self.last_sensitive_field.as_ref()
+    }
+
+    /// Observe a classified sensitive-field probe. Returns `Some(event)` only
+    /// when `(window_id, element_id, secure_rule)` differs from
+    /// `last_sensitive_field`.
+    pub fn observe_event(&mut self, event: SensitiveFieldEvent) -> Option<SensitiveFieldEvent> {
+        if self.last_sensitive_field.as_ref() == Some(&event) {
+            return None;
+        }
+        self.last_sensitive_field = Some(event.clone());
+        Some(event)
+    }
+
+    /// Observe a raw value-free probe. Non-sensitive probes clear
+    /// `last_sensitive_field` so a later return to the sensitive control emits
+    /// a fresh event.
+    pub fn observe_probe(&mut self, probe: &SensitiveHitProbe<'_>) -> Option<SensitiveFieldEvent> {
+        match classify_sensitive_hit(probe) {
+            Some(event) => self.observe_event(event),
+            None => {
+                self.last_sensitive_field = None;
+                None
+            }
+        }
+    }
+
+    /// Clear tracked sensitive-field state.
+    pub fn clear(&mut self) {
+        self.last_sensitive_field = None;
+    }
+}
+
+/// Outcome of probing a target point or focused control against a
+/// [`SensitiveFieldTracker`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SensitiveHitObservation {
+    /// Canonical `secure_rule` whenever the target is sensitive, even if the
+    /// event was deduplicated against `last_sensitive_field`.
+    pub secure_rule: &'static str,
+    /// Newly emitted event when `(window_id, element_id, secure_rule)` changed
+    /// since `last_sensitive_field`, or `None` when deduplicated.
+    pub emitted_event: Option<SensitiveFieldEvent>,
+}
+
+impl SensitiveFieldTracker {
+    /// Observe a probe and return both whether the target is sensitive (for
+    /// plaintext suppression) and any newly emitted deduplicated event.
+    pub fn observe_hit(&mut self, probe: &SensitiveHitProbe<'_>) -> Option<SensitiveHitObservation> {
+        let secure_rule = classify_point_sensitive_rule(probe)?;
+        let event = classify_sensitive_hit(probe)?;
+        let emitted_event = self.observe_event(event);
+        Some(SensitiveHitObservation {
+            secure_rule,
+            emitted_event,
+        })
+    }
+
+    /// Record a non-sensitive probe, clearing `last_sensitive_field`.
+    pub fn observe_non_sensitive(&mut self) {
+        self.last_sensitive_field = None;
+    }
+}
+
+fn global_sensitive_field_tracker() -> &'static std::sync::Mutex<SensitiveFieldTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<SensitiveFieldTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(SensitiveFieldTracker::new()))
+}
+
+/// Run `f` against the process-wide deduplicating sensitive-field tracker.
+pub fn with_global_sensitive_field_tracker<R>(f: impl FnOnce(&mut SensitiveFieldTracker) -> R) -> R {
+    let mut tracker = global_sensitive_field_tracker()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    f(&mut tracker)
+}
+
+/// Observe a point/focus probe against the process-wide deduplicating tracker.
+pub fn observe_global_sensitive_hit(
+    probe: Option<&SensitiveHitProbe<'_>>,
+) -> Option<SensitiveHitObservation> {
+    let mut tracker = global_sensitive_field_tracker()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match probe {
+        Some(probe) => match tracker.observe_hit(probe) {
+            Some(observation) => Some(observation),
+            None => {
+                tracker.observe_non_sensitive();
+                None
+            }
+        },
+        None => {
+            tracker.observe_non_sensitive();
+            None
+        }
+    }
+}
+
+/// Snapshot the currently tracked `last_sensitive_field` from the process-wide
+/// deduplicator. Callers that delegate a pixel focus click to `click` can
+/// compare before/after to surface a newly discovered sensitive-field event
+/// without breaking deduplication across repeated tool calls.
+pub fn current_global_sensitive_field() -> Option<SensitiveFieldEvent> {
+    global_sensitive_field_tracker()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .last_sensitive_field()
+        .cloned()
+}
+
+/// Construct a [`SensitiveHitObservation`] when a delegated focus click
+/// transitioned `last_sensitive_field` from `before` to `after`.
+pub fn sensitive_hit_from_transition(
+    before: Option<&SensitiveFieldEvent>,
+    after: Option<SensitiveFieldEvent>,
+) -> Option<SensitiveHitObservation> {
+    let event = after?;
+    let secure_rule = match event.secure_rule.as_str() {
+        SECURE_RULE_AX_SECURE_TEXT_FIELD => SECURE_RULE_AX_SECURE_TEXT_FIELD,
+        SECURE_RULE_UIA_IS_PASSWORD => SECURE_RULE_UIA_IS_PASSWORD,
+        SECURE_RULE_ATSPI_PASSWORD_TEXT => SECURE_RULE_ATSPI_PASSWORD_TEXT,
+        SECURE_RULE_DOM_PASSWORD => SECURE_RULE_DOM_PASSWORD,
+        _ => return None,
+    };
+    let emitted_event = if before == Some(&event) {
+        None
+    } else {
+        Some(event)
+    };
+    Some(SensitiveHitObservation {
+        secure_rule,
+        emitted_event,
+    })
+}
+
+/// Attach a newly emitted value-free `sensitive_field_event` object to a tool's
+/// structured JSON payload without logging or echoing any field plaintext.
+pub fn attach_sensitive_field_event(
+    structured: &mut serde_json::Value,
+    observation: Option<&SensitiveHitObservation>,
+) {
+    let Some(event) = observation.and_then(|obs| obs.emitted_event.as_ref()) else {
+        return;
+    };
+    if let Some(object) = structured.as_object_mut() {
+        object.insert(
+            "sensitive_field_event".to_owned(),
+            serde_json::json!({
+                "window_id": event.window_id,
+                "element_id": event.element_id,
+                "secure_rule": event.secure_rule,
+            }),
+        );
+    }
+}
+
 /// Deduplicated, value-free summary of sensitive fields redacted during an
 /// accessibility snapshot. Never carries raw or partial secret content.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3005,5 +3272,151 @@ mod tests {
         assert!(!json.contains(secret_otp));
         assert!(!json.contains(secret_cred));
         assert!(!json.contains("AnotherSecret999"));
+    }
+
+    #[test]
+    fn point_sensitive_hit_classifies_all_four_canonical_rules() {
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("AXTextField"),
+                subrole: Some("AXSecureTextField"),
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_AX_SECURE_TEXT_FIELD)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("AXSecureTextField"),
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_AX_SECURE_TEXT_FIELD)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("Edit"),
+                is_password_flag: true,
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_UIA_IS_PASSWORD)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("PasswordText"),
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_ATSPI_PASSWORD_TEXT)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("password text"),
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_ATSPI_PASSWORD_TEXT)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                dom_input_type: Some("password"),
+                ..Default::default()
+            }),
+            Some(SECURE_RULE_DOM_PASSWORD)
+        );
+        assert_eq!(
+            classify_point_sensitive_rule(&SensitiveHitProbe {
+                role: Some("AXTextField"),
+                subrole: Some("AXSearchField"),
+                ..Default::default()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn sensitive_field_tracker_deduplicates_until_target_or_rule_changes() {
+        let mut tracker = SensitiveFieldTracker::new();
+        let probe_a = SensitiveHitProbe {
+            role: Some("AXTextField"),
+            subrole: Some("AXSecureTextField"),
+            window_id: Some("win-42".into()),
+            element_id: Some("el-7".into()),
+            ..Default::default()
+        };
+
+        let first = tracker
+            .observe_hit(&probe_a)
+            .expect("first hit classifies sensitive");
+        assert_eq!(first.secure_rule, SECURE_RULE_AX_SECURE_TEXT_FIELD);
+        assert_eq!(
+            first.emitted_event,
+            Some(SensitiveFieldEvent {
+                window_id: Some("win-42".into()),
+                element_id: "el-7".into(),
+                secure_rule: SECURE_RULE_AX_SECURE_TEXT_FIELD.into(),
+            })
+        );
+
+        // Repeated probe on identical (window_id, element_id, secure_rule) is deduplicated.
+        let repeat = tracker
+            .observe_hit(&probe_a)
+            .expect("repeat still classifies sensitive");
+        assert_eq!(repeat.secure_rule, SECURE_RULE_AX_SECURE_TEXT_FIELD);
+        assert_eq!(repeat.emitted_event, None);
+
+        // Changing element_id emits a fresh event.
+        let probe_b = SensitiveHitProbe {
+            element_id: Some("el-8".into()),
+            ..probe_a.clone()
+        };
+        let changed_target = tracker
+            .observe_hit(&probe_b)
+            .expect("changed element classifies sensitive");
+        assert_eq!(
+            changed_target.emitted_event.as_ref().map(|e| e.element_id.as_str()),
+            Some("el-8")
+        );
+
+        // Changing rule on the same element emits a fresh event.
+        let probe_dom = SensitiveHitProbe {
+            dom_input_type: Some("password"),
+            ..probe_b.clone()
+        };
+        let changed_rule = tracker
+            .observe_hit(&probe_dom)
+            .expect("changed rule classifies sensitive");
+        assert_eq!(changed_rule.secure_rule, SECURE_RULE_DOM_PASSWORD);
+        assert_eq!(
+            changed_rule
+                .emitted_event
+                .as_ref()
+                .map(|e| e.secure_rule.as_str()),
+            Some(SECURE_RULE_DOM_PASSWORD)
+        );
+
+        // Non-sensitive probe clears last_sensitive_field so returning to the same target re-emits.
+        assert!(tracker
+            .observe_probe(&SensitiveHitProbe {
+                role: Some("AXTextField"),
+                window_id: Some("win-42".into()),
+                element_id: Some("el-9".into()),
+                ..Default::default()
+            })
+            .is_none());
+        assert!(tracker.last_sensitive_field().is_none());
+
+        let re_entered = tracker
+            .observe_hit(&probe_dom)
+            .expect("re-entering sensitive field after non-sensitive emits again");
+        assert!(re_entered.emitted_event.is_some());
+
+        // Value-free structured attachment contains only window_id, element_id, secure_rule.
+        let mut structured = serde_json::json!({ "effect": "delivered" });
+        attach_sensitive_field_event(&mut structured, Some(&re_entered));
+        assert_eq!(
+            structured["sensitive_field_event"],
+            serde_json::json!({
+                "window_id": "win-42",
+                "element_id": "el-8",
+                "secure_rule": SECURE_RULE_DOM_PASSWORD,
+            })
+        );
     }
 }

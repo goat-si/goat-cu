@@ -217,6 +217,7 @@ mod sheet_dispatch_tests {
                         sheet_press_at: None,
                         scope: ObservationScope::Nothing,
                         hit: None,
+                        sensitive_hit: None,
                         idle_before: None,
                         input_from: std::time::Instant::now(),
                         started: std::time::Instant::now(),
@@ -1219,6 +1220,8 @@ pub(super) struct ClickProbe {
     scope: ObservationScope,
     /// The element under the point for a pixel click, as the public `hit`.
     hit: Option<serde_json::Value>,
+    /// Value-free sensitive-field classification for the hit element (if secure).
+    sensitive_hit: Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation>,
     /// The physical-input clock, read before any baseline: input during the
     /// baseline reads also disqualifies evidence.
     idle_before: Option<u64>,
@@ -1394,6 +1397,73 @@ fn pointer_hit_record(
     (!hit.is_empty()).then_some(serde_json::Value::Object(hit))
 }
 
+/// Owned value-free accessibility fields read during a point or focus hit-test.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AxSensitiveHitFields {
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub window_id: Option<String>,
+    pub element_id: Option<String>,
+}
+
+/// Pure testable sensitive-hit evaluation seam for macOS AX point/focus probes.
+/// Never reads or logs element plaintext values.
+pub(super) fn observe_ax_sensitive_hit_with<F>(
+    probe_fn: F,
+    tracker: &mut cua_driver_core::snapshot_compaction::SensitiveFieldTracker,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation>
+where
+    F: FnOnce() -> Option<AxSensitiveHitFields>,
+{
+    let Some(fields) = probe_fn() else {
+        tracker.observe_non_sensitive();
+        return None;
+    };
+    let probe = cua_driver_core::snapshot_compaction::SensitiveHitProbe {
+        role: fields.role.as_deref(),
+        subrole: fields.subrole.as_deref(),
+        is_password_flag: false,
+        dom_input_type: None,
+        window_id: fields.window_id,
+        element_id: fields.element_id,
+    };
+    match tracker.observe_hit(&probe) {
+        Some(observation) => Some(observation),
+        None => {
+            tracker.observe_non_sensitive();
+            None
+        }
+    }
+}
+
+/// Inspect an `AXUIElementRef` using strictly value-free attributes (`AXRole`,
+/// `AXSubrole`, `AXIdentifier`) and record any sensitive-field hit against the
+/// global deduplicating tracker.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef`.
+pub(super) unsafe fn observe_ax_sensitive_element(
+    element: AXUIElementRef,
+    window_id: Option<u32>,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    let role = copy_string_attr(element, "AXRole");
+    let subrole = copy_string_attr(element, "AXSubrole");
+    let identifier = copy_string_attr(element, "AXIdentifier")
+        .or_else(|| copy_string_attr(element, "AXDOMIdentifier"))
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| Some(format!("ax-ptr:{:x}", element as usize)));
+    let fields = AxSensitiveHitFields {
+        role,
+        subrole,
+        window_id: window_id.map(|wid| wid.to_string()),
+        element_id: identifier,
+    };
+    cua_driver_core::snapshot_compaction::with_global_sensitive_field_tracker(|tracker| {
+        observe_ax_sensitive_hit_with(|| Some(fields), tracker)
+    })
+}
+
 impl ClickProbe {
     /// Read what the click may change. `element` is the element the click is
     /// dispatched to (`None`: nothing is watched); `toggle` when it is a
@@ -1446,6 +1516,7 @@ impl ClickProbe {
             input_from,
             started: std::time::Instant::now(),
             own_post: None,
+            sensitive_hit: None,
         }
     }
 
@@ -1515,13 +1586,25 @@ impl ClickProbe {
                 )
             });
         let mut probe = Self::capture(element, toggle, reads);
-        probe.hit = hit.and_then(|(hit, _)| pointer_hit(hit.0));
+        if let Some((hit_el, _)) = hit {
+            probe.sensitive_hit = observe_ax_sensitive_element(hit_el.0, Some(window_id));
+            probe.hit = pointer_hit(hit_el.0);
+        } else {
+            cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(None);
+        }
         probe
     }
 
     /// The element under the point of a pixel click, as the public `hit`.
     pub(super) fn hit(&self) -> Option<serde_json::Value> {
         self.hit.clone()
+    }
+
+    /// Value-free sensitive-field observation from the pre-click point hit-test.
+    pub(super) fn sensitive_hit(
+        &self,
+    ) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+        self.sensitive_hit.clone()
     }
 
     fn read_once(&self) -> Option<ClickEvidence> {
@@ -1958,16 +2041,30 @@ impl ClickTool {
             let btn = button.clone();
             let desktop_modifiers: Vec<String> = args.str_array("modifier");
             let prompt = PromptInput::from_args(&args);
-            let result =
-                latency::spawn_action_blocking(move || -> anyhow::Result<Option<Value>> {
+            let result = latency::spawn_action_blocking(
+                move || -> anyhow::Result<(
+                    Option<Value>,
+                    Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation>,
+                )> {
                     // The element under the point in the window there, read
                     // before the post, as the public hit.
+                    let mut sensitive_hit = None;
                     let hit = super::desktop_pointer_guard::window_under_point(sx, sy).and_then(
                         |window| unsafe {
-                            element_in_window_at(window.pid, window.window_id, sx, sy)
-                                .and_then(|(element, _)| pointer_hit(element.0))
+                            element_in_window_at(window.pid, window.window_id, sx, sy).and_then(
+                                |(element, _)| {
+                                    sensitive_hit = observe_ax_sensitive_element(
+                                        element.0,
+                                        Some(window.window_id),
+                                    );
+                                    pointer_hit(element.0)
+                                },
+                            )
                         },
                     );
+                    if hit.is_none() {
+                        cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(None);
+                    }
                     // Desktop scope is explicitly foreground and vision-driven: post
                     // at the global HID tap so WindowServer delivers to the window
                     // actually visible at this point. PID-posting here would silently
@@ -1982,20 +2079,25 @@ impl ClickTool {
                         &btn,
                         &modifier_refs,
                     )?;
-                    Ok(hit)
-                })
-                .await;
+                    Ok((hit, sensitive_hit))
+                },
+            )
+            .await;
             let button_label = match button.as_str() {
                 "right" => "right-click",
                 "middle" => "middle-click",
                 _ => "click",
             };
             match result {
-                Ok(Ok(hit)) => {
+                Ok(Ok((hit, sensitive_hit))) => {
                     let mut structured = serde_json::json!({ "path": "cgevent_hid", "verified": false, "effect": "unverifiable" });
                     if let Some(hit) = hit {
                         structured["hit"] = hit;
                     }
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        &mut structured,
+                        sensitive_hit.as_ref(),
+                    );
                     ToolResult::text(format!(
                         "✅ Sent screen-absolute {button_label} at desktop-pixel \
                          ({sx_shot:.0},{sy_shot:.0}) → screen-point ({sx:.0},{sy:.0}) \
@@ -3848,12 +3950,28 @@ impl ClickTool {
                                 ClickProbe::at_point(pid, wid, screen_x, screen_y, reads)
                             });
                         // The element under the point, read before the post.
-                        let hit = match probe.as_ref() {
-                            Some(probe) => probe.hit(),
-                            None => window_id.and_then(|wid| unsafe {
-                                element_in_window_at(pid, wid, screen_x, screen_y)
-                                    .and_then(|(element, _)| pointer_hit(element.0))
-                            }),
+                        let (hit, sensitive_hit) = match probe.as_ref() {
+                            Some(probe) => (probe.hit(), probe.sensitive_hit()),
+                            None => {
+                                let mut observed_sensitive = None;
+                                let hit = window_id.and_then(|wid| unsafe {
+                                    element_in_window_at(pid, wid, screen_x, screen_y).and_then(
+                                        |(element, _)| {
+                                            observed_sensitive = observe_ax_sensitive_element(
+                                                element.0,
+                                                Some(wid),
+                                            );
+                                            pointer_hit(element.0)
+                                        },
+                                    )
+                                });
+                                if hit.is_none() {
+                                    cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(
+                                        None,
+                                    );
+                                }
+                                (hit, observed_sensitive)
+                            }
                         };
                         if let Some(probe) = probe.as_mut() {
                             probe.own_post_starts();
@@ -3947,7 +4065,7 @@ impl ClickTool {
                             if let Some(probe) = probe.as_mut() {
                                 probe.own_post_finished();
                             }
-                            (probe, hit)
+                            (probe, hit, sensitive_hit)
                         })
                     })
                     .await
@@ -3958,9 +4076,11 @@ impl ClickTool {
             // the window watch below run: the observation has its own
             // deadline from delivery.
             let mut hit = None;
+            let mut sensitive_hit = None;
             let (result, observing) = match result {
-                Ok(Ok((probe, posted_hit))) => {
+                Ok(Ok((probe, posted_hit, posted_sensitive))) => {
                     hit = posted_hit;
+                    sensitive_hit = posted_sensitive;
                     (
                         Ok(Ok(())),
                         probe.map(|probe| latency::spawn_action_blocking(move || probe.observe())),
@@ -4047,6 +4167,10 @@ impl ClickTool {
                     if let Some(hit) = hit {
                         structured["hit"] = hit;
                     }
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        &mut structured,
+                        sensitive_hit.as_ref(),
+                    );
                     let result = ToolResult::text(format!(
                         "✅ Posted {button_label} {target} ({}).{read_back}{}",
                         super::pixel_route::delivery_note(route),
@@ -11209,5 +11333,81 @@ mod checked_pointer_press_tests {
         assert_eq!(structured["code"], crate::save_panel::SAVE_PANEL_RESTRICTED);
         assert_eq!(structured["refusal"]["category"], "panel_double_click");
         assert_eq!(structured["effect_started"], false);
+    }
+
+    #[test]
+    fn macos_point_sensitive_hit_classifies_and_deduplicates_without_plaintext() {
+        use cua_driver_core::snapshot_compaction::{
+            attach_sensitive_field_event, SensitiveFieldTracker, SECURE_RULE_AX_SECURE_TEXT_FIELD,
+        };
+
+        let mut tracker = SensitiveFieldTracker::new();
+        let secret_sentinel = "UltraSecretPassword!42";
+
+        // First probe on secure field emits canonical rule.
+        let first = observe_ax_sensitive_hit_with(
+            || {
+                Some(AxSensitiveHitFields {
+                    role: Some("AXTextField".into()),
+                    subrole: Some("AXSecureTextField".into()),
+                    window_id: Some("101".into()),
+                    element_id: Some("login-password".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("secure text field must classify");
+        assert_eq!(first.secure_rule, SECURE_RULE_AX_SECURE_TEXT_FIELD);
+        assert!(first.emitted_event.is_some());
+
+        let mut structured = serde_json::json!({ "effect": "unverifiable" });
+        attach_sensitive_field_event(&mut structured, Some(&first));
+        let serialized = serde_json::to_string(&structured).unwrap();
+        assert!(!serialized.contains(secret_sentinel));
+        assert_eq!(
+            structured["sensitive_field_event"]["secure_rule"],
+            SECURE_RULE_AX_SECURE_TEXT_FIELD
+        );
+        assert_eq!(structured["sensitive_field_event"]["window_id"], "101");
+        assert_eq!(
+            structured["sensitive_field_event"]["element_id"],
+            "login-password"
+        );
+
+        // Repeat probe on same target deduplicates event emission while keeping classification.
+        let repeat = observe_ax_sensitive_hit_with(
+            || {
+                Some(AxSensitiveHitFields {
+                    role: Some("AXTextField".into()),
+                    subrole: Some("AXSecureTextField".into()),
+                    window_id: Some("101".into()),
+                    element_id: Some("login-password".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("repeat probe remains sensitive");
+        assert!(repeat.emitted_event.is_none());
+
+        // Different element emits a fresh event.
+        let next_field = observe_ax_sensitive_hit_with(
+            || {
+                Some(AxSensitiveHitFields {
+                    role: Some("AXSecureTextField".into()),
+                    subrole: None,
+                    window_id: Some("101".into()),
+                    element_id: Some("confirm-password".into()),
+                })
+            },
+            &mut tracker,
+        )
+        .expect("changed element classifies");
+        assert_eq!(
+            next_field
+                .emitted_event
+                .as_ref()
+                .map(|event| event.element_id.as_str()),
+            Some("confirm-password")
+        );
     }
 }

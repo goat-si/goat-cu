@@ -268,6 +268,9 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
+        let mut px_sensitive_hit: Option<
+            cua_driver_core::snapshot_compaction::SensitiveHitObservation,
+        > = None;
         {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -281,6 +284,8 @@ impl Tool for TypeTextTool {
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let sensitive_before_px =
+                    cua_driver_core::snapshot_compaction::current_global_sensitive_field();
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -297,6 +302,11 @@ impl Tool for TypeTextTool {
                 {
                     return e;
                 }
+                px_sensitive_hit =
+                    cua_driver_core::snapshot_compaction::sensitive_hit_from_transition(
+                        sensitive_before_px.as_ref(),
+                        cua_driver_core::snapshot_compaction::current_global_sensitive_field(),
+                    );
                 // elem_idx stays None → the type path below writes to the now-
                 // focused element via the WM_CHAR (key_events) rung.
             }
@@ -482,17 +492,24 @@ impl Tool for TypeTextTool {
                 Err(error) => (Err(error), false),
             };
             return crate::input::escape_abort::annotate(match r {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
-                ))
-                .with_structured(serde_json::json!({
-                    "path": "key_events",
-                    "characters": text_len,
-                    // Foreground SendInput delivered, but with no read-back the
-                    // driver can't confirm the effect → unverifiable. No escalation:
-                    // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
-                    "effect": "unverifiable",
-                })),
+                Ok(Ok(())) => {
+                    let mut structured = serde_json::json!({
+                        "path": "key_events",
+                        "characters": text_len,
+                        // Foreground SendInput delivered, but with no read-back the
+                        // driver can't confirm the effect → unverifiable. No escalation:
+                        // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
+                        "effect": "unverifiable",
+                    });
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        &mut structured,
+                        px_sensitive_hit.as_ref(),
+                    );
+                    ToolResult::text(format!(
+                        "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
+                    ))
+                    .with_structured(structured)
+                }
                 Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::uia_mutation::chain_error(e.to_string(),
                     json!({"path":"uia", "verified":false}),
                     [cua_driver_core::mutation::WriteOutcome::StopUncertain(cua_driver_core::mutation::Reason::Unknown)], true),
@@ -750,6 +767,7 @@ impl Tool for TypeTextTool {
         let verify_pid = pid;
         let verify_idx = elem_idx;
         let delay_ms = _delay_ms;
+        let should_probe_focused_sensitive = px_sensitive_hit.is_none();
         let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();
             move || {
@@ -799,12 +817,18 @@ impl Tool for TypeTextTool {
                     after.as_deref(),
                     &text_for_post,
                 );
-                (post_res, before, after, observed)
+                let focused_sensitive_hit = if should_probe_focused_sensitive {
+                    probe_uia_sensitive_focused(verify_pid, hwnd)
+                } else {
+                    None
+                };
+                (post_res, before, after, observed, focused_sensitive_hit)
             }
         })
         .await;
         match result {
-            Ok((Ok(()), before, after, observed)) => {
+            Ok((Ok(()), before, after, observed, focused_sensitive_hit)) => {
+                let sensitive_hit = px_sensitive_hit.or(focused_sensitive_hit);
                 // Three-way verdict. Crucially, "couldn't read the field" is NOT
                 // the same as "the text didn't land": on Windows, UIA's
                 // GetFocusedElement is system-wide (unlike macOS's per-app
@@ -816,7 +840,7 @@ impl Tool for TypeTextTool {
                 // requested text is useful evidence, but the insertion point is
                 // unknowable on WM_CHAR. Keep the action unverifiable so callers
                 // prove final state from a fresh snapshot before any retry.
-                match (&before, &after) {
+                let mut res = match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
                          ({_delay_ms}ms delay; the field now contains the \
@@ -867,9 +891,16 @@ impl Tool for TypeTextTool {
                                        shows the text didn't land."
                         },
                     })),
+                };
+                if let Some(structured) = res.structured_content.as_mut() {
+                    cua_driver_core::snapshot_compaction::attach_sensitive_field_event(
+                        structured,
+                        sensitive_hit.as_ref(),
+                    );
                 }
+                res
             }
-            Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
+            Ok((Err(e), _, _, _, _)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
@@ -1368,6 +1399,57 @@ fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
         }
     }
     value
+}
+
+/// Probe the currently focused UIA element for `expect_pid` using strictly
+/// value-free metadata (`CurrentIsPassword`, `CurrentAutomationId`; never
+/// `ValuePattern`).
+fn probe_uia_sensitive_focused(
+    expect_pid: u32,
+    hwnd: u64,
+) -> Option<cua_driver_core::snapshot_compaction::SensitiveHitObservation> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let fields = (|| -> Option<super::click::UiaSensitiveHitFields> {
+        let uia = crate::uia::client::new_uia_client().ok()?;
+        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+        if unsafe { focused.CurrentProcessId() }.ok()? as u32 != expect_pid {
+            return None;
+        }
+        let is_password = unsafe { focused.CurrentIsPassword() }
+            .ok()
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+        let element_id = unsafe { focused.CurrentAutomationId() }
+            .ok()
+            .map(|b| b.to_string())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Some(format!("uia-hwnd-0x{hwnd:x}")));
+        Some(super::click::UiaSensitiveHitFields {
+            is_password,
+            window_id: Some(format!("0x{hwnd:x}")),
+            element_id,
+        })
+    })();
+    if coinit_ok {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    let Some(fields) = fields else {
+        cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(None);
+        return None;
+    };
+    let probe = cua_driver_core::snapshot_compaction::SensitiveHitProbe {
+        role: None,
+        subrole: None,
+        is_password_flag: fields.is_password,
+        dom_input_type: None,
+        window_id: fields.window_id,
+        element_id: fields.element_id,
+    };
+    cua_driver_core::snapshot_compaction::observe_global_sensitive_hit(Some(&probe))
 }
 
 #[cfg(test)]
