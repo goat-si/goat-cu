@@ -133,6 +133,20 @@ impl Tool for PressKeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // The px form sends a focus click before the key; a refusal after
+        // it must not claim that nothing was sent.
+        let focus_sent = std::sync::atomic::AtomicBool::new(false);
+        let result = self.press(args, &focus_sent).await;
+        if focus_sent.load(std::sync::atomic::Ordering::Acquire) {
+            crate::input_refusal::after_sent_input(result, "focus_click")
+        } else {
+            result
+        }
+    }
+}
+
+impl PressKeyTool {
+    async fn press(&self, args: Value, focus_sent: &std::sync::atomic::AtomicBool) -> ToolResult {
         use crate::input::delivery::{DeliveryMode, EventKind};
         use cua_driver_core::tool_args::ArgsExt;
         if args.get("scope").and_then(Value::as_str) == Some("desktop")
@@ -281,20 +295,6 @@ impl Tool for PressKeyTool {
                 "Pass either element_token (ax) or x,y (px) to press_key, not both.",
             );
         }
-        if px_point.is_some() {
-            // The focus click's final point is computed later; without it the
-            // dialog guard treats the click as one that may commit.
-            if let Err(refusal) = crate::input_preflight::check(
-                &args,
-                hwnd,
-                &crate::save_panel::DialogInput::Click {
-                    screen_point: None,
-                    double: false,
-                },
-            ) {
-                return refusal;
-            }
-        }
         if let Err(refusal) = crate::input_preflight::check(
             &args,
             hwnd,
@@ -352,6 +352,20 @@ impl Tool for PressKeyTool {
                 .await
                 {
                     return e;
+                }
+                focus_sent.store(true, std::sync::atomic::Ordering::Release);
+                // The click may have changed what the key commits: selecting
+                // a file fills a file dialog's name box, and focus can move to
+                // another window. Check the target again right before the key.
+                if let Err(refusal) = crate::input_preflight::check(
+                    &args,
+                    hwnd,
+                    &crate::save_panel::DialogInput::Key {
+                        key: &key,
+                        modifiers: &mods,
+                    },
+                ) {
+                    return refusal;
                 }
                 true
             }
@@ -520,7 +534,7 @@ impl Tool for PressKeyTool {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()),
+                Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => crate::input_refusal::with_prior_inputs(crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()), &crate::input_refusal::prior_inputs(&e)),
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => crate::input::keyboard::foreground_input_error(e),
                 Ok(Err(e)) => keyboard_dispatch_error(e),
                 Err(e)     => keyboard_join_error(e),

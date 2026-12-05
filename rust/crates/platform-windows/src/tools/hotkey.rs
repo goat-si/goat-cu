@@ -125,6 +125,20 @@ impl Tool for HotkeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // The px form sends a focus click first; a refusal after it must not
+        // claim that nothing was sent.
+        let focus_sent = std::sync::atomic::AtomicBool::new(false);
+        let result = self.run(args, &focus_sent).await;
+        if focus_sent.load(std::sync::atomic::Ordering::Acquire) {
+            crate::input_refusal::after_sent_input(result, "focus_click")
+        } else {
+            result
+        }
+    }
+}
+
+impl HotkeyTool {
+    async fn run(&self, args: Value, focus_sent: &std::sync::atomic::AtomicBool) -> ToolResult {
         use crate::input::delivery::{DeliveryMode, EventKind};
         use cua_driver_core::tool_args::ArgsExt;
         if args.get("scope").and_then(Value::as_str) == Some("desktop")
@@ -307,20 +321,6 @@ impl Tool for HotkeyTool {
         // array as the caller supplied it (modifiers + non-modifier in order).
         let key_display = full_keys.join("+");
 
-        // Before the px form's focus click: that click is input too, and its
-        // final point is computed later.
-        if args.get("x").is_some() && args.get("y").is_some() {
-            if let Err(refusal) = crate::input_preflight::check(
-                &args,
-                hwnd,
-                &crate::save_panel::DialogInput::Click {
-                    screen_point: None,
-                    double: false,
-                },
-            ) {
-                return refusal;
-            }
-        }
         if let Err(refusal) = crate::input_preflight::check(
             &args,
             hwnd,
@@ -381,6 +381,16 @@ impl Tool for HotkeyTool {
                 .await
                 {
                     return e;
+                }
+                focus_sent.store(true, std::sync::atomic::Ordering::Release);
+                // The click may have changed what the input commits (selecting a file
+                // fills a file dialog's name box): check the target again right before.
+                if let Err(refusal) = crate::input_preflight::check(
+                    &args,
+                    hwnd,
+                    &crate::save_panel::DialogInput::Hotkey { keys: &full_keys },
+                ) {
+                    return refusal;
                 }
                 true
             } else {
@@ -593,7 +603,10 @@ impl Tool for HotkeyTool {
                  (Win32 target)."
                 )),
                 Ok(Err(e)) if e.downcast_ref::<FocusUncertain>().is_some() => {
-                    crate::uia_mutation::foreground_focus_uncertain_result(e.to_string())
+                    crate::input_refusal::with_prior_inputs(
+                        crate::uia_mutation::foreground_focus_uncertain_result(e.to_string()),
+                        &crate::input_refusal::prior_inputs(&e),
+                    )
                 }
                 Ok(Err(e)) if crate::input::keyboard::is_foreground_envelope(&e) => {
                     crate::input::keyboard::foreground_input_error(e)

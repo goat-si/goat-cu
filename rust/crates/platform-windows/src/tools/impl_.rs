@@ -1181,6 +1181,12 @@ fn wait_for_cached_element_keyboard_focus(
 }
 
 pub(crate) fn keyboard_dispatch_error(e: anyhow::Error) -> ToolResult {
+    // Input sent before the failure (a focus click, an activation assist).
+    let prior = crate::input_refusal::prior_inputs(&e);
+    crate::input_refusal::with_prior_inputs(keyboard_dispatch_result(e), &prior)
+}
+
+fn keyboard_dispatch_result(e: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::input_refusal::refusal_from_error(&e) {
         return refusal;
     }
@@ -1254,7 +1260,21 @@ pub(crate) fn focus_cached_element_for_foreground(
         crate::uia_mutation::FocusRoute::ClickBeforeSend => {}
     }
     if let Some((x, y)) = click_point {
-        crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
+        // In a file dialog this click could press a button or change the
+        // folder or selection after the key was checked against them, so it
+        // is refused: click the element first (that click is checked), then
+        // send the key (checked against the new state).
+        if crate::save_panel::is_file_dialog(hwnd) {
+            return Err(crate::input_refusal::InputRefused::new(
+                crate::input_refusal::SAVE_PANEL_RESTRICTED,
+                "element_focus_click_in_file_dialog",
+                "Focusing this file-dialog element needs a click, which could change the dialog after the input was checked. Nothing was sent. Click the element first, then send the input.",
+            )
+            .into());
+        }
+        // The helper records the click (even a partly sent one) for the
+        // enclosing keyboard transaction to report.
+        crate::input::mouse::send_click_synthesized_no_assist(hwnd, x, y)?;
         if wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(500)) {
             return Ok(());
         }

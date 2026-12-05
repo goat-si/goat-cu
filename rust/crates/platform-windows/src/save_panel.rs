@@ -118,6 +118,60 @@ fn is_single_click(input: &DialogInput<'_>) -> bool {
     matches!(input, DialogInput::Click { double: false, .. })
 }
 
+/// Whether this input can commit the dialog (save or open its destination).
+/// Edits that cannot commit stay allowed while the name is still incomplete,
+/// so a prefilled or half-typed name without an extension can be finished.
+/// `click_misses_commit_targets`: a hit test showed a single click lands on
+/// a control that cannot commit ([`click_cannot_commit`]).
+pub fn may_commit(input: &DialogInput<'_>, click_misses_commit_targets: bool) -> bool {
+    let commits = |key: &str| {
+        ["enter", "return", "space", "spacebar"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            // Alt chords reach button accelerators such as Save.
+            || key.eq_ignore_ascii_case("alt")
+    };
+    match input {
+        DialogInput::Click { double, .. } => *double || !click_misses_commit_targets,
+        DialogInput::Key { key, modifiers } => {
+            commits(key) || modifiers.iter().any(|modifier| commits(modifier))
+        }
+        DialogInput::Hotkey { keys } => keys.iter().any(|key| commits(key)),
+        DialogInput::TypeText { text } => text.contains(['\r', '\n']),
+        DialogInput::SetValue { .. } => false,
+        DialogInput::Generic => true,
+    }
+}
+
+/// The file names a committing input would commit: the current name, or for
+/// typed text with a line break, the text before it (appended to the current
+/// name or replacing a selection).
+pub fn committed_names(input: &DialogInput<'_>, current: &str) -> Vec<String> {
+    if let DialogInput::TypeText { text } = input {
+        let first = text.split(['\r', '\n']).next().unwrap_or("").trim();
+        if !first.is_empty() {
+            return vec![format!("{current}{first}"), first.to_owned()];
+        }
+    }
+    vec![current.to_owned()]
+}
+
+/// Controls a click cannot commit through: the name and file-type boxes, the
+/// navigation tree, toolbars (the address bar), labels and scroll bars. Any
+/// button or other control may save or open, whatever its id.
+pub fn click_cannot_commit(class: &str) -> bool {
+    matches!(
+        class,
+        "Edit"
+            | "ComboBox"
+            | "ComboBoxEx32"
+            | "SysTreeView32"
+            | "ToolbarWindow32"
+            | "Static"
+            | "ScrollBar"
+    )
+}
+
 fn is_plain_escape(input: &DialogInput<'_>) -> bool {
     match input {
         DialogInput::Key { key, modifiers } => {
@@ -312,31 +366,55 @@ fn filter_has_restricted_extension(filter: &str) -> bool {
     })
 }
 
-// None means no filter applies; Some(None) means the filter control was not
-// found or its selection could not be read. An empty name commits nothing.
-fn check_file_type(filter: Option<Option<&str>>, filename: &str) -> Result<(), InputRefused> {
-    match filter {
-        Some(Some(value)) if filter_has_restricted_extension(value) => {
-            Err(refusal("restricted_destination").with("rule", "restricted_file_type"))
-        }
-        Some(None)
-            if names(filename).is_none_or(|names| {
-                names.iter().any(|name| {
-                    let last = name
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches(['.', ' ']);
-                    !last.is_empty()
-                        && !last
-                            .rsplit_once('.')
-                            .is_some_and(|(_, ext)| !ext.is_empty())
-                })
-            }) =>
+fn check_file_type(filter: Option<&str>, filename: &str) -> Result<(), InputRefused> {
+    let names = names(filename).ok_or_else(|| refusal("folder_unreadable"))?;
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        let last = name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ']);
+        if !last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| !ext.is_empty())
         {
-            Err(refusal("file_type_unreadable"))
+            return Err(refusal("restricted_destination").with("rule", "extension_required"));
         }
-        _ => Ok(()),
+    }
+    if names.iter().any(|name| !name.is_empty())
+        && filter.is_some_and(filter_has_restricted_extension)
+    {
+        return Err(refusal("restricted_destination").with("rule", "restricted_file_type"));
+    }
+    Ok(())
+}
+
+/// The extension and file-type rules for one committed name. A name that is
+/// an existing folder navigates into it instead of saving, so only the folder
+/// rules (checked separately) apply to it.
+fn check_committed_name(
+    filter: Option<&str>,
+    name: &str,
+    existing_directory: bool,
+) -> Result<(), InputRefused> {
+    if existing_directory {
+        return Ok(());
+    }
+    check_file_type(filter, name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DestinationAttributes {
+    Exists,
+    Missing,
+    Unverifiable,
+}
+
+fn classify_destination_attributes(error: Option<u32>) -> DestinationAttributes {
+    match error {
+        None => DestinationAttributes::Exists,
+        Some(2 | 3) => DestinationAttributes::Missing,
+        Some(_) => DestinationAttributes::Unverifiable,
     }
 }
 
@@ -410,15 +488,58 @@ pub fn decide(
     Ok(())
 }
 
+/// Whether `hwnd`'s top-level window is a file dialog, by the same test as
+/// [`refuse_input`]. A window whose class cannot be read counts as one.
+#[cfg(target_os = "windows")]
+pub fn is_file_dialog(hwnd: u64) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, GA_ROOT,
+    };
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        (*(data.0 as *mut Vec<HWND>)).push(hwnd);
+        BOOL(1)
+    }
+    unsafe fn class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    }
+    unsafe {
+        let root = GetAncestor(HWND(hwnd as usize as *mut _), GA_ROOT);
+        if root.0.is_null() {
+            return true;
+        }
+        let root_class = class(root);
+        if root_class.is_empty() {
+            return true;
+        }
+        if root_class != "#32770" {
+            return false;
+        }
+        let mut children = Vec::new();
+        let _ = EnumChildWindows(
+            Some(root),
+            Some(collect),
+            LPARAM(&mut children as *mut _ as isize),
+        );
+        children.iter().any(|&child| {
+            class(child) == "SHELLDLL_DefView" || [1148, 1152, 1120].contains(&GetDlgCtrlID(child))
+        })
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefused> {
     use windows::core::{BOOL, GUID, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
-        OPEN_EXISTING, VOLUME_NAME_DOS,
+        CreateFileW, GetFileAttributesW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        VOLUME_NAME_DOS,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -485,6 +606,11 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         let value = ptr.to_string().ok();
         CoTaskMemFree(Some(ptr.0.cast()));
         value
+    }
+    unsafe fn is_existing_directory(path: &str) -> bool {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let attributes = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
     unsafe fn resolve_directory(path: &str) -> Option<String> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -584,6 +710,7 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
         }
         let mut cancel_hit = false;
         let mut item_list_hit = false;
+        let mut click_misses_commit_targets = false;
         if let DialogInput::Click {
             screen_point: Some((x, y)),
             ..
@@ -601,6 +728,14 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     &class(first),
                     GetParent(first).ok() == Some(root),
                 );
+                if item_list_hit && is_single_click(input) {
+                    // A click on an item can open it (the shell's single-click
+                    // setting, or an accessibility Invoke of the item), which
+                    // commits a name the guard has not seen. Typing the name
+                    // into the name box works and is checked.
+                    return Err(refusal("item_list_click"));
+                }
+                click_misses_commit_targets = click_cannot_commit(&class(first));
             }
         }
         let facts = DialogFacts {
@@ -666,12 +801,15 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
                     .copied()
                     .find(|&w| class(w) == "ComboBox" && looks_like_filter(w))
             });
-        // A filter control that cannot be identified may still append an
-        // extension, so it counts as unreadable.
         let selected = filter.and_then(|w| selected_filter(w));
         let candidates = candidate_names(input, &state.filename);
-        for candidate in &candidates {
-            check_file_type(Some(selected.as_deref()), candidate)?;
+        // The extension and file-type rules apply to what the input commits.
+        if may_commit(input, click_misses_commit_targets) {
+            for name in committed_names(input, &state.filename) {
+                let directory = normalize(&destination_path(&state.folder, &name))
+                    .is_ok_and(|path| is_existing_directory(&path));
+                check_committed_name(selected.as_deref(), &name, directory)?;
+            }
         }
         let resolve_known = |path: &str| resolve_directory(path).and_then(|p| final_path(&p).ok());
         let resolved_folders = KnownFolders {
@@ -686,21 +824,45 @@ pub fn refuse_input(hwnd: u64, input: &DialogInput<'_>) -> Result<(), InputRefus
             for name in names(candidate).ok_or_else(|| refusal("folder_unreadable"))? {
                 let path = normalize(&destination_path(&state.folder, name))
                     .map_err(|_| refusal("folder_unreadable"))?;
-                let (parent, leaf) = path
-                    .rsplit_once('\\')
-                    .ok_or_else(|| refusal("folder_unreadable"))?;
-                let parent = if parent.len() == 2 && parent.ends_with(':') {
-                    format!("{parent}\\")
-                } else {
-                    parent.to_owned()
+                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                let attributes = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+                let error = (attributes == INVALID_FILE_ATTRIBUTES).then(|| GetLastError().0);
+                let resolved = match classify_destination_attributes(error) {
+                    DestinationAttributes::Unverifiable => {
+                        return Err(
+                            refusal("folder_unreadable").with("rule", "destination_unverifiable")
+                        )
+                    }
+                    DestinationAttributes::Exists => {
+                        // Hard links cannot be distinguished from ordinary files and are not covered.
+                        let final_name = resolve_directory(&path).ok_or_else(|| {
+                            refusal("folder_unreadable").with("rule", "destination_unverifiable")
+                        })?;
+                        final_path(&final_name).map_err(|rule| {
+                            refusal("restricted_destination")
+                                .with("path", final_name)
+                                .with("rule", rule)
+                        })?
+                    }
+                    DestinationAttributes::Missing => {
+                        let (parent, leaf) = path
+                            .rsplit_once('\\')
+                            .ok_or_else(|| refusal("folder_unreadable"))?;
+                        let parent = if parent.len() == 2 && parent.ends_with(':') {
+                            format!("{parent}\\")
+                        } else {
+                            parent.to_owned()
+                        };
+                        let resolved = resolve_directory(&parent)
+                            .ok_or_else(|| refusal("folder_unreadable"))?;
+                        let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
+                            refusal("restricted_destination")
+                                .with("path", path.clone())
+                                .with("rule", rule)
+                        })?;
+                        resolved
+                    }
                 };
-                let resolved =
-                    resolve_directory(&parent).ok_or_else(|| refusal("folder_unreadable"))?;
-                let resolved = join_resolved_parent(&resolved, leaf).map_err(|rule| {
-                    refusal("restricted_destination")
-                        .with("path", path.clone())
-                        .with("rule", rule)
-                })?;
                 if let Err((rule, normalized)) = restricted(&resolved, &resolved_folders) {
                     return Err(refusal("restricted_destination")
                         .with("path", normalized)
@@ -766,20 +928,42 @@ mod tests {
     }
     #[test]
     fn selected_file_type_fails_closed() {
-        assert!(check_file_type(Some(Some("Programs (*.exe;*.com)")), "a.txt").is_err());
-        assert!(check_file_type(Some(Some("Text Documents (*.txt)")), "a").is_ok());
-        assert!(check_file_type(Some(Some("All Files (*.*)")), "a").is_ok());
+        for filter in [
+            None,
+            Some("All Files (*.*)"),
+            Some("Applications"),
+            Some("Programs (*.exe;*.com)"),
+        ] {
+            for name in ["a", "a.  ", r#""a.txt" "b""#] {
+                let err = check_file_type(filter, name).unwrap_err();
+                assert_eq!(err.reason, "restricted_destination");
+                assert_eq!(err.detail["rule"], "extension_required");
+            }
+            assert!(check_file_type(filter, "").is_ok());
+        }
+        let err = check_file_type(Some("Programs (*.exe;*.com)"), "a.txt").unwrap_err();
+        assert_eq!(err.detail["rule"], "restricted_file_type");
+        assert!(check_file_type(Some("Applications"), "a.txt").is_ok());
+        assert!(check_file_type(None, "a.txt").is_ok());
+    }
+    #[test]
+    fn destination_attribute_errors_fail_closed() {
         assert_eq!(
-            check_file_type(Some(None), "a").unwrap_err().reason,
-            "file_type_unreadable"
+            classify_destination_attributes(None),
+            DestinationAttributes::Exists
         );
-        assert!(check_file_type(Some(None), "a.txt").is_ok());
-        assert!(check_file_type(None, "a").is_ok());
-        assert!(check_file_type(Some(None), r#""a.txt" "b""#).is_err());
-        assert!(
-            check_file_type(Some(None), "").is_ok(),
-            "an empty name box commits nothing, so folder navigation stays possible"
-        );
+        for code in [2, 3] {
+            assert_eq!(
+                classify_destination_attributes(Some(code)),
+                DestinationAttributes::Missing
+            );
+        }
+        for code in [0, 5, 32, u32::MAX] {
+            assert_eq!(
+                classify_destination_attributes(Some(code)),
+                DestinationAttributes::Unverifiable
+            );
+        }
     }
     #[test]
     fn destination_restrictions_cover_evasive_paths() {
@@ -985,7 +1169,7 @@ mod tests {
         for name in ["a.js", "a.JSE", "a.wsh", "a.msc", "a.cpl", "a.msp", "a.inf"] {
             assert!(check(r"C:\Users\u\Documents", name).is_err(), "{name}");
         }
-        assert!(check_file_type(Some(Some("Scripts (*.js)")), "a").is_err());
+        assert!(check_file_type(Some("Scripts (*.js)"), "a.txt").is_err());
         assert!(check(r"C:\Users\u\Documents", "notes.json").is_ok());
     }
 
@@ -1132,5 +1316,111 @@ mod tests {
             Some(&folders())
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_committing_input_needs_an_explicit_extension() {
+        let none: &[String] = &[];
+        let key =
+            |key: &'static str, modifiers: &'static [String]| DialogInput::Key { key, modifiers };
+        // Typing, Backspace and value writes into a prefilled "Untitled" or a
+        // half-typed "report" do not commit, so the name can be finished.
+        assert!(!may_commit(
+            &DialogInput::TypeText { text: "report" },
+            false
+        ));
+        assert!(!may_commit(&DialogInput::TypeText { text: ".txt" }, false));
+        assert!(!may_commit(&key("backspace", none), false));
+        assert!(!may_commit(
+            &DialogInput::SetValue { value: "report" },
+            false
+        ));
+        // A click known to land off the OK button and the item list.
+        assert!(!may_commit(
+            &DialogInput::Click {
+                screen_point: Some((1, 1)),
+                double: false
+            },
+            true
+        ));
+        // These can commit.
+        assert!(may_commit(&key("enter", none), false));
+        assert!(may_commit(&key("space", none), false));
+        assert!(may_commit(
+            &DialogInput::TypeText { text: "report\n" },
+            false
+        ));
+        assert!(may_commit(
+            &DialogInput::Click {
+                screen_point: None,
+                double: false
+            },
+            false
+        ));
+        assert!(may_commit(&DialogInput::Generic, true));
+        let alt_s = vec!["alt".to_string(), "s".to_string()];
+        assert!(may_commit(&DialogInput::Hotkey { keys: &alt_s }, false));
+    }
+
+    #[test]
+    fn committed_names_follow_typed_text() {
+        assert_eq!(
+            committed_names(&DialogInput::TypeText { text: ".txt\n" }, "report"),
+            vec!["report.txt".to_string(), ".txt".to_string()]
+        );
+        assert_eq!(
+            committed_names(&DialogInput::TypeText { text: "\n" }, "Untitled"),
+            vec!["Untitled".to_string()]
+        );
+        let none: &[String] = &[];
+        assert_eq!(
+            committed_names(
+                &DialogInput::Key {
+                    key: "enter",
+                    modifiers: none
+                },
+                "report.txt"
+            ),
+            vec!["report.txt".to_string()]
+        );
+        // Finishing a half-typed name passes the extension rule once committed.
+        for name in committed_names(&DialogInput::TypeText { text: ".txt\n" }, "report")
+            .iter()
+            .take(1)
+        {
+            assert!(check_file_type(None, name).is_ok());
+        }
+        assert!(check_file_type(None, "Untitled").is_err());
+    }
+
+    #[test]
+    fn only_controls_that_cannot_commit_exempt_a_click() {
+        for class in [
+            "Edit",
+            "ComboBox",
+            "SysTreeView32",
+            "ToolbarWindow32",
+            "Static",
+        ] {
+            assert!(click_cannot_commit(class), "{class}");
+        }
+        // Any button may save or open, whatever its control id, and so may an
+        // unknown control.
+        for class in ["Button", "DirectUIHWND", "SHELLDLL_DefView", ""] {
+            assert!(!click_cannot_commit(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn typing_a_folder_name_navigates_but_a_file_name_needs_an_extension() {
+        assert!(check_committed_name(None, "Documents", true).is_ok());
+        assert_eq!(
+            check_committed_name(None, "Documents", false)
+                .unwrap_err()
+                .detail["rule"],
+            "extension_required"
+        );
+        assert!(check_committed_name(Some("Programs (*.exe)"), "Documents", true).is_ok());
+        assert!(check_committed_name(None, "report.txt", false).is_ok());
     }
 }

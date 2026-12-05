@@ -87,6 +87,24 @@ pub fn point_hits_target(
     target_pid != 0 && target_pid == hit_pid && !hit_is_dialog
 }
 
+/// The foreground window that keyboard input aimed at \`target_root\` may
+/// reach instead: a window the target owns (its dialogs and prompts), which
+/// the foreground keyboard path accepts as a recipient. \`owners\` is the
+/// foreground window's owner chain, nearest first.
+pub fn owned_recipient(target_root: u64, foreground_root: u64, owners: &[u64]) -> Option<u64> {
+    (target_root != 0
+        && foreground_root != 0
+        && foreground_root != target_root
+        && owners.contains(&target_root))
+    .then_some(foreground_root)
+}
+
+/// Whether a desktop-scope click still reaches the exact window that was
+/// checked for it.
+pub fn same_recipient(checked_root: u64, hit_root: u64) -> bool {
+    checked_root != 0 && checked_root == hit_root
+}
+
 /// The top-level window a real click at a screen point reaches: hidden and
 /// click-through windows (the Driver's own cursor overlay among them) are
 /// skipped the way the system skips them for mouse input, and so are cloaked
@@ -416,6 +434,11 @@ mod tests {
     #[test]
     fn hit_test_accepts_only_target_root_or_process() {
         assert!(point_hits_target(1, 2, 1, 3, false));
+        // Desktop scope accepts only the exact window that was checked, not
+        // a popup of the same process that appeared meanwhile.
+        assert!(same_recipient(1, 1));
+        assert!(!same_recipient(1, 4));
+        assert!(!same_recipient(0, 0));
         assert!(
             point_hits_target(1, 2, 1, 2, true),
             "the target itself may be a dialog"
@@ -430,5 +453,13 @@ mod tests {
         );
         assert!(!point_hits_target(1, 2, 4, 3, false));
         assert!(!point_hits_target(0, 0, 0, 0, false));
+    }
+
+    #[test]
+    fn an_owned_foreground_window_is_a_keyboard_recipient() {
+        assert_eq!(owned_recipient(1, 7, &[3, 1]), Some(7));
+        assert_eq!(owned_recipient(1, 7, &[3]), None, "not owned by the target");
+        assert_eq!(owned_recipient(1, 1, &[1]), None, "the target itself");
+        assert_eq!(owned_recipient(0, 7, &[0]), None);
     }
 }
