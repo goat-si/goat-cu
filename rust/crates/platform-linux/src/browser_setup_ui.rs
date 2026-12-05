@@ -333,28 +333,31 @@ fn trusted_setup_navigation(
                         identity.is_some() && identity == field.identity,
                     )
                 };
-                for (index, input) in inputs.iter().enumerate() {
-                    if index > 0 {
+                let send_input = |input: &AddressInput<'_>| match (input, wayland) {
+                    (AddressInput::Ctrl(key), true) => {
+                        crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])
+                    }
+                    (AddressInput::Ctrl(key), false) => {
+                        crate::input::send_key_xtest(key, &["ctrl"])
+                    }
+                    (AddressInput::Text(text), _) => crate::wayland::type_text_focused(text),
+                };
+                crate::browser_setup_guard::run_steps(verify_omnibox, |step| match step {
+                    "select" => send_input(&inputs[0]),
+                    "paste" => {
                         std::thread::sleep(Duration::from_millis(60));
+                        send_input(&inputs[1])
                     }
-                    verify_omnibox()?;
-                    match (input, wayland) {
-                        (AddressInput::Ctrl(key), true) => {
-                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
+                    "enter" => {
+                        std::thread::sleep(Duration::from_millis(60));
+                        if wayland {
+                            crate::wayland::hotkey_focused(&["enter".to_owned()])
+                        } else {
+                            crate::input::send_key_xtest("enter", &[])
                         }
-                        (AddressInput::Ctrl(key), false) => {
-                            crate::input::send_key_xtest(key, &["ctrl"])?
-                        }
-                        (AddressInput::Text(text), _) => crate::wayland::type_text_focused(text)?,
                     }
-                }
-                std::thread::sleep(Duration::from_millis(60));
-                verify_omnibox()?;
-                if wayland {
-                    crate::wayland::hotkey_focused(&["enter".to_owned()])
-                } else {
-                    crate::input::send_key_xtest("enter", &[])
-                }
+                    _ => unreachable!(),
+                })
             })
         },
     )?;
