@@ -231,6 +231,9 @@ impl DragTool {
             if let Err(refusal) = super::refuse_if_secure_input_active("drag") {
                 return refusal;
             }
+            if let Err(refusal) = super::refuse_if_system_drag_session("drag") {
+                return refusal;
+            }
             let converted = [
                 super::desktop_screenshot_point(from_x, from_y),
                 super::desktop_screenshot_point(to_x, to_y),
@@ -415,6 +418,12 @@ impl DragTool {
             return window_id_required(fg);
         };
         if let Err(refusal) = super::refuse_if_secure_input_active("drag") {
+            return refusal;
+        }
+        if let Err(refusal) = super::refuse_if_system_drag_session("drag") {
+            return refusal;
+        }
+        if let Err(refusal) = super::refuse_if_background_off_space(fg, pid, wid, "drag") {
             return refusal;
         }
         let window_id = Some(wid);

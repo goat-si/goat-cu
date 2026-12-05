@@ -340,6 +340,11 @@ trait KeyEnv {
     fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
         Ok(())
     }
+    /// Whether `target_wid` is proven to reside on another macOS Space, so
+    /// background key-window priming could involuntarily front or switch Spaces.
+    fn window_is_off_space(&self, _target_wid: u32) -> bool {
+        false
+    }
     /// Whether `pid` requires an `AXFocusedUIElement` window match before
     /// `AXFocusedWindow == target` can skip key-window record priming.
     /// Defaults to `true` (strict VCL/CUA-1767 semantics) for existing fakes.
@@ -458,6 +463,17 @@ impl KeyEnv for LiveKeyEnv {
     }
     fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
         crate::focus_arbiter::check_user_actively_typing()
+    }
+    fn window_is_off_space(&self, target_wid: u32) -> bool {
+        #[cfg(test)]
+        {
+            let _ = target_wid;
+            false
+        }
+        #[cfg(not(test))]
+        {
+            crate::windows::window_on_current_space_by_id(target_wid) == Some(false)
+        }
     }
     fn requires_element_prime(&self, pid: pid_t) -> bool {
         pid_requires_element_prime(pid)
@@ -1692,6 +1708,15 @@ fn enter_scope_with_checked(
             refusal,
             entry: KeyEntry::default(),
             hand_back: None,
+        });
+    }
+    // Background off-Space guard: refuse before posting key-window records or
+    // AXFocusedWindow writes to an off-Space window that would involuntarily
+    // front or switch Spaces.
+    if env.window_is_off_space(target_wid) {
+        return Err(KeyScopeFailure::OffSpaceWouldFront {
+            pid,
+            window_id: target_wid,
         });
     }
     // The app being frontmost changes nothing here: it already owns key
@@ -3559,6 +3584,380 @@ fn preserves_exact_existing_focus(
         && focused_window_id.is_some_and(|focused| focused.is(target_window_id))
 }
 
+// ── Occluded web-compositor pre-click wake probe ──────────────────────────────
+
+/// Maximum wall-clock budget for a pre-click occluded web-compositor wake probe.
+pub const COMPOSITOR_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Pointer delivery route selected for a web-compositor window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebCompositorPointerRoute {
+    /// Background route that does not activate or raise the target window.
+    NoActivation,
+    /// Bounded foreground-assist route explicitly authorized by foreground delivery.
+    ForegroundAssist,
+}
+
+impl WebCompositorPointerRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoActivation => "no_activation",
+            Self::ForegroundAssist => "foreground_assist",
+        }
+    }
+}
+
+/// Reason a pre-click web-compositor wake probe was skipped or did not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositorWakeSkipReason {
+    NotWebCompositor,
+    NotOccluded,
+    OffSpace,
+    OccluderFillsScreen,
+    SpiUnavailable,
+}
+
+impl CompositorWakeSkipReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotWebCompositor => "not_web_compositor",
+            Self::NotOccluded => "not_occluded",
+            Self::OffSpace => "off_space",
+            Self::OccluderFillsScreen => "occluder_fills_screen",
+            Self::SpiUnavailable => "spi_unavailable",
+        }
+    }
+}
+
+/// Structured report from the bounded pre-click occluded web-compositor wake probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebCompositorWakeReport {
+    pub route: WebCompositorPointerRoute,
+    pub woke: bool,
+    pub skip_reason: Option<CompositorWakeSkipReason>,
+}
+
+impl WebCompositorWakeReport {
+    pub fn should_annotate(&self) -> bool {
+        self.woke
+            || matches!(
+                self.skip_reason,
+                Some(
+                    CompositorWakeSkipReason::OccluderFillsScreen
+                        | CompositorWakeSkipReason::OffSpace
+                        | CompositorWakeSkipReason::SpiUnavailable
+                )
+            )
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pointer_route": self.route.as_str(),
+            "woke": self.woke,
+            "skip_reason": self.skip_reason.map(CompositorWakeSkipReason::as_str),
+        })
+    }
+}
+
+/// Whether a macOS bundle identifier belongs to a web-compositor browser or
+/// embedded web-runtime shell whose background rendering pipeline may throttle
+/// frames while occluded.
+pub(crate) fn is_web_compositor_bundle(bundle_id: Option<&str>) -> bool {
+    let Some(id) = bundle_id else {
+        return false;
+    };
+    let lower = id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.google.chrome"
+            | "com.google.chrome.canary"
+            | "com.google.chrome.beta"
+            | "org.chromium.chromium"
+            | "com.apple.safari"
+            | "com.apple.safaritechnologypreview"
+            | "com.brave.browser"
+            | "com.microsoft.edgemac"
+            | "company.thebrowser.browser"
+            | "org.mozilla.firefox"
+            | "com.operasoftware.opera"
+            | "com.vivaldi.vivaldi"
+            | "com.microsoft.vscode"
+            | "com.tinyspeck.slackmacgap"
+            | "com.hnc.discord"
+            | "com.linear"
+            | "notion.id"
+            | "com.figma.desktop"
+            | "md.obsidian"
+            | "com.github.electron"
+    ) || lower.contains("chromium")
+        || lower.contains("electron")
+        || lower.contains("webkit")
+}
+
+#[cfg(not(test))]
+pub(crate) fn is_web_compositor_pid(pid: pid_t) -> bool {
+    crate::browser::electron_js::ElectronJs::is_electron(pid)
+        || is_web_compositor_bundle(crate::apps::bundle_id_for_pid(pid).as_deref())
+}
+
+/// Pure testable decision and bounded wake probe for occluded web-compositor windows.
+///
+/// Never mutates window geometry when occlusion cannot be bypassed safely (such as
+/// `occluder_fills_screen` or `off_space`).
+pub(crate) fn probe_occluded_web_compositor_with(
+    is_web_compositor: bool,
+    foreground: bool,
+    on_current_space: Option<bool>,
+    occlusion: crate::windows::WindowOcclusionReport,
+    wake_budget: std::time::Duration,
+    mut run_wake: impl FnMut(std::time::Duration) -> bool,
+) -> WebCompositorWakeReport {
+    let route = if foreground {
+        WebCompositorPointerRoute::ForegroundAssist
+    } else {
+        WebCompositorPointerRoute::NoActivation
+    };
+    if !is_web_compositor {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::NotWebCompositor),
+        };
+    }
+    if on_current_space == Some(false) {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::OffSpace),
+        };
+    }
+    if !occlusion.occluded {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::NotOccluded),
+        };
+    }
+    if occlusion.occluder_fills_screen {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::OccluderFillsScreen),
+        };
+    }
+    if run_wake(wake_budget) {
+        WebCompositorWakeReport {
+            route,
+            woke: true,
+            skip_reason: None,
+        }
+    } else {
+        WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::SpiUnavailable),
+        }
+    }
+}
+
+/// Run a bounded, geometry-preserving pre-click compositor wake probe for an
+/// occluded web-compositor window.
+///
+/// Under `#[cfg(test)]`, never invokes live WindowServer or CoreGraphics calls.
+pub(crate) fn probe_occluded_web_compositor(
+    pid: pid_t,
+    window_id: u32,
+    foreground: bool,
+) -> WebCompositorWakeReport {
+    #[cfg(test)]
+    {
+        let _ = (pid, window_id);
+        probe_occluded_web_compositor_with(
+            false,
+            foreground,
+            Some(true),
+            crate::windows::WindowOcclusionReport::default(),
+            COMPOSITOR_WAKE_BUDGET,
+            |_| false,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        let is_web = is_web_compositor_pid(pid);
+        if !is_web {
+            return probe_occluded_web_compositor_with(
+                false,
+                foreground,
+                None,
+                crate::windows::WindowOcclusionReport::default(),
+                COMPOSITOR_WAKE_BUDGET,
+                |_| false,
+            );
+        }
+        let on_space = crate::windows::window_on_current_space_by_id(window_id);
+        let occlusion = crate::windows::inspect_window_occlusion(window_id);
+        probe_occluded_web_compositor_with(
+            true,
+            foreground,
+            on_space,
+            occlusion,
+            COMPOSITOR_WAKE_BUDGET,
+            |budget| {
+                // Read-only compositor surface poke via SLSHWCaptureWindowList forces
+                // WindowServer to materialize the backing store without altering window
+                // geometry, ordering, or activation state.
+                let started = std::time::Instant::now();
+                let woke = hw_capture_window(window_id).is_some();
+                let _ = started.elapsed().min(budget);
+                woke
+            },
+        )
+    }
+}
+
+// ── Space-switch settle poller ────────────────────────────────────────────────
+
+/// Bounded wall-clock deadline for waiting on a Space switch to stabilize after
+/// an authorized foreground focus activation.
+pub const SPACE_SWITCH_SETTLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(750);
+
+/// Poll interval while waiting for a Space switch and target bounds to stabilize.
+pub const SPACE_SWITCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Number of consecutive matching samples required to declare Space & bounds stable.
+const SPACE_SWITCH_STABLE_SAMPLES: usize = 2;
+
+/// One snapshot of active Space membership and target bounds during Space-switch settle.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpaceSettleSample {
+    pub active_space_id: Option<u64>,
+    pub target_on_current_space: Option<bool>,
+    pub bounds: Option<crate::windows::WindowBounds>,
+}
+
+type QuantizedBounds = (i64, i64, i64, i64);
+type SpaceBoundsSignature = (Option<u64>, QuantizedBounds);
+
+fn quantized_bounds(bounds: &crate::windows::WindowBounds) -> Option<QuantizedBounds> {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < 2.0
+        || bounds.height < 2.0
+    {
+        return None;
+    }
+    Some((
+        bounds.x.round() as i64,
+        bounds.y.round() as i64,
+        bounds.width.round() as i64,
+        bounds.height.round() as i64,
+    ))
+}
+
+/// Pure testable Space-switch settle loop.
+///
+/// When `was_off_space` is `false`, returns `true` immediately without polling.
+/// Otherwise polls up to `deadline_budget` until active Space membership shows
+/// the target on the current Space (or active Space transitioned from
+/// `space_before`) AND target bounds remain identical across two consecutive
+/// samples.
+pub(crate) fn await_space_switch_settled_with(
+    space_before: Option<u64>,
+    was_off_space: bool,
+    deadline_budget: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut sample: impl FnMut() -> SpaceSettleSample,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    if !was_off_space {
+        return true;
+    }
+    let deadline = now() + deadline_budget;
+    let mut last_stable: Option<SpaceBoundsSignature> = None;
+    let mut stable_streak = 0usize;
+
+    loop {
+        let current = sample();
+        let space_ready = current.target_on_current_space == Some(true)
+            || (current.active_space_id.is_some()
+                && space_before.is_some()
+                && current.active_space_id != space_before);
+        let bounds_key = current.bounds.as_ref().and_then(quantized_bounds);
+
+        if space_ready {
+            if let Some(bounds_key) = bounds_key {
+                let signature = (current.active_space_id, bounds_key);
+                if last_stable == Some(signature) {
+                    stable_streak += 1;
+                } else {
+                    last_stable = Some(signature);
+                    stable_streak = 1;
+                }
+                if stable_streak >= SPACE_SWITCH_STABLE_SAMPLES {
+                    return true;
+                }
+            } else {
+                last_stable = None;
+                stable_streak = 0;
+            }
+        } else {
+            last_stable = None;
+            stable_streak = 0;
+        }
+
+        if now() >= deadline {
+            return false;
+        }
+        sleep(poll_interval);
+    }
+}
+
+/// Poll active Space ID + target bounds stability up to [`SPACE_SWITCH_SETTLE_TIMEOUT`]
+/// (`750 ms`) after an authorized foreground focus switches Spaces.
+///
+/// Under `#[cfg(test)]`, never invokes live WindowServer calls.
+pub(crate) fn await_space_switch_settled(
+    window_id: u32,
+    space_before: Option<u64>,
+    was_off_space: bool,
+) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (window_id, space_before);
+        !was_off_space
+    }
+    #[cfg(not(test))]
+    {
+        await_space_switch_settled_with(
+            space_before,
+            was_off_space,
+            SPACE_SWITCH_SETTLE_TIMEOUT,
+            SPACE_SWITCH_POLL_INTERVAL,
+            || {
+                let active_space_id = SpaceQuery::new().and_then(|query| {
+                    query
+                        .current_space_for_window(window_id)
+                        .or_else(|| query.current_space_id())
+                });
+                let target_on_current_space =
+                    crate::windows::window_on_current_space_by_id(window_id);
+                let bounds = crate::windows::window_bounds_by_id(window_id);
+                SpaceSettleSample {
+                    active_space_id,
+                    target_on_current_space,
+                    bounds,
+                }
+            },
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4779,6 +5178,180 @@ mod wp2_scope_tests {
             .downcast_ref::<crate::focus_arbiter::UserActivelyTyping>()
             .expect("UserActivelyTyping error");
         assert_eq!(typing.retry_after_ms, 960);
+    }
+
+    #[test]
+    fn occluded_web_compositor_probe_distinguishes_routes_and_skip_reasons() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let wake_calls = Cell::new(0usize);
+
+        let partial = crate::windows::WindowOcclusionReport {
+            occluded: true,
+            occluder_fills_screen: false,
+            occluder_window_id: Some(77),
+            occluder_pid: Some(200),
+        };
+        let bg_woke = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(true),
+            partial,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert_eq!(bg_woke.route, super::WebCompositorPointerRoute::NoActivation);
+        assert!(bg_woke.woke);
+        assert_eq!(bg_woke.skip_reason, None);
+        assert_eq!(wake_calls.get(), 1);
+        assert_eq!(bg_woke.to_json()["pointer_route"], "no_activation");
+        assert_eq!(bg_woke.to_json()["woke"], true);
+
+        let fg_woke = super::probe_occluded_web_compositor_with(
+            true,
+            true,
+            Some(true),
+            partial,
+            Duration::from_millis(120),
+            |_| true,
+        );
+        assert_eq!(
+            fg_woke.route,
+            super::WebCompositorPointerRoute::ForegroundAssist
+        );
+        assert_eq!(fg_woke.to_json()["pointer_route"], "foreground_assist");
+
+        // Fullscreen occluder skips without calling wake (zero geometry mutation).
+        let full = crate::windows::WindowOcclusionReport {
+            occluded: true,
+            occluder_fills_screen: true,
+            occluder_window_id: Some(88),
+            occluder_pid: Some(300),
+        };
+        let skipped_full = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(true),
+            full,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert!(!skipped_full.woke);
+        assert_eq!(
+            skipped_full.skip_reason,
+            Some(super::CompositorWakeSkipReason::OccluderFillsScreen)
+        );
+        assert_eq!(skipped_full.to_json()["skip_reason"], "occluder_fills_screen");
+        assert_eq!(wake_calls.get(), 1, "must not wake when occluder fills screen");
+
+        // Off-Space target skips without calling wake.
+        let skipped_space = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(false),
+            partial,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert!(!skipped_space.woke);
+        assert_eq!(
+            skipped_space.skip_reason,
+            Some(super::CompositorWakeSkipReason::OffSpace)
+        );
+        assert_eq!(skipped_space.to_json()["skip_reason"], "off_space");
+        assert_eq!(wake_calls.get(), 1, "must not wake off-Space window");
+
+        assert!(super::is_web_compositor_bundle(Some("com.google.Chrome")));
+        assert!(super::is_web_compositor_bundle(Some("com.apple.Safari")));
+        assert!(super::is_web_compositor_bundle(Some("com.microsoft.VSCode")));
+        assert!(!super::is_web_compositor_bundle(Some("com.apple.finder")));
+        assert!(!super::is_web_compositor_bundle(None));
+    }
+
+    #[test]
+    fn space_switch_settle_waits_for_space_and_stable_bounds_within_deadline() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let stable_bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let shifting_bounds = crate::windows::WindowBounds {
+            x: 40.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let mut samples = vec![
+            // Still on old Space.
+            super::SpaceSettleSample {
+                active_space_id: Some(1),
+                target_on_current_space: Some(false),
+                bounds: Some(shifting_bounds.clone()),
+            },
+            // Transitioned Space, bounds still animating.
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(shifting_bounds),
+            },
+            // First stable bounds reading on target Space.
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(stable_bounds.clone()),
+            },
+            // Second matching reading -> settled!
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(stable_bounds),
+            },
+        ]
+        .into_iter();
+
+        let settled = super::await_space_switch_settled_with(
+            Some(1),
+            true,
+            Duration::from_millis(750),
+            Duration::from_millis(20),
+            || samples.next().unwrap(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+        );
+        assert!(settled, "must settle after 2 consecutive matching samples");
+        assert!(elapsed_ms.get() < 750);
+
+        // Deadline exhaustion returns false cleanly.
+        let timeout_ms = Cell::new(0u64);
+        let timed_out = super::await_space_switch_settled_with(
+            Some(1),
+            true,
+            Duration::from_millis(100),
+            Duration::from_millis(30),
+            || super::SpaceSettleSample {
+                active_space_id: Some(1),
+                target_on_current_space: Some(false),
+                bounds: None,
+            },
+            || start + Duration::from_millis(timeout_ms.get()),
+            |d| timeout_ms.set(timeout_ms.get() + d.as_millis() as u64),
+        );
+        assert!(!timed_out, "must return false when Space never settles");
     }
 }
 

@@ -1076,6 +1076,36 @@ mod hand_back_order_outer_tests {
         assert_eq!(structured["dispatched"], false);
         assert!(key_post_preflight(|| true).is_ok());
     }
+
+    #[test]
+    fn system_drag_session_guard_refuses_synthetic_pointer_dispatch() {
+        assert!(super::refuse_if_system_drag_session("click").is_ok());
+        crate::windows::with_test_system_drag_session(true, || {
+            let err = super::refuse_if_system_drag_session("click")
+                .expect_err("active OS drag must refuse click");
+            let structured = err.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], "system_drag_session");
+            assert_eq!(structured["dispatched"], false);
+            assert_eq!(structured["effect"], "refused");
+        });
+        assert!(super::refuse_if_system_drag_session("drag").is_ok());
+    }
+
+    #[test]
+    fn background_off_space_guard_refuses_only_background_off_space() {
+        assert!(super::check_background_off_space(false, Some(true), 42, 7, "click").is_ok());
+        assert!(super::check_background_off_space(false, None, 42, 7, "click").is_ok());
+        assert!(super::check_background_off_space(true, Some(false), 42, 7, "click").is_ok());
+
+        let err = super::check_background_off_space(false, Some(false), 42, 7, "click")
+            .expect_err("background off-Space must refuse");
+        let structured = err.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "off_space_would_front_refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["pid"], 42);
+        assert_eq!(structured["window_id"], 7);
+    }
 }
 
 /// [`key_scope`] for an async tool: runs the blocking prime off the runtime and
@@ -1128,6 +1158,10 @@ pub(crate) fn key_scope_or_refusal(
 /// is active and an action would front a window or enter a system drag session.
 pub(crate) const SECURE_INPUT_ACTIVE: &str = "secure_input_active";
 
+/// Refusal code when an OS drag session is active and a synthetic pointer
+/// click or drag is requested.
+pub(crate) const SYSTEM_DRAG_SESSION: &str = "system_drag_session";
+
 /// Refusal code when a background action targets an off-Space window and would
 /// involuntarily front or switch macOS Spaces.
 pub(crate) const OFF_SPACE_WOULD_FRONT_REFUSED: &str = "off_space_would_front_refused";
@@ -1151,6 +1185,65 @@ pub(crate) fn refuse_if_secure_input_active(action: &str) -> Result<(), ToolResu
         );
     }
     Ok(())
+}
+
+/// Refuse synthetic pointer clicks/drags while a macOS OS drag session is active.
+pub(crate) fn refuse_if_system_drag_session(action: &str) -> Result<(), ToolResult> {
+    if crate::windows::system_drag_session_active() {
+        return Err(
+            ToolResult::error(format!(
+                "{action} refused: a system drag-and-drop session is currently active; \
+                 synthetic pointer input was not dispatched."
+            ))
+            .with_structured(serde_json::json!({
+                "code": SYSTEM_DRAG_SESSION,
+                "effect": "refused",
+                "dispatched": false,
+                "action": action,
+            }))
+            .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
+        );
+    }
+    Ok(())
+}
+
+/// Pure background off-Space guard: refuses when `!foreground` and the window is
+/// proven to sit on another Space (`on_current_space == Some(false)`).
+pub(crate) fn check_background_off_space(
+    foreground: bool,
+    on_current_space: Option<bool>,
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> Result<(), ToolResult> {
+    if !foreground && on_current_space == Some(false) {
+        return Err(off_space_would_front_refusal(pid, window_id, action));
+    }
+    Ok(())
+}
+
+/// Live background off-Space guard for window-addressed pointer/drag actions.
+/// Under `#[cfg(test)]`, skips live WindowServer queries (tests exercise
+/// [`check_background_off_space`] directly).
+pub(crate) fn refuse_if_background_off_space(
+    foreground: bool,
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> Result<(), ToolResult> {
+    if foreground {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let _ = (pid, window_id, action);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let on_space = crate::windows::window_on_current_space_by_id(window_id);
+        check_background_off_space(false, on_space, pid, window_id, action)
+    }
 }
 
 /// Structured refusal when a background action would involuntarily front or

@@ -1215,6 +1215,161 @@ pub(crate) fn window_space_view_by_id(window_id: u32) -> Option<WindowSpaceView>
     })
 }
 
+/// `kCGDraggingWindowLevel`: macOS WindowServer level for active OS drag-and-drop
+/// drag images across all applications.
+pub const DRAGGING_WINDOW_LEVEL: i32 = 500;
+
+/// Whether any visible on-screen window represents an active macOS system drag session.
+pub(crate) fn has_active_drag_window(windows: &[WindowInfo]) -> bool {
+    windows.iter().any(|window| {
+        window.is_on_screen
+            && window.layer == DRAGGING_WINDOW_LEVEL
+            && window.bounds.width >= 2.0
+            && window.bounds.height >= 2.0
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SYSTEM_DRAG_ACTIVE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install a thread-local system-drag probe for tests without calling WindowServer.
+#[cfg(test)]
+pub(crate) fn with_test_system_drag_session<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SYSTEM_DRAG_ACTIVE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_SYSTEM_DRAG_ACTIVE.with(|slot| slot.replace(Some(active)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a macOS OS-level drag session is currently active on screen.
+///
+/// Under `#[cfg(test)]`, never invokes WindowServer unless explicitly overridden
+/// via [`with_test_system_drag_session`].
+pub(crate) fn system_drag_session_active() -> bool {
+    #[cfg(test)]
+    {
+        TEST_SYSTEM_DRAG_ACTIVE.with(|slot| slot.get().unwrap_or(false))
+    }
+    #[cfg(not(test))]
+    {
+        let enumeration = enumerate_windows(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            LayerFilter::AnyLayer,
+            None,
+            false,
+        );
+        enumeration.complete && has_active_drag_window(&enumeration.windows)
+    }
+}
+
+/// Occlusion geometry of one target window against frontmost on-screen layer-0
+/// windows on its display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowOcclusionReport {
+    pub occluded: bool,
+    pub occluder_fills_screen: bool,
+    pub occluder_window_id: Option<u32>,
+    pub occluder_pid: Option<i32>,
+}
+
+/// Pure occlusion geometry analyzer for `target_window_id`.
+///
+/// Ignores the driver's own overlay windows (`own_pid`) and zero-alpha windows.
+/// `occluder_fills_screen` is true when a frontmost occluder covers at least 98%
+/// of the display holding `target_window_id` (e.g. a fullscreen or maximized app),
+/// meaning a pre-click compositor wake cannot safely uncover the target without
+/// mutating window geometry.
+pub(crate) fn analyze_window_occlusion(
+    windows: &[WindowInfo],
+    target_window_id: u32,
+    display_bounds: &[WindowBounds],
+    own_pid: i32,
+) -> WindowOcclusionReport {
+    let Some(target) = windows
+        .iter()
+        .find(|w| w.window_id == target_window_id && w.layer == 0)
+    else {
+        return WindowOcclusionReport::default();
+    };
+    let target_display = display_bounds
+        .iter()
+        .map(|display| (display, overlap_area(&target.bounds, display)))
+        .filter(|(_, area)| *area > 0.0)
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(display, _)| display);
+
+    let mut frontmost_occluder: Option<&WindowInfo> = None;
+    let mut fills_screen = false;
+    for candidate in windows {
+        if candidate.window_id == target_window_id
+            || candidate.pid == own_pid
+            || candidate.layer != 0
+            || !candidate.is_on_screen
+            || candidate.z_index <= target.z_index
+        {
+            continue;
+        }
+        if overlap_area(&candidate.bounds, &target.bounds) <= 0.0 {
+            continue;
+        }
+        if frontmost_occluder.is_none_or(|prev| candidate.z_index > prev.z_index) {
+            frontmost_occluder = Some(candidate);
+        }
+        if let Some(display) = target_display {
+            let display_area = (display.width.max(0.0)) * (display.height.max(0.0));
+            if display_area > 0.0
+                && overlap_area(&candidate.bounds, display) >= display_area * 0.98
+            {
+                fills_screen = true;
+            }
+        }
+    }
+
+    match frontmost_occluder {
+        Some(occluder) => WindowOcclusionReport {
+            occluded: true,
+            occluder_fills_screen: fills_screen,
+            occluder_window_id: Some(occluder.window_id),
+            occluder_pid: Some(occluder.pid),
+        },
+        None => WindowOcclusionReport::default(),
+    }
+}
+
+/// Inspect live occlusion geometry for `target_window_id`.
+#[cfg(not(test))]
+pub(crate) fn inspect_window_occlusion(target_window_id: u32) -> WindowOcclusionReport {
+    use core_graphics::display::CGDisplay;
+    let windows = visible_windows_without_spaces();
+    let displays = CGDisplay::active_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| {
+            let bounds = CGDisplay::new(id).bounds();
+            WindowBounds {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            }
+        })
+        .collect::<Vec<_>>();
+    analyze_window_occlusion(
+        &windows,
+        target_window_id,
+        &displays,
+        std::process::id() as i32,
+    )
+}
+
 /// Look up a window's bounds by its CGWindowID.
 ///
 /// Returns `None` if the window is not currently known to WindowServer
@@ -2250,6 +2405,134 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn active_drag_window_detection_matches_dragging_level_only() {
+        let normal = WindowInfo {
+            window_id: 10,
+            pid: 100,
+            app_name: "Finder".into(),
+            title: "Desktop".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            z_index: Some(1),
+            is_on_screen: true,
+            space_ids: None,
+            current_space_id: Some(1),
+            on_current_space: Some(true),
+        };
+        assert!(!has_active_drag_window(std::slice::from_ref(&normal)));
+
+        let drag_win = WindowInfo {
+            window_id: 11,
+            layer: DRAGGING_WINDOW_LEVEL,
+            bounds: WindowBounds {
+                x: 100.0,
+                y: 100.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            ..normal.clone()
+        };
+        assert!(has_active_drag_window(&[normal.clone(), drag_win.clone()]));
+
+        let hidden_drag = WindowInfo {
+            is_on_screen: false,
+            ..drag_win
+        };
+        assert!(!has_active_drag_window(&[normal, hidden_drag]));
+    }
+
+    #[test]
+    fn window_occlusion_analysis_distinguishes_partial_and_fullscreen_occluders() {
+        let display = WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let target = WindowInfo {
+            window_id: 1,
+            pid: 100,
+            app_name: "Browser".into(),
+            title: "Page".into(),
+            bounds: WindowBounds {
+                x: 100.0,
+                y: 100.0,
+                width: 900.0,
+                height: 700.0,
+            },
+            layer: 0,
+            z_index: Some(1),
+            is_on_screen: true,
+            space_ids: None,
+            current_space_id: Some(1),
+            on_current_space: Some(true),
+        };
+        let own_overlay = WindowInfo {
+            window_id: 2,
+            pid: 999,
+            z_index: Some(99),
+            bounds: display.clone(),
+            ..target.clone()
+        };
+        // Own overlay does not occlude.
+        let clear = analyze_window_occlusion(
+            &[target.clone(), own_overlay.clone()],
+            1,
+            std::slice::from_ref(&display),
+            999,
+        );
+        assert!(!clear.occluded);
+        assert!(!clear.occluder_fills_screen);
+
+        // Partial occluder.
+        let partial_occ = WindowInfo {
+            window_id: 3,
+            pid: 200,
+            z_index: Some(5),
+            bounds: WindowBounds {
+                x: 200.0,
+                y: 200.0,
+                width: 400.0,
+                height: 400.0,
+            },
+            ..target.clone()
+        };
+        let partial = analyze_window_occlusion(
+            &[target.clone(), partial_occ],
+            1,
+            std::slice::from_ref(&display),
+            999,
+        );
+        assert!(partial.occluded);
+        assert!(!partial.occluder_fills_screen);
+        assert_eq!(partial.occluder_window_id, Some(3));
+        assert_eq!(partial.occluder_pid, Some(200));
+
+        // Fullscreen occluder.
+        let fullscreen_occ = WindowInfo {
+            window_id: 4,
+            pid: 300,
+            z_index: Some(10),
+            bounds: display.clone(),
+            ..target.clone()
+        };
+        let full = analyze_window_occlusion(
+            &[target, fullscreen_occ],
+            1,
+            std::slice::from_ref(&display),
+            999,
+        );
+        assert!(full.occluded);
+        assert!(full.occluder_fills_screen);
+        assert_eq!(full.occluder_window_id, Some(4));
     }
 
     /// Per-call cost of the WindowServer reads the tools make around an

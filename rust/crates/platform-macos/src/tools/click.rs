@@ -1900,6 +1900,9 @@ impl ClickTool {
             if let Err(refusal) = super::refuse_if_secure_input_active("click") {
                 return refusal;
             }
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
+                return refusal;
+            }
             // ── Desktop-screenshot pixels → logical screen points ──────────────
             // The vision invariant: the pixel an agent reads off the screenshot it
             // was handed is the pixel that gets clicked. `get_desktop_state`
@@ -2103,6 +2106,9 @@ impl ClickTool {
         // click path that may activate or front its target window.
         if delivery_mode.is_foreground() {
             if let Err(refusal) = super::refuse_if_secure_input_active("click") {
+                return refusal;
+            }
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
                 return refusal;
             }
         }
@@ -3667,6 +3673,19 @@ impl ClickTool {
                     Err(refusal) => return refusal,
                 };
             let activation_policy = pixel_activation_policy(&button_str, fg, window_id.is_some());
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
+                return refusal;
+            }
+            if let Some(wid) = window_id {
+                if let Err(refusal) =
+                    super::refuse_if_background_off_space(fg, pid, wid, "click")
+                {
+                    return refusal;
+                }
+            }
+            let compositor_wake = window_id.map(|wid| {
+                crate::input::skylight::probe_occluded_web_compositor(pid as libc::pid_t, wid, fg)
+            });
             let target_stamp = crate::ax::enablement::process_start_stamp(pid);
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -4035,6 +4054,9 @@ impl ClickTool {
                     ));
                     if let Some(evidence) = evidence {
                         structured["evidence"] = serde_json::json!([evidence.structured()]);
+                    }
+                    if let Some(wake) = compositor_wake.filter(|w| w.should_annotate()) {
+                        structured["compositor_wake"] = wake.to_json();
                     }
                     result.with_structured(structured).with_action_record(
                         pixel_click_action_record(
