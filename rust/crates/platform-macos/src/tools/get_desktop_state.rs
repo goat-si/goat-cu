@@ -102,6 +102,10 @@ impl Tool for GetDesktopStateTool {
             None => return ToolResult::error("No main display detected."),
         };
 
+        // Capture active session-scoped app/PID grants on the async dispatch task
+        // before crossing into `spawn_blocking`.
+        let display_grants = cua_driver_core::session_manifest::active_display_scope_grants();
+
         // Capture the FULL display at native size — no resize. Run the
         // blocking display capture off the async runtime.
         let out_file = screenshot_out_file.clone();
@@ -114,10 +118,16 @@ impl Tool for GetDesktopStateTool {
                 (u32, u32),
                 cursor_overlay::capture_exclusion::AgentOverlayCapture,
             )> {
+                let allowed_pids = display_grants
+                    .as_ref()
+                    .map(resolve_live_allowed_pids);
                 // The agent reads this image, so the Driver's own cursor and
-                // session pill must not sit over the controls it is reading.
+                // session pill — plus security vaults and any process outside
+                // explicit session grants — must not appear in the capture.
                 let (png, overlay_capture) =
-                    crate::capture::screenshot_display_bytes_excluding_overlay()?;
+                    crate::capture::screenshot_display_bytes_excluding_overlay_with_allowed_pids(
+                        allowed_pids,
+                    )?;
                 let full = crate::capture::png_dimensions(&png)?;
                 // Capped image: later desktop-scope pixels from it are
                 // mapped back at dispatch and by its capture_id.
@@ -204,18 +214,90 @@ impl Tool for GetDesktopStateTool {
     }
 }
 
-/// A display that stayed off is a typed `display_asleep` refusal; any other
-/// capture failure is a plain error.
+/// Resolve the live set of authorized PIDs for session-scoped display masking
+/// from explicit PID, bundle ID, and executable path grants.
+fn resolve_allowed_pids_from_live(
+    grants: &cua_driver_core::session_manifest::DisplayScopeGrants,
+    live_processes: impl IntoIterator<Item = (i32, Option<String>, Option<String>)>,
+) -> std::collections::HashSet<i32> {
+    let mut allowed = std::collections::HashSet::new();
+    for &pid in &grants.pids {
+        if let Ok(pid) = i32::try_from(pid) {
+            if pid > 0 {
+                allowed.insert(pid);
+            }
+        }
+    }
+    if grants.bundle_ids.is_empty() && grants.executables.is_empty() {
+        return allowed;
+    }
+    for (pid, bundle_id, executable) in live_processes {
+        if pid <= 0 {
+            continue;
+        }
+        let bundle_matches = bundle_id
+            .as_deref()
+            .is_some_and(|bundle| grants.bundle_ids.contains(bundle));
+        let executable_matches = executable
+            .as_deref()
+            .is_some_and(|path| grants.executables.contains(path));
+        if bundle_matches || executable_matches {
+            allowed.insert(pid);
+        }
+    }
+    allowed
+}
+
+fn resolve_live_allowed_pids(
+    grants: &cua_driver_core::session_manifest::DisplayScopeGrants,
+) -> std::collections::HashSet<i32> {
+    if grants.bundle_ids.is_empty() && grants.executables.is_empty() {
+        return resolve_allowed_pids_from_live(grants, std::iter::empty());
+    }
+    let live = crate::apps::all_pids().into_iter().map(|pid| {
+        let bundle_id = if grants.bundle_ids.is_empty() {
+            None
+        } else {
+            crate::apps::bundle_id_for_pid(pid)
+        };
+        let executable = if grants.executables.is_empty() {
+            None
+        } else {
+            crate::process_identity::process_fingerprint(i64::from(pid))
+                .and_then(|fp| fp.executable)
+        };
+        (pid, bundle_id, executable)
+    });
+    resolve_allowed_pids_from_live(grants, live)
+}
+
+/// A display that stayed off is a typed `display_asleep` refusal, and a
+/// ScreenCaptureKit failure while compositor masking is active is a typed
+/// `capture_masking_unavailable` refusal; any other capture failure is a plain
+/// error.
 fn capture_failed(error: anyhow::Error) -> ToolResult {
     let message = format!("Desktop screenshot failed: {error}");
-    if !error.is::<crate::display_awake::DisplayAsleep>() {
-        return ToolResult::error(message);
+    if error.is::<crate::display_awake::DisplayAsleep>() {
+        return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+            "status": "refused",
+            "code": crate::display_awake::DISPLAY_ASLEEP,
+            "refusal": { "code": crate::display_awake::DISPLAY_ASLEEP, "message": message }
+        }));
     }
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "code": crate::display_awake::DISPLAY_ASLEEP,
-        "refusal": { "code": crate::display_awake::DISPLAY_ASLEEP, "message": message }
-    }))
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::capture::CaptureMaskingUnavailable>())
+    {
+        return ToolResult::error(message.clone()).with_structured(serde_json::json!({
+            "status": "refused",
+            "code": crate::capture::CAPTURE_MASKING_UNAVAILABLE,
+            "refusal": {
+                "code": crate::capture::CAPTURE_MASKING_UNAVAILABLE,
+                "message": message,
+            }
+        }));
+    }
+    ToolResult::error(message)
 }
 
 #[cfg(test)]
@@ -262,6 +344,61 @@ mod tests {
         let failed = capture_failed(anyhow::anyhow!("SCShareableContent::get failed"));
         assert_eq!(failed.is_error, Some(true));
         assert!(failed.structured_content.is_none());
+
+        let masking_refused = capture_failed(anyhow::Error::from(
+            crate::capture::CaptureMaskingUnavailable {
+                detail: "SCK unavailable under allowed_pids".into(),
+            },
+        ));
+        assert_eq!(masking_refused.is_error, Some(true));
+        let masking_structured = masking_refused.structured_content.unwrap();
+        assert_eq!(masking_structured["status"], "refused");
+        assert_eq!(masking_structured["code"], "capture_masking_unavailable");
+        assert_eq!(
+            masking_structured["refusal"]["code"],
+            "capture_masking_unavailable"
+        );
+    }
+
+    #[test]
+    fn resolve_allowed_pids_combines_explicit_pids_bundles_and_executables() {
+        let mut grants = cua_driver_core::session_manifest::DisplayScopeGrants::default();
+        grants.pids.insert(101);
+        grants.bundle_ids.insert("com.apple.TextEdit".into());
+        grants
+            .executables
+            .insert("/Applications/Notes.app/Contents/MacOS/Notes".into());
+
+        let live = vec![
+            (202, Some("com.apple.TextEdit".into()), None),
+            (
+                303,
+                Some("com.apple.Notes".into()),
+                Some("/Applications/Notes.app/Contents/MacOS/Notes".into()),
+            ),
+            (404, Some("com.apple.Safari".into()), None),
+            // Even if a vault PID somehow matches, DisplayMaskPolicy still excludes it.
+            (505, Some("com.1password.1password".into()), None),
+        ];
+
+        let allowed = resolve_allowed_pids_from_live(&grants, live);
+        assert_eq!(allowed, std::collections::HashSet::from([101, 202, 303]));
+
+        // Verify DisplayMaskPolicy keeps vault exclusions unconditional even if a vault PID
+        // was explicitly listed in allowed_pids.
+        let mut allowed_with_vault = allowed.clone();
+        allowed_with_vault.insert(505);
+        let policy = crate::capture::DisplayMaskPolicy::default_security()
+            .with_allowed_pids(allowed_with_vault);
+        let excluded = crate::capture::select_compositor_excluded_window_ids(
+            [
+                (1, 202, Some("com.apple.TextEdit")),
+                (2, 404, Some("com.apple.Safari")),
+                (3, 505, Some("com.1password.1password")),
+            ],
+            &policy,
+        );
+        assert_eq!(excluded, vec![2, 3]);
     }
 
     #[test]

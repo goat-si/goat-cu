@@ -407,7 +407,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         file: "tools/get_desktop_state.rs",
         item: "GetDesktopStateTool::invoke",
         primitive: "tokio::task::spawn_blocking",
-        fingerprint: 18270366829925170545,
+        fingerprint: 7243754970674474306,
         occurrence: 1,
         category: Category::Read,
         reason: "desktop capture",
@@ -763,5 +763,14 @@ pub(super) const ENTRIES: &[Entry] = &[
         occurrence: 1,
         category: Category::Glob,
         reason: "reviewed AX binding exports; changes require inventory review",
+    },
+    Entry {
+        file: "input/escape_abort.rs",
+        item: "live_tap::start_hook",
+        primitive: ".spawn",
+        fingerprint: 8029263913341747304,
+        occurrence: 1,
+        category: Category::Read,
+        reason: "listen-only physical Escape abort event tap run-loop thread; posts no input",
     },
 ];

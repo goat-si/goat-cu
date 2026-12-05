@@ -192,6 +192,16 @@ pub const LINUX_PROMPT_OWNERS: &[&str] = &[
     "ksecretd",
 ];
 
+/// Linux desktop-shell compositors that draw authentication modals inside the
+/// compositor process alongside ordinary desktop UI. Never treated as
+/// [`PromptOwner::Always`]; only an active showing authentication modal counts
+/// as a prompt.
+pub const LINUX_SHELL_PROMPT_OWNERS: &[&str] = &[
+    "gnome-shell",
+    ".gnome-shell-wrapped",
+    "cinnamon",
+];
+
 /// File names starting with this draw GnuPG passphrase prompts
 /// (pinentry-gtk-2, pinentry-gnome3, pinentry-qt, …).
 const LINUX_PINENTRY_PREFIX: &str = "pinentry-";
@@ -226,7 +236,20 @@ pub fn linux_prompt_owner(
         || argv0_name.is_some_and(owns_file_name)
         || comm.is_some_and(owns_comm)
     {
-        PromptOwner::Always
+        return PromptOwner::Always;
+    }
+    let owns_shell_file_name = |name: &str| LINUX_SHELL_PROMPT_OWNERS.contains(&name);
+    let owns_shell_comm = |comm: &str| {
+        !comm.is_empty()
+            && LINUX_SHELL_PROMPT_OWNERS
+                .iter()
+                .any(|owner| truncate_comm(owner) == comm)
+    };
+    if exe_name.is_some_and(owns_shell_file_name)
+        || argv0_name.is_some_and(owns_shell_file_name)
+        || comm.is_some_and(owns_shell_comm)
+    {
+        PromptOwner::ConsentAlertsOnly
     } else {
         PromptOwner::None
     }
@@ -497,6 +520,39 @@ mod tests {
             linux_prompt_owner(None, None, Some("pinentry-qt")),
             PromptOwner::Always
         );
+    }
+
+    #[test]
+    fn linux_shell_compositors_are_consent_alerts_only_never_always() {
+        for (exe, argv0, comm) in [
+            (Some("gnome-shell"), None, None),
+            (None, Some("gnome-shell"), None),
+            (None, None, Some("gnome-shell")),
+            (Some(".gnome-shell-wrapped"), None, None),
+            (None, Some(".gnome-shell-wrapped"), None),
+            // 15-byte /proc/<pid>/comm truncation of ".gnome-shell-wrapped".
+            (None, None, Some(".gnome-shell-wr")),
+            (Some("cinnamon"), None, None),
+            (None, Some("cinnamon"), None),
+            (None, None, Some("cinnamon")),
+        ] {
+            assert_eq!(
+                linux_prompt_owner(exe, argv0, comm),
+                PromptOwner::ConsentAlertsOnly,
+                "{exe:?} {argv0:?} {comm:?}"
+            );
+        }
+        for (exe, argv0, comm) in [
+            (Some("gnome-shell-calendar-server"), None, None),
+            (Some("cinnamon-settings"), None, None),
+            (None, None, Some(".gnome-shell-w")),
+        ] {
+            assert_eq!(
+                linux_prompt_owner(exe, argv0, comm),
+                PromptOwner::None,
+                "{exe:?} {argv0:?} {comm:?}"
+            );
+        }
     }
 
     #[test]

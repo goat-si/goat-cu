@@ -128,7 +128,45 @@ struct PathGrant {
     recursive: bool,
 }
 
+/// Explicit session-scoped application and process grants read from the
+/// active capability manifest for compositor-level display capture masking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayScopeGrants {
+    /// Explicit PIDs granted directly (`resources.desktop.applications` or
+    /// `resources.desktop.windows`).
+    pub pids: HashSet<i64>,
+    /// Explicit application bundle identifiers granted (`resources.apps[*].bundle_id`).
+    pub bundle_ids: HashSet<String>,
+    /// Explicit application executable paths granted (`resources.apps[*].executable`).
+    pub executables: HashSet<String>,
+}
+
 impl SessionManifest {
+    /// When this manifest declares explicit application, window, or process
+    /// grants, return them so desktop display capture can restrict compositor
+    /// visibility to those authorized processes. Returns `None` when no
+    /// explicit app/PID grants narrow desktop capture.
+    pub fn display_scope_grants(&self) -> Option<DisplayScopeGrants> {
+        let mut grants = DisplayScopeGrants::default();
+        grants.pids.extend(self.desktop_applications.iter().copied());
+        grants
+            .pids
+            .extend(self.desktop_windows.iter().map(|(pid, _)| *pid));
+        for app in &self.applications {
+            if let Some(bundle_id) = app.bundle_id.as_deref() {
+                grants.bundle_ids.insert(bundle_id.to_owned());
+            }
+            if let Some(executable) = app.executable.as_deref() {
+                grants.executables.insert(executable.to_owned());
+            }
+        }
+        if grants.pids.is_empty() && grants.bundle_ids.is_empty() && grants.executables.is_empty() {
+            None
+        } else {
+            Some(grants)
+        }
+    }
+
     pub fn version(&self) -> u32 {
         self.version
     }
@@ -1019,6 +1057,14 @@ pub fn configured_session_manifest() -> Result<Option<Arc<SessionManifest>>, Str
 
 pub fn configured_capability_manifest() -> Result<Option<Arc<SessionManifest>>, String> {
     configured_session_manifest()
+}
+
+/// Explicit app/PID grants from the active dispatch authorization context's
+/// capability manifest, or `None` when the session is desktop-wide unrestricted
+/// or carries no narrowing app/PID grants.
+pub fn active_display_scope_grants() -> Option<DisplayScopeGrants> {
+    let context = crate::tool::current_dispatch_authorization_context()?;
+    context.capability_manifest()?.display_scope_grants()
 }
 
 /// The capability manifest the current call is authorized against, for
@@ -3098,5 +3144,45 @@ resources:
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
         assert!(parse_duration("30").is_err());
         assert!(parse_duration("1d").is_err());
+    }
+
+    #[test]
+    fn display_scope_grants_extracts_explicit_apps_and_pids_only() {
+        let desktop_only = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_desktop_state]
+resources:
+  desktop:
+    display: true
+"#,
+        )
+        .unwrap();
+        assert_eq!(desktop_only.display_scope_grants(), None);
+
+        let scoped = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_desktop_state]
+resources:
+  apps:
+    - bundle_id: com.apple.TextEdit
+      windows: all
+  desktop:
+    display: true
+    applications: [4242]
+    windows:
+      - pid: 5151
+        window_id: 99
+"#,
+        )
+        .unwrap();
+        let grants = scoped.display_scope_grants().expect("explicit grants");
+        assert!(grants.pids.contains(&4242));
+        assert!(grants.pids.contains(&5151));
+        assert!(grants.bundle_ids.contains("com.apple.TextEdit"));
+        assert!(grants.executables.is_empty());
     }
 }

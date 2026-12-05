@@ -248,52 +248,61 @@ impl DragTool {
                     );
                     let prompt = PromptInput::from_args(&args);
                     let result = latency::spawn_action_blocking(move || {
-                        let modifier_refs: Vec<&str> =
-                            modifiers.iter().map(String::as_str).collect();
-                        crate::input::mouse::drag_at_xy_foreground_observed(
-                            prompt,
-                            from_x,
-                            from_y,
-                            to_x,
-                            to_y,
-                            duration_ms,
-                            steps,
-                            &modifier_refs,
-                            button,
-                            move |x, y| {
-                                crate::cursor::overlay::send_command(
-                                    cursor_for_drag.clone(),
-                                    cursor_overlay::track_pointer_command(x, y),
-                                );
-                            },
-                        )
+                        crate::input::escape_abort::capture(|| {
+                            let modifier_refs: Vec<&str> =
+                                modifiers.iter().map(String::as_str).collect();
+                            crate::input::mouse::drag_at_xy_foreground_observed(
+                                prompt,
+                                from_x,
+                                from_y,
+                                to_x,
+                                to_y,
+                                duration_ms,
+                                steps,
+                                &modifier_refs,
+                                button,
+                                move |x, y| {
+                                    crate::cursor::overlay::send_command(
+                                        cursor_for_drag.clone(),
+                                        cursor_overlay::track_pointer_command(x, y),
+                                    );
+                                },
+                            )
+                        })
                     })
                     .await;
                     crate::cursor::overlay::send_command(
                         cursor_key.clone(),
                         cursor_overlay::OverlayCommand::SetPressed(false),
                     );
-                    if matches!(&result, Ok(Ok(()))) {
+                    if matches!(&result, Ok((Ok(()), _))) {
                         self.state
                             .cursor_registry
                             .update_position(&cursor_key, to_x, to_y);
                     }
                     match result {
-                        Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
-                ))
-                        .with_structured(serde_json::json!({
-                            "scope": "desktop",
-                            "path": "hid",
-                            "effect": "unverifiable"
-                        })),
-                        Ok(Err(error)) => crate::security_prompt::tool_result(&error)
-                            .unwrap_or_else(|| {
-                                ToolResult::error(format_drag_failure(
-                                    "desktop drag failed",
-                                    &error,
-                                ))
-                            }),
+                        Ok((Ok(()), unavailable)) => crate::input::escape_abort::annotate(
+                            ToolResult::text(format!(
+                                "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
+                            ))
+                            .with_structured(serde_json::json!({
+                                "scope": "desktop",
+                                "path": "hid",
+                                "effect": "unverifiable"
+                            })),
+                            unavailable,
+                        ),
+                        Ok((Err(error), unavailable)) => crate::input::escape_abort::annotate(
+                            crate::input::escape_abort::tool_result(&error)
+                                .or_else(|| crate::security_prompt::tool_result(&error))
+                                .unwrap_or_else(|| {
+                                    ToolResult::error(format_drag_failure(
+                                        "desktop drag failed",
+                                        &error,
+                                    ))
+                                }),
+                            unavailable,
+                        ),
                         Err(error) => {
                             ToolResult::error(format!("desktop drag task failed: {error}"))
                         }
@@ -812,15 +821,17 @@ impl DragTool {
                     selection,
                 )
             }
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e).unwrap_or_else(|| {
-                if e.downcast_ref::<crate::input::gesture::GestureFailure>()
-                    .is_some_and(|f| f.input_posted)
-                {
-                    uncertain_drag_result(format_drag_failure("drag failed", &e))
-                } else {
-                    ToolResult::error(format_drag_failure("drag failed", &e))
-                }
-            }),
+            Ok(Err(e)) => crate::input::escape_abort::tool_result(&e)
+                .or_else(|| crate::security_prompt::tool_result(&e))
+                .unwrap_or_else(|| {
+                    if e.downcast_ref::<crate::input::gesture::GestureFailure>()
+                        .is_some_and(|f| f.input_posted)
+                    {
+                        uncertain_drag_result(format_drag_failure("drag failed", &e))
+                    } else {
+                        ToolResult::error(format_drag_failure("drag failed", &e))
+                    }
+                }),
             Err(e) => {
                 uncertain_drag_result(format!("Drag task failed ({e}); it may have sent input."))
             }
@@ -1462,6 +1473,7 @@ mod tests {
             input_posted: true,
             primer_receipt: ReleaseReceipt::NotArmed,
             button_receipt: ReleaseReceipt::HandedToTransport,
+            abort: None,
         });
         let text = super::format_drag_failure("drag failed", &error);
         assert!(text.starts_with("drag failed: injected"));
@@ -1477,6 +1489,7 @@ mod tests {
             input_posted: true,
             primer_receipt: ReleaseReceipt::NotArmed,
             button_receipt: ReleaseReceipt::NotArmed,
+            abort: None,
         });
         let text = super::format_drag_failure("desktop drag failed", &error);
         assert!(text.starts_with("desktop drag failed: injected"));
@@ -1503,6 +1516,7 @@ mod tests {
             input_posted: false,
             primer_receipt: ReleaseReceipt::NotArmed,
             button_receipt: ReleaseReceipt::NotArmed,
+            abort: None,
         };
         assert_eq!(super::drag_failure_text(&failure), "injected");
     }

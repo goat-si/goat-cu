@@ -207,25 +207,33 @@ impl ScrollTool {
                 }
                 let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
                 let result = latency::spawn_action_blocking(move || {
-                    crate::input::mouse::scroll_wheel_desktop(
-                        prompt, x, y, delta_y, delta_x, amount,
-                    )
+                    crate::input::escape_abort::capture(|| {
+                        crate::input::mouse::scroll_wheel_desktop(
+                            prompt, x, y, delta_y, delta_x, amount,
+                        )
+                    })
                 })
                 .await;
                 match result {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "Scrolled desktop {direction} by {by} × {amount} at ({x:.1}, {y:.1})."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "scope": "desktop",
-                        "path": "hid",
-                        "effect": "unverifiable"
-                    })),
-                    Ok(Err(error)) => {
-                        crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
-                            ToolResult::error(format!("desktop scroll failed: {error}"))
-                        })
-                    }
+                    Ok((Ok(()), unavailable)) => crate::input::escape_abort::annotate(
+                        ToolResult::text(format!(
+                            "Scrolled desktop {direction} by {by} × {amount} at ({x:.1}, {y:.1})."
+                        ))
+                        .with_structured(serde_json::json!({
+                            "scope": "desktop",
+                            "path": "hid",
+                            "effect": "unverifiable"
+                        })),
+                        unavailable,
+                    ),
+                    Ok((Err(error), unavailable)) => crate::input::escape_abort::annotate(
+                        crate::input::escape_abort::tool_result(&error)
+                            .or_else(|| crate::security_prompt::tool_result(&error))
+                            .unwrap_or_else(|| {
+                                ToolResult::error(format!("desktop scroll failed: {error}"))
+                            }),
+                        unavailable,
+                    ),
                     Err(error) => ToolResult::error(format!("desktop scroll task failed: {error}")),
                 }
             })
@@ -718,6 +726,7 @@ impl ScrollTool {
                         // Foreground rung: brief front → wheel → restore prior frontmost.
                         match (fg, wid) {
                             (true, Some(w)) => {
+                                let _run = crate::input::escape_abort::ForegroundRun::new();
                                 crate::input::skylight::with_foreground_assist(
                                     pid as libc::pid_t,
                                     w,
@@ -783,7 +792,8 @@ impl ScrollTool {
                 .with_structured(serde_json::json!({
                     "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
                 })),
-                Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
+                Ok(Err(e)) => crate::input::escape_abort::tool_result(&e)
+                    .unwrap_or_else(|| ToolResult::error(format!("Wheel scroll failed: {e}"))),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }

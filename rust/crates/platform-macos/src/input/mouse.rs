@@ -426,9 +426,27 @@ pub fn scroll_wheel_desktop(
     use core_graphics::event::ScrollEventUnit;
 
     crate::security_prompt::refuse_point(prompt, x, y)?;
+    let run = super::escape_abort::ForegroundRun::new();
+    if run.aborted() {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
     move_cursor_desktop(x, y)?;
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    for _ in 0..ticks.max(1) {
+    if !run.sleep(std::time::Duration::from_millis(40)) {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
+    for idx in 0..ticks.max(1) {
+        if run.aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx,
+                released: Vec::new(),
+            }));
+        }
         // AppKit does not reliably consume synthetic LINE-unit events posted
         // through the global HID queue. pynput's proven macOS desktop path uses
         // PIXEL units, a null source, and scales each logical wheel notch to ten
@@ -451,7 +469,12 @@ pub fn scroll_wheel_desktop(
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        if !run.sleep(std::time::Duration::from_millis(30)) {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx + 1,
+                released: Vec::new(),
+            }));
+        }
     }
     Ok(())
 }
@@ -1516,7 +1539,29 @@ struct MouseGestureIo<F> {
     up: CGEventType,
     button_number: i64,
     flags: CGEventFlags,
+    posted_count: usize,
     observe: F,
+}
+
+impl<F> MouseGestureIo<F> {
+    fn is_foreground_hid(&self) -> bool {
+        matches!(self.route, GestureRoute::Window { .. } | GestureRoute::Desktop)
+    }
+
+    fn held_button(&self, step: &super::gesture::Step) -> super::held_journal::HeldInput {
+        use super::gesture::Kind;
+        use super::held_journal::{HeldButton, HeldInput};
+        let button = if matches!(step.kind, Kind::PrimerDown | Kind::PrimerUp) {
+            HeldButton::Left
+        } else {
+            match self.button {
+                CGMouseButton::Left => HeldButton::Left,
+                CGMouseButton::Right => HeldButton::Right,
+                CGMouseButton::Center => HeldButton::Other,
+            }
+        };
+        HeldInput::Button { button }
+    }
 }
 
 impl<F: FnMut(f64, f64)> super::gesture::GestureIo for MouseGestureIo<F> {
@@ -1540,8 +1585,12 @@ impl<F: FnMut(f64, f64)> super::gesture::GestureIo for MouseGestureIo<F> {
                 Preparation::Associate => {
                     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
                 }
-                Preparation::Wait40 => std::thread::sleep(std::time::Duration::from_millis(40)),
-                Preparation::Wait50 => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Preparation::Wait40 => {
+                    super::escape_abort::sleep(std::time::Duration::from_millis(40));
+                }
+                Preparation::Wait50 => {
+                    super::escape_abort::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
     }
@@ -1656,11 +1705,17 @@ impl<F: FnMut(f64, f64)> super::gesture::GestureIo for MouseGestureIo<F> {
             // and the test seam that keeps unit tests off the real queue.
             GestureRoute::Desktop => dispatch_mouse_event(PostRoute::Hid, 0, event),
         }
+        self.posted_count += 1;
     }
 
     fn settle(&mut self, step: &super::gesture::Step) {
         if step.delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(step.delay_ms));
+            let duration = std::time::Duration::from_millis(step.delay_ms);
+            if self.is_foreground_hid() {
+                super::escape_abort::sleep(duration);
+            } else {
+                std::thread::sleep(duration);
+            }
         }
     }
 
@@ -1672,6 +1727,36 @@ impl<F: FnMut(f64, f64)> super::gesture::GestureIo for MouseGestureIo<F> {
         };
         if super::gesture::observes(route, step.kind) {
             (self.observe)(step.placement.screen.0, step.placement.screen.1);
+        }
+    }
+
+    fn note_button_down(&mut self, step: &super::gesture::Step) {
+        if self.is_foreground_hid() {
+            super::held_journal::note_down(self.held_button(step));
+        }
+    }
+
+    fn note_button_up(&mut self, step: &super::gesture::Step) {
+        if self.is_foreground_hid() {
+            super::held_journal::note_up(self.held_button(step));
+        }
+    }
+
+    fn check_abort(&mut self) -> anyhow::Result<()> {
+        if self.is_foreground_hid() && super::escape_abort::current_aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: self.posted_count,
+                released: Vec::new(),
+            }));
+        }
+        Ok(())
+    }
+
+    fn button_label(&self) -> &'static str {
+        match self.button {
+            CGMouseButton::Left => "Button(Left)",
+            CGMouseButton::Right => "Button(Right)",
+            CGMouseButton::Center => "Button(Other)",
         }
     }
 }
@@ -1761,6 +1846,7 @@ where
         up: up_type,
         button_number,
         flags,
+        posted_count: 0,
         observe: &mut observe,
     };
     match super::gesture::run_gesture(&mut io, plan, &mut keep_going)? {
@@ -1840,6 +1926,7 @@ where
         up: up_type,
         button_number,
         flags,
+        posted_count: 0,
         observe: &mut observe,
     };
     use super::gesture::{GestureIo, GestureOutcome};
@@ -1986,6 +2073,7 @@ pub(super) fn test_stamped_release_events(
         up: CGEventType::LeftMouseUp,
         button_number: 0,
         flags: CGEventFlags::CGEventFlagShift,
+        posted_count: 0,
         observe: |_, _| {},
     };
     let mut up = *plan
@@ -2077,6 +2165,13 @@ where
     refuse_drag_points(prompt, (from_x, from_y), (to_x, to_y))?;
 
     let plan = foreground_gesture_plan(events, from_local, to_local, step_delay_ms, false);
+    let run = super::escape_abort::ForegroundRun::new();
+    if run.aborted() {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
     let mut io = MouseGestureIo {
         route: GestureRoute::Window {
             pid,
@@ -2090,6 +2185,7 @@ where
         up: up_type,
         button_number,
         flags: CGEventFlags::CGEventFlagNull,
+        posted_count: 0,
         observe: &mut observe,
     };
     let prepared = super::gesture::prepare_gesture(&mut io, &plan)?;
@@ -2100,7 +2196,7 @@ where
             .map_err(Into::into)
     })?;
 
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    run.sleep(std::time::Duration::from_millis(100));
     Ok(())
 }
 
@@ -2154,13 +2250,26 @@ where
         duration_ms
     };
 
+    let run = super::escape_abort::ForegroundRun::new();
+    if run.aborted() {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
+
     // Keep WindowServer's hardware cursor and event stream coupled. AppKit
     // hit-tests some pointer-capture surfaces against the actual cursor even
     // when the HID event carries an explicit location.
     let _ = warp_cursor(CGPoint::new(from_x, from_y));
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     observe(from_x, from_y);
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    if !run.sleep(std::time::Duration::from_millis(40)) {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
 
     let plan = foreground_gesture_plan(events, None, None, step_delay_ms, true);
     let mut io = MouseGestureIo {
@@ -2172,6 +2281,7 @@ where
         up: up_type,
         button_number: 0,
         flags: CGEventFlags::CGEventFlagNull,
+        posted_count: 0,
         observe: &mut observe,
     };
     let prepared = super::gesture::prepare_gesture(&mut io, &plan)?;
@@ -2184,7 +2294,7 @@ where
     // The foreground wrapper restores the previous app immediately after this
     // function returns. Let the target's run loop consume the queued HID
     // gesture, including pointer-capture release, before that restore happens.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    run.sleep(std::time::Duration::from_millis(100));
     Ok(())
 }
 
@@ -2605,6 +2715,12 @@ pub fn scroll_wheel_at_xy(
     // the event is successfully posted to the target pid.
     let primer_source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    if super::escape_abort::current_aborted() {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
     post_mouse_moved_primer(
         pid,
         &primer_source,
@@ -2619,9 +2735,20 @@ pub fn scroll_wheel_at_xy(
         ),
         MousePostMode::Both,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+    if !super::escape_abort::sleep(cua_driver_core::input_pacing::mouse_primer_settle()) {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: 0,
+            released: Vec::new(),
+        }));
+    }
 
-    for _ in 0..ticks.max(1) {
+    for idx in 0..ticks.max(1) {
+        if super::escape_abort::current_aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx,
+                released: Vec::new(),
+            }));
+        }
         // Fresh source per event, matching the click primitives.
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
@@ -2662,7 +2789,12 @@ pub fn scroll_wheel_at_xy(
         crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         event.post_to_pid(pid as libc::pid_t);
 
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        if !super::escape_abort::sleep(std::time::Duration::from_millis(30)) {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx + 1,
+                released: Vec::new(),
+            }));
+        }
     }
     Ok(())
 }

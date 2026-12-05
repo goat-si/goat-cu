@@ -30,6 +30,40 @@ pub const MAX_RENDERED_FIELD_CHARS: usize = 1_000;
 /// Replacement string emitted for redacted secret or verification-code values.
 pub const REDACTED_VALUE: &str = "[redacted]";
 
+/// Redaction rule identifier for explicit password/secure-text controls.
+pub const REDACTION_RULE_SECURE_FIELD: &str = "secure_field";
+
+/// Redaction rule identifier for OTP / TOTP / verification-code inputs.
+pub const REDACTION_RULE_OTP_CODE: &str = "otp_code";
+
+/// Redaction rule identifier for credential-labeled text inputs (e.g. password/passcode).
+pub const REDACTION_RULE_CREDENTIAL_PATTERN: &str = "credential_pattern";
+
+/// Deduplicated, value-free summary of sensitive fields redacted during an
+/// accessibility snapshot. Never carries raw or partial secret content.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RedactionSummary {
+    pub redacted_count: usize,
+    pub rules: Vec<String>,
+}
+
+impl RedactionSummary {
+    /// Record one redacted field under `rule`, keeping `rules` deduplicated
+    /// and canonically sorted.
+    pub fn record(&mut self, rule: &str) {
+        self.redacted_count += 1;
+        if !self.rules.iter().any(|existing| existing == rule) {
+            self.rules.push(rule.to_owned());
+            self.rules.sort();
+        }
+    }
+
+    /// True when no sensitive field was redacted.
+    pub fn is_empty(&self) -> bool {
+        self.redacted_count == 0
+    }
+}
+
 /// Lightweight metadata for a child of a potential browser tab strip container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabChildMeta<'a> {
@@ -286,14 +320,12 @@ pub fn should_probe_secure_text_role(role: &str, subrole: Option<&str>) -> bool 
     false
 }
 
-fn contains_security_keyword(text: &str) -> bool {
+fn contains_otp_keyword(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    if lower.contains("password")
-        || lower.contains("passcode")
-        || lower.contains("verification code")
+    if lower.contains("verification code")
         || lower.contains("verification-code")
         || lower.contains("verification_code")
         || lower.contains("one-time code")
@@ -301,7 +333,6 @@ fn contains_security_keyword(text: &str) -> bool {
         || lower.contains("one_time_code")
         || lower.contains("onetimecode")
         || lower.contains("security code")
-        || lower.contains("secure")
     {
         return true;
     }
@@ -311,25 +342,30 @@ fn contains_security_keyword(text: &str) -> bool {
         .any(|token| matches!(token, "otp" | "totp"))
 }
 
-/// Determine whether a field represents a password, passcode, OTP, or verification-code input.
-pub fn is_secure_text_field(meta: &FieldSecurityMeta<'_>) -> bool {
-    if meta.is_password_flag {
-        return true;
-    }
-    for r in [Some(meta.role), meta.subrole].into_iter().flatten() {
-        let lower = r.trim().to_ascii_lowercase();
-        if lower == "axsecuretextfield"
-            || lower == "passwordedit"
-            || lower == "password text"
-            || lower == "password"
-        {
-            return true;
-        }
-    }
-    if !should_probe_secure_text_role(meta.role, meta.subrole) {
-        return false;
-    }
-    [
+fn contains_credential_keyword(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    !lower.is_empty() && (lower.contains("password") || lower.contains("passcode"))
+}
+
+fn contains_generic_secure_keyword(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    !lower.is_empty() && lower.contains("secure")
+}
+
+/// Classify a sensitive input field into its canonical value-free redaction
+/// rule (`otp_code`, `secure_field`, or `credential_pattern`), or `None` when
+/// the field is not sensitive.
+pub fn classify_secure_field_rule(meta: &FieldSecurityMeta<'_>) -> Option<&'static str> {
+    let is_explicit_secure_role = [Some(meta.role), meta.subrole]
+        .into_iter()
+        .flatten()
+        .any(|r| {
+            matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "axsecuretextfield" | "passwordedit" | "password text" | "password"
+            )
+        });
+    let fields = [
         Some(meta.role),
         meta.subrole,
         meta.title,
@@ -337,10 +373,73 @@ pub fn is_secure_text_field(meta: &FieldSecurityMeta<'_>) -> bool {
         meta.placeholder,
         meta.identifier,
         meta.help,
-    ]
-    .into_iter()
-    .flatten()
-    .any(contains_security_keyword)
+    ];
+    let probeable = meta.is_password_flag
+        || is_explicit_secure_role
+        || should_probe_secure_text_role(meta.role, meta.subrole);
+    if !probeable {
+        return None;
+    }
+    if fields.into_iter().flatten().any(contains_otp_keyword) {
+        return Some(REDACTION_RULE_OTP_CODE);
+    }
+    if meta.is_password_flag || is_explicit_secure_role {
+        return Some(REDACTION_RULE_SECURE_FIELD);
+    }
+    if fields
+        .into_iter()
+        .flatten()
+        .any(contains_credential_keyword)
+    {
+        return Some(REDACTION_RULE_CREDENTIAL_PATTERN);
+    }
+    if fields
+        .into_iter()
+        .flatten()
+        .any(contains_generic_secure_keyword)
+    {
+        return Some(REDACTION_RULE_SECURE_FIELD);
+    }
+    None
+}
+
+/// Determine whether a field represents a password, passcode, OTP, or verification-code input.
+pub fn is_secure_text_field(meta: &FieldSecurityMeta<'_>) -> bool {
+    classify_secure_field_rule(meta).is_some()
+}
+
+/// Redact `value` and `value_state` to [`REDACTED_VALUE`] when `meta` identifies a secure field,
+/// recording the matched value-free rule in `summary` whenever a field value is redacted.
+pub fn redact_if_secure_with_summary(
+    meta: &FieldSecurityMeta<'_>,
+    value: Option<String>,
+    value_state: Option<String>,
+    summary: &mut RedactionSummary,
+) -> (Option<String>, Option<String>) {
+    let Some(rule) = classify_secure_field_rule(meta) else {
+        return (value, value_state);
+    };
+    let mut redacted_any = false;
+    let redacted_value = value.and_then(|v| {
+        if v.trim().is_empty() {
+            None
+        } else {
+            redacted_any = true;
+            Some(REDACTED_VALUE.to_owned())
+        }
+    });
+    let redacted_state = value_state.and_then(|s| {
+        if s.trim().is_empty() {
+            None
+        } else {
+            redacted_any = true;
+            Some(REDACTED_VALUE.to_owned())
+        }
+    });
+    if redacted_any {
+        summary.record(rule);
+    }
+    (redacted_value, redacted_state)
 }
 
 /// Redact `value` and `value_state` to [`REDACTED_VALUE`] when `meta` identifies a secure field.
@@ -349,24 +448,8 @@ pub fn redact_if_secure(
     value: Option<String>,
     value_state: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    if !is_secure_text_field(meta) {
-        return (value, value_state);
-    }
-    let redacted_value = value.and_then(|v| {
-        if v.trim().is_empty() {
-            None
-        } else {
-            Some(REDACTED_VALUE.to_owned())
-        }
-    });
-    let redacted_state = value_state.and_then(|s| {
-        if s.trim().is_empty() {
-            None
-        } else {
-            Some(REDACTED_VALUE.to_owned())
-        }
-    });
-    (redacted_value, redacted_state)
+    let mut unused = RedactionSummary::default();
+    redact_if_secure_with_summary(meta, value, value_state, &mut unused)
 }
 
 /// Withhold every non-blank secure field name: substring comparisons cannot
@@ -2842,5 +2925,85 @@ mod tests {
         assert!(spliced_lines[2].1.starts_with("- (offscreen rows: 1;"));
         assert_eq!(spliced_lines[3].1, r#"- [2] ListItem "Visible message""#);
         assert_eq!(spliced_lines[4].1, r#"- [3] Edit "Type a message""#);
+    }
+
+    #[test]
+    fn redaction_summary_classifies_deduplicates_and_leaks_zero_secret_bytes() {
+        let mut summary = RedactionSummary::default();
+        assert!(summary.is_empty());
+
+        let secret_pw = "SuperSecretPassphrase98765!";
+        let secret_otp = "847291";
+        let secret_cred = "AdminPasscode4321";
+
+        let secure_meta = FieldSecurityMeta {
+            role: "AXTextField",
+            subrole: Some("AXSecureTextField"),
+            ..Default::default()
+        };
+        let (v1, s1) = redact_if_secure_with_summary(
+            &secure_meta,
+            Some(secret_pw.into()),
+            Some(secret_pw.into()),
+            &mut summary,
+        );
+        assert_eq!(v1.as_deref(), Some(REDACTED_VALUE));
+        assert_eq!(s1.as_deref(), Some(REDACTED_VALUE));
+
+        // Second secure field increments count but deduplicates rule name.
+        let _ = redact_if_secure_with_summary(
+            &FieldSecurityMeta {
+                role: "Edit",
+                is_password_flag: true,
+                ..Default::default()
+            },
+            Some("AnotherSecret999".into()),
+            None,
+            &mut summary,
+        );
+
+        let otp_meta = FieldSecurityMeta {
+            role: "AXTextField",
+            title: Some("Verification code"),
+            ..Default::default()
+        };
+        let (v2, _) =
+            redact_if_secure_with_summary(&otp_meta, Some(secret_otp.into()), None, &mut summary);
+        assert_eq!(v2.as_deref(), Some(REDACTED_VALUE));
+
+        let cred_meta = FieldSecurityMeta {
+            role: "AXTextField",
+            placeholder: Some("Enter passcode"),
+            ..Default::default()
+        };
+        let (v3, _) =
+            redact_if_secure_with_summary(&cred_meta, Some(secret_cred.into()), None, &mut summary);
+        assert_eq!(v3.as_deref(), Some(REDACTED_VALUE));
+
+        // Ordinary field leaves summary untouched.
+        let plain_meta = FieldSecurityMeta {
+            role: "AXTextField",
+            title: Some("Search"),
+            ..Default::default()
+        };
+        let (v4, _) =
+            redact_if_secure_with_summary(&plain_meta, Some("hello".into()), None, &mut summary);
+        assert_eq!(v4.as_deref(), Some("hello"));
+
+        assert!(!summary.is_empty());
+        assert_eq!(summary.redacted_count, 4);
+        assert_eq!(
+            summary.rules,
+            vec![
+                REDACTION_RULE_CREDENTIAL_PATTERN.to_owned(),
+                REDACTION_RULE_OTP_CODE.to_owned(),
+                REDACTION_RULE_SECURE_FIELD.to_owned(),
+            ]
+        );
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains(secret_pw));
+        assert!(!json.contains(secret_otp));
+        assert!(!json.contains(secret_cred));
+        assert!(!json.contains("AnotherSecret999"));
     }
 }

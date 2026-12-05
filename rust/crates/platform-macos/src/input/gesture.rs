@@ -62,6 +62,18 @@ pub(super) trait GestureIo {
     fn post(&mut self, event: &Self::Event, step: &Step);
     fn settle(&mut self, step: &Step);
     fn observe(&mut self, step: &Step);
+    /// Record a button hold before posting a down event (HID routes only).
+    fn note_button_down(&mut self, _step: &Step) {}
+    /// Clear a button hold after posting its matching up event (HID routes only).
+    fn note_button_up(&mut self, _step: &Step) {}
+    /// Check for user-initiated foreground abort before continuing.
+    fn check_abort(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Label used in structured abort telemetry when this gesture's button is released.
+    fn button_label(&self) -> &'static str {
+        "Button(Left)"
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,6 +94,7 @@ pub(crate) struct GestureFailure {
     pub input_posted: bool,
     pub primer_receipt: ReleaseReceipt,
     pub button_receipt: ReleaseReceipt,
+    pub abort: Option<super::escape_abort::StrokeAborted>,
 }
 
 impl std::fmt::Display for GestureFailure {
@@ -89,7 +102,13 @@ impl std::fmt::Display for GestureFailure {
         write!(f, "{}", self.error)
     }
 }
-impl std::error::Error for GestureFailure {}
+impl std::error::Error for GestureFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.abort
+            .as_ref()
+            .map(|abort| abort as &(dyn std::error::Error + 'static))
+    }
+}
 
 struct Reserved<E> {
     release: E,
@@ -114,6 +133,7 @@ impl<I: GestureIo> ButtonGuard<'_, I> {
         let mut io = self.io.borrow_mut();
         io.stamp(&mut self.release, &self.step);
         io.post(&self.release, &self.step);
+        io.note_button_up(&self.step);
         ReleaseReceipt::HandedToTransport
     }
 }
@@ -134,6 +154,7 @@ fn empty_failure(error: impl std::fmt::Display) -> GestureFailure {
         input_posted: false,
         primer_receipt: ReleaseReceipt::NotArmed,
         button_receipt: ReleaseReceipt::NotArmed,
+        abort: None,
     }
 }
 
@@ -204,11 +225,23 @@ pub(super) fn run_prepared_with_drag_hook<I: GestureIo>(
                         _ => {}
                     }
                 }
+                if !matches!(step.kind, Kind::Up | Kind::PrimerUp) {
+                    io.borrow_mut().check_abort()?;
+                }
                 io.borrow_mut().prepare(&step);
+                if !matches!(step.kind, Kind::Up | Kind::PrimerUp) {
+                    io.borrow_mut().check_abort()?;
+                }
                 let mut event = io.borrow_mut().create(&step)?;
                 io.borrow_mut().stamp(&mut event, &step);
+                if matches!(step.kind, Kind::Down | Kind::PrimerDown) {
+                    io.borrow_mut().note_button_down(&step);
+                }
                 io.borrow_mut().post(&event, &step);
                 input_posted = true;
+                if matches!(step.kind, Kind::Up | Kind::PrimerUp) {
+                    io.borrow_mut().note_button_up(&step);
+                }
                 match step.kind {
                     Kind::PrimerDown => {
                         if let Some(guard) = &mut primer {
@@ -256,24 +289,42 @@ pub(super) fn run_prepared_with_drag_hook<I: GestureIo>(
     match result {
         Ok(Ok(outcome)) => Ok(outcome),
         failure => {
-            let error = match failure {
-                Ok(Err(error)) => error.to_string(),
-                Err(payload) => payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "gesture panicked".to_owned()),
+            let (error, mut abort) = match failure {
+                Ok(Err(error)) => {
+                    let abort = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<super::escape_abort::StrokeAborted>())
+                        .cloned();
+                    (error.to_string(), abort)
+                }
+                Err(payload) => (
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "gesture panicked".to_owned()),
+                    None,
+                ),
                 Ok(Ok(_)) => unreachable!(),
             };
             let primer_receipt = primer
                 .as_mut()
                 .map_or(ReleaseReceipt::NotArmed, ButtonGuard::release_now);
             let button_receipt = button.release_now();
+            if let Some(ref mut aborted) = abort {
+                if primer_receipt == ReleaseReceipt::HandedToTransport {
+                    aborted.released.push("Button(Left)".to_owned());
+                }
+                if button_receipt == ReleaseReceipt::HandedToTransport {
+                    aborted.released.push(io.borrow().button_label().to_owned());
+                }
+            }
             Err(GestureFailure {
                 error,
                 input_posted,
                 primer_receipt,
                 button_receipt,
+                abort,
             })
         }
     }
@@ -822,5 +873,148 @@ mod tests {
             ],
             "mouse.rs:1534-1586 at 5e907ef1; keyboard.rs:717-761"
         );
+    }
+
+    #[test]
+    fn foreground_drag_journals_button_before_down_and_clears_on_up_abort_and_drop() {
+        use core_graphics::event::CGEventFlags;
+        use std::{cell::RefCell, rc::Rc};
+
+        struct JournaledPointer {
+            log: Rc<RefCell<Vec<String>>>,
+            abort_on_dragged: bool,
+            posted: usize,
+        }
+        impl GestureIo for JournaledPointer {
+            type Event = Kind;
+            fn prepare(&mut self, _: &Step) {}
+            fn create(&mut self, step: &Step) -> anyhow::Result<Kind> {
+                Ok(step.kind)
+            }
+            fn stamp(&mut self, _: &mut Kind, _: &Step) {}
+            fn post(&mut self, _: &Kind, step: &Step) {
+                self.posted += 1;
+                self.log.borrow_mut().push(format!("post:{:?}", step.kind));
+            }
+            fn settle(&mut self, _: &Step) {}
+            fn observe(&mut self, _: &Step) {}
+            fn note_button_down(&mut self, _: &Step) {
+                self.log.borrow_mut().push("journal:down".into());
+            }
+            fn note_button_up(&mut self, _: &Step) {
+                self.log.borrow_mut().push("journal:up".into());
+            }
+            fn check_abort(&mut self) -> anyhow::Result<()> {
+                if self.abort_on_dragged && self.posted >= 2 {
+                    return Err(anyhow::Error::new(
+                        super::super::escape_abort::StrokeAborted {
+                            inserted: self.posted,
+                            released: Vec::new(),
+                        },
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        // Normal completion: journal:down precedes post:Down, journal:up follows post:Up.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut normal = JournaledPointer {
+            log: log.clone(),
+            abort_on_dragged: false,
+            posted: 0,
+        };
+        run_gesture(
+            &mut normal,
+            super::super::mouse::test_foreground_gesture_plan(true),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            *log.borrow(),
+            [
+                "post:Move",
+                "journal:down",
+                "post:Down",
+                "post:Dragged",
+                "post:Up",
+                "journal:up",
+            ]
+        );
+
+        // Mid-drag abort inside with_modifier_io: releases button + journal:up + modifier up,
+        // and surfaces a typed `aborted_by_user` refusal with both released inputs.
+        struct Keys(Rc<RefCell<Vec<String>>>);
+        impl super::super::keyboard::ModifierIo for Keys {
+            fn post_key(&mut self, _: u16, down: bool, _: CGEventFlags) -> anyhow::Result<()> {
+                self.0
+                    .borrow_mut()
+                    .push(if down { "mod:down" } else { "mod:up" }.into());
+                Ok(())
+            }
+            fn pause(&mut self, _: std::time::Duration) {}
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut keys = Keys(log.clone());
+        let err = super::super::keyboard::with_modifier_io(&mut keys, &["shift"], |_| {
+            let mut pointer = JournaledPointer {
+                log: log.clone(),
+                abort_on_dragged: true,
+                posted: 0,
+            };
+            run_gesture(
+                &mut pointer,
+                super::super::mouse::test_foreground_gesture_plan(true),
+                || true,
+            )
+            .map(|_| ())
+            .map_err(Into::into)
+        })
+        .unwrap_err();
+        assert_eq!(
+            *log.borrow(),
+            [
+                "mod:down",
+                "post:Move",
+                "journal:down",
+                "post:Down",
+                "post:Up",
+                "journal:up",
+                "mod:up",
+            ]
+        );
+        let refusal = super::super::escape_abort::tool_result(&err)
+            .expect("aborted drag must yield aborted_by_user refusal");
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["code"], "aborted_by_user");
+        assert_eq!(structured["effect"], "partial");
+        assert_eq!(structured["effect_started"], true);
+        assert_eq!(
+            structured["released_inputs"],
+            serde_json::json!(["Button(Left)", "shift"])
+        );
+
+        // Armed ButtonGuard drop posts Up and clears journal.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut drop_ptr = JournaledPointer {
+            log: log.clone(),
+            abort_on_dragged: false,
+            posted: 0,
+        };
+        let step = *super::super::mouse::test_foreground_gesture_plan(true)
+            .iter()
+            .find(|s| s.kind == Kind::Up)
+            .unwrap();
+        {
+            let io = std::rc::Rc::new(std::cell::RefCell::new(&mut drop_ptr));
+            let _guard = ButtonGuard {
+                io,
+                release: Kind::Up,
+                step,
+                armed: true,
+            };
+        }
+        assert_eq!(*log.borrow(), ["post:Up", "journal:up"]);
     }
 }

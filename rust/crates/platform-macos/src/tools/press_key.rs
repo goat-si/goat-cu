@@ -555,6 +555,9 @@ fn semantic_perform_error(error: anyhow::Error) -> ToolResult {
 }
 
 pub(super) fn delivery_failed(error: anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::input::escape_abort::tool_result(&error) {
+        return refusal;
+    }
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
         return refusal;
     }
@@ -785,7 +788,9 @@ impl Tool for PressKeyTool {
                         "path": "hid",
                         "effect": "unverifiable"
                     })),
-                Ok(Err(error)) => match crate::security_prompt::tool_result(&error) {
+                Ok(Err(error)) => match crate::input::escape_abort::tool_result(&error)
+                    .or_else(|| crate::security_prompt::tool_result(&error))
+                {
                     Some(refusal) => refusal,
                     None => super::not_editable::account_focus_receipt(
                         ToolResult::error(format!("desktop press_key failed: {error}")),

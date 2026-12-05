@@ -1735,6 +1735,35 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
     fn restore(&self, _window_id: u32) {}
 }
 
+/// Typed refusal code emitted when ScreenCaptureKit fails while compositor
+/// masking (`allowed_pids`, security-vault exclusions, or overlay exclusion)
+/// is active and unmasked fallback is refused.
+pub const CAPTURE_MASKING_UNAVAILABLE: &str = "capture_masking_unavailable";
+
+/// ScreenCaptureKit display capture failed while compositor masking is
+/// required; falling back to unmasked `/usr/sbin/screencapture` is refused.
+#[derive(Debug, thiserror::Error)]
+#[error("{CAPTURE_MASKING_UNAVAILABLE}: {detail}")]
+pub struct CaptureMaskingUnavailable {
+    pub detail: String,
+}
+
+fn wrap_masking_unavailable(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<crate::display_awake::DisplayAsleep>()
+        || error
+            .chain()
+            .any(|cause| cause.is::<CaptureMaskingUnavailable>())
+    {
+        return error;
+    }
+    anyhow::Error::new(CaptureMaskingUnavailable {
+        detail: format!(
+            "ScreenCaptureKit display capture failed while compositor masking is required; \
+             refusing unmasked screencapture fallback: {error:#}"
+        ),
+    })
+}
+
 fn capture_display_with_policy_and_fallback<S, F>(
     policy: &DisplayMaskPolicy,
     sck_capture: S,
@@ -1753,10 +1782,7 @@ where
                     "ScreenCaptureKit display capture failed while compositor masking is required; \
                      refusing unmasked screencapture fallback: {error:#}"
                 );
-                return Err(error.context(
-                    "ScreenCaptureKit display capture failed while compositor security/overlay \
-                     masking is required; refusing unmasked screencapture fallback",
-                ));
+                return Err(wrap_masking_unavailable(error));
             }
             tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
             Ok((unmasked_fallback()?, ResidualCheck::Clean))
@@ -1768,9 +1794,26 @@ where
 /// default security/vault windows left out at the compositor level, and report
 /// how that went.
 ///
-/// Fails closed if ScreenCaptureKit cannot capture while security or overlay
-/// masking is required, rather than falling back to unmasked `/usr/sbin/screencapture`.
+/// Fails closed (`capture_masking_unavailable`) if ScreenCaptureKit cannot
+/// capture while security, session-PID, or overlay masking is required, rather
+/// than falling back to unmasked `/usr/sbin/screencapture`.
 pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
+    Vec<u8>,
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
+    screenshot_display_bytes_excluding_overlay_with_allowed_pids(None)
+}
+
+/// Capture the main display excluding the Driver's cursor overlay, default
+/// security/vault bundles, and (when `allowed_pids` is `Some`) any window
+/// owned by a PID outside `allowed_pids`.
+///
+/// Security-vault bundle exclusions remain unconditionally active even if a
+/// vault PID is present in `allowed_pids`. Fails closed with
+/// [`CaptureMaskingUnavailable`] if ScreenCaptureKit fails.
+pub fn screenshot_display_bytes_excluding_overlay_with_allowed_pids(
+    allowed_pids: Option<std::collections::HashSet<i32>>,
+) -> anyhow::Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
@@ -1779,19 +1822,15 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     crate::display_awake::wake_for_capture()?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let mut policy = DisplayMaskPolicy::default_security();
+        if let Some(pids) = allowed_pids.clone() {
+            policy = policy.with_allowed_pids(pids);
+        }
         if let Some(&overlay_window_id) = overlay {
             policy = policy.with_overlay_window_id(overlay_window_id);
         }
         capture_display_with_policy_and_fallback(
             &policy,
-            |active_policy| {
-                let active_policy = active_policy.clone();
-                run_native_capture_worker(
-                    display_capture_gate(),
-                    DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-                    move || screenshot_main_display_sck_with_policy(&active_policy),
-                )
-            },
+            screenshot_display_bytes_with_policy,
             screenshot_display_bytes,
         )
     })
@@ -1895,12 +1934,18 @@ where
 /// windows at the compositor level.
 pub fn screenshot_display_bytes_with_policy(policy: &DisplayMaskPolicy) -> anyhow::Result<Vec<u8>> {
     refuse_without_direct_capture_consent()?;
+    let requires_masking = policy.requires_compositor_masking();
     let policy = policy.clone();
-    run_native_capture_worker(
+    let result = run_native_capture_worker(
         display_capture_gate(),
         DISPLAY_CAPTURE_NATIVE_TIMEOUT,
         move || screenshot_main_display_sck_with_policy(&policy),
-    )
+    );
+    match result {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if requires_masking => Err(wrap_masking_unavailable(error)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Main display at native pixel size through a ScreenCaptureKit display
@@ -2544,9 +2589,28 @@ mod tests {
             "must fail closed instead of falling back to unmasked screencapture"
         );
         assert!(
+            res.unwrap_err().is::<CaptureMaskingUnavailable>(),
+            "fail-closed error must carry typed CaptureMaskingUnavailable"
+        );
+        assert!(
             !fallback_called.get(),
             "unmasked screencapture fallback must never run when security masking is active"
         );
+
+        // Session-scoped allowed_pids policy (even with empty security list) must also fail closed.
+        let pid_only_policy = DisplayMaskPolicy::default().with_allowed_pids([100]);
+        let pid_only_res = capture_display_with_policy_and_fallback(
+            &pid_only_policy,
+            |_| anyhow::bail!("SCK unavailable"),
+            || {
+                fallback_called.set(true);
+                Ok(b"unmasked-png".to_vec())
+            },
+        );
+        assert!(pid_only_res
+            .unwrap_err()
+            .is::<CaptureMaskingUnavailable>());
+        assert!(!fallback_called.get());
 
         // With an active overlay window, fail-closed also prevents unmasked fallback.
         let overlay_policy = DisplayMaskPolicy::default_security().with_overlay_window_id(42);
