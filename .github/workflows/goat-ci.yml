@@ -150,15 +150,18 @@ jobs:
         include:
           - { arch: x86_64, target: x86_64-unknown-linux-gnu, runner: ubuntu-latest }
           - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
-    # Same floor as upstream's release build: linking against Debian 11's glibc 2.31 keeps the
-    # binary running on Debian 11+, Ubuntu 20.04+ and RHEL 8+.
+    # GOAT's Linux floor is glibc 2.28 (goat-si/goat scripts/release/verify-abi-floor.ts): linking
+    # against Debian 10's glibc 2.28 keeps the binary running on Debian 10+, Ubuntu 18.10+ and RHEL 8+.
+    # The "Check the glibc floor" step below fails the build if anything needs a newer symbol.
+    # debian:10 multi-arch index, pinned by digest (amd64 and arm64 images both resolve from it).
     container:
-      image: debian:11
+      image: debian:10@sha256:58ce6f1271ae1c8a2006ff7d3e54e9874d839f573d8009c20154ad0f2fb0a225
     env:
       STAGE: cua-driver-rs-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
       # The pinned package set. The snapshot never changes, so the lists and .debs it resolves to can
       # be cached and reused verbatim when snapshot.debian.org is down (goat-si/cua-driver#20).
-      DEBIAN_SNAPSHOT: "20260901T000000Z"
+      # Buster left the live mirrors after its LTS ended (2024-06-30); this snapshot still serves it.
+      DEBIAN_SNAPSHOT: "20240601T000000Z"
       DEBIAN_PACKAGES: >-
         git ca-certificates curl python3 build-essential pkg-config
         libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev
@@ -167,15 +170,15 @@ jobs:
         id: apt-pin
         run: |
           cat > /etc/apt/sources.list <<EOF
-          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/ bullseye main
-          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/ bullseye-updates main
-          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT/ bullseye-security main
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/ buster main
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/ buster-updates main
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT/ buster/updates main
           EOF
           # The image deletes downloaded .debs after every install; keep them so they can be cached.
           rm -f /etc/apt/apt.conf.d/docker-clean
           # Keyed by the sources and the package list, so any change to either starts a new cache.
           set_hash=$({ cat /etc/apt/sources.list; echo "$DEBIAN_PACKAGES"; } | sha256sum | cut -c1-16)
-          echo "key=goat-apt-debian11-${{ matrix.arch }}-$DEBIAN_SNAPSHOT-$set_hash" >> "$GITHUB_OUTPUT"
+          echo "key=goat-apt-debian10-${{ matrix.arch }}-$DEBIAN_SNAPSHOT-$set_hash" >> "$GITHUB_OUTPUT"
       - name: Restore the pinned package set
         id: apt-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -235,7 +238,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: goat-linux-${{ matrix.arch }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+          key: goat-linux-debian10-${{ matrix.arch }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
       - name: Build
         working-directory: rust
         run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input --target ${{ matrix.target }}
@@ -249,6 +252,27 @@ jobs:
         run: |
           npm --prefix typescript ci --ignore-scripts
           node scripts/build-node-runtime.mjs --target ${{ matrix.target }} --output rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node
+      # Every shipped ELF must need nothing newer than GLIBC_2.28 (GOAT's verify-abi-floor.ts limit).
+      - name: Check the glibc floor
+        working-directory: rust
+        env:
+          TARGET: ${{ matrix.target }}
+          MAX_GLIBC: "2.28"
+        run: |
+          OUT="target/$TARGET/release"
+          status=0
+          for file in cua-driver cua-cursor-theme libcua_driver_sdk.so cua_driver_node_runtime.node; do
+            highest=$(readelf --version-info --wide "$OUT/$file" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^Name: GLIBC_//' | sort -uV | tail -n 1)
+            needed=$(readelf --dynamic --wide "$OUT/$file" | grep -oE 'Shared library: \[[^]]+\]' | sed 's/^Shared library: //' | paste -sd ' ' -)
+            if [ -z "$highest" ]; then
+              echo "::error::$file: no GLIBC version requirements found"; status=1; continue
+            fi
+            echo "$file: highest GLIBC_$highest; needs $needed"
+            if [ "$(printf '%s\n' "$highest" "$MAX_GLIBC" | sort -V | tail -n 1)" != "$MAX_GLIBC" ]; then
+              echo "::error::$file needs GLIBC_$highest, above the GLIBC_$MAX_GLIBC floor"; status=1
+            fi
+          done
+          exit "$status"
       - name: Package
         working-directory: rust
         run: |
