@@ -574,6 +574,10 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             .map(|file| file.display().to_string())
     }
 
+    fn security_prompt_open(&self) -> bool {
+        crate::security_prompt::security_prompt_on_screen()
+    }
+
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
         Some("Chromium's trusted CDP Input route activates its standalone browser window on Linux")
     }
@@ -1800,5 +1804,33 @@ mod tests {
             browser_product("/opt/google/chrome/chrome"),
             BrowserProduct::GoogleChrome
         );
+    }
+
+    #[test]
+    fn browser_platform_reports_security_prompt_open_from_guard() {
+        let platform = LinuxBrowserPlatform::default();
+        {
+            let _shown = crate::security_prompt::fixture::PromptShown::start();
+            assert!(platform.security_prompt_open());
+        }
+        {
+            let _idle = crate::security_prompt::fixture::set_shell_modal(
+                9001,
+                "gnome-shell",
+                vec![],
+            );
+            assert!(!platform.security_prompt_open());
+        }
+        {
+            let _active = crate::security_prompt::fixture::set_shell_modal(
+                9001,
+                "gnome-shell",
+                vec![cua_driver_core::security_prompt::AlertContent {
+                    has_secure_field: true,
+                    button_titles: vec!["Cancel".into(), "Authenticate".into()],
+                }],
+            );
+            assert!(platform.security_prompt_open());
+        }
     }
 }

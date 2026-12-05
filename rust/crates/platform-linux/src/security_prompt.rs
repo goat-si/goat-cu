@@ -28,16 +28,40 @@
 //! The call's [`PromptInput`] decision comes from the dispatch boundary
 //! (`unrestricted` mode lifts the refusal). Reading the prompt stays allowed.
 //!
-//! Not covered: a desktop shell that draws its authentication dialog itself
-//! inside the compositor process has no separate owner process to recognize.
+//! Desktop shells that draw authentication modals inside the compositor
+//! process (`gnome-shell`, `.gnome-shell-wrapped`, `cinnamon`) are classified
+//! as [`PromptOwner::ConsentAlertsOnly`] (never [`PromptOwner::Always`]). When
+//! one is running and `PromptInput != Allow`, a bounded (`<= 250 ms`) AT-SPI2
+//! modal check with a short (`50 ms`) probe cache inspects it for an active
+//! showing `Dialog` or `Alert` containing a `PasswordText` node or
+//! authentication action buttons.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use cua_driver_core::{
     protocol::ToolResult,
-    security_prompt::{self, PromptInput, PromptOwner},
+    security_prompt::{self, AlertContent, PromptInput, PromptOwner},
 };
 use serde_json::Value;
+
+/// Maximum wall-clock budget for the in-compositor AT-SPI2 modal probe.
+#[cfg(target_os = "linux")]
+const SHELL_MODAL_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Short TTL for per-PID shell compositor modal probe results.
+const SHELL_MODAL_PROBE_TTL: Duration = Duration::from_millis(50);
+
+/// Button labels that identify an authentication or consent modal drawn by a
+/// Linux shell compositor.
+const LINUX_SHELL_AUTH_BUTTON_LABELS: &[&str] = &[
+    "Authenticate",
+    "Unlock",
+    "Allow",
+    "Grant Access",
+    "Authorize",
+];
 
 /// Input refused because it would reach a security prompt.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -86,19 +110,40 @@ impl ProcessNames {
         Self { exe, argv0, comm }
     }
 
-    /// The owner's name when this process draws prompts.
-    pub(crate) fn prompt_owner(&self) -> Option<String> {
-        match security_prompt::linux_prompt_owner(
+    /// Classification and display name for this process.
+    pub(crate) fn prompt_owner_kind(&self) -> (PromptOwner, Option<String>) {
+        let kind = security_prompt::linux_prompt_owner(
             self.exe.as_deref(),
             self.argv0.as_deref(),
             self.comm.as_deref(),
-        ) {
-            PromptOwner::None => None,
-            _ => self
-                .exe
+        );
+        let name = if kind == PromptOwner::None {
+            None
+        } else {
+            self.exe
                 .clone()
                 .or_else(|| self.argv0.clone())
-                .or_else(|| self.comm.clone()),
+                .or_else(|| self.comm.clone())
+        };
+        (kind, name)
+    }
+
+    /// The owner's name when this process is an unconditional prompt owner
+    /// (`PromptOwner::Always`). Shell compositors (`ConsentAlertsOnly`) return
+    /// `None` here so an idle compositor is never treated as a prompt.
+    pub(crate) fn prompt_owner(&self) -> Option<String> {
+        match self.prompt_owner_kind() {
+            (PromptOwner::Always, name) => name,
+            _ => None,
+        }
+    }
+
+    /// The owner's name when this process is a shell compositor that may draw
+    /// in-compositor authentication modals (`PromptOwner::ConsentAlertsOnly`).
+    pub(crate) fn shell_prompt_owner(&self) -> Option<String> {
+        match self.prompt_owner_kind() {
+            (PromptOwner::ConsentAlertsOnly, name) => name,
+            _ => None,
         }
     }
 }
@@ -284,24 +329,410 @@ fn live_focused() -> Option<u64> {
     None
 }
 
+fn linux_shell_auth_labels() -> Vec<String> {
+    LINUX_SHELL_AUTH_BUTTON_LABELS
+        .iter()
+        .map(|label| (*label).to_owned())
+        .collect()
+}
+
+/// Whether any active showing `Dialog` or `Alert` in a shell compositor is an
+/// authentication or consent prompt. An empty slice (idle compositor) returns
+/// `false` so idle shells never trigger false positives.
+pub(crate) fn shell_modal_is_auth_prompt(dialogs: &[AlertContent]) -> bool {
+    if dialogs.is_empty() {
+        return false;
+    }
+    let labels = linux_shell_auth_labels();
+    dialogs
+        .iter()
+        .any(|dialog| security_prompt::is_consent_alert(Some(dialog), &labels))
+}
+
+#[derive(Default)]
+struct ShellModalCache {
+    entries: HashMap<u32, (Instant, bool)>,
+}
+
+impl ShellModalCache {
+    fn get_fresh(&self, pid: u32, now: Instant) -> Option<bool> {
+        let &(recorded_at, active) = self.entries.get(&pid)?;
+        (now.saturating_duration_since(recorded_at) < SHELL_MODAL_PROBE_TTL).then_some(active)
+    }
+
+    fn insert(&mut self, pid: u32, now: Instant, active: bool) {
+        self.entries
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < SHELL_MODAL_PROBE_TTL * 4);
+        self.entries.insert(pid, (now, active));
+    }
+}
+
+static SHELL_MODAL_CACHE: LazyLock<Mutex<ShellModalCache>> =
+    LazyLock::new(|| Mutex::new(ShellModalCache::default()));
+
+fn probe_shell_modal_cached(
+    cache: &Mutex<ShellModalCache>,
+    pid: u32,
+    now: Instant,
+    probe: impl FnOnce(u32) -> bool,
+) -> bool {
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_fresh(pid, now)
+    {
+        return cached;
+    }
+    let active = probe(pid);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pid, now, active);
+    active
+}
+
+#[cfg(target_os = "linux")]
+mod shell_atspi {
+    use super::{shell_modal_is_auth_prompt, SHELL_MODAL_PROBE_TIMEOUT};
+    use atspi::proxy::accessible::AccessibleProxy;
+    use atspi_connection::AccessibilityConnection;
+    use cua_driver_core::security_prompt::AlertContent;
+    use std::sync::OnceLock;
+
+    const SHELL_MODAL_MAX_NODES: usize = 200;
+    const SHELL_MODAL_MAX_DEPTH: usize = 6;
+
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("build shell modal probe runtime")
+        })
+    }
+
+    static CONN: tokio::sync::OnceCell<AccessibilityConnection> =
+        tokio::sync::OnceCell::const_new();
+
+    async fn connect() -> Option<&'static AccessibilityConnection> {
+        CONN.get_or_try_init(|| async {
+            if let Some(address) = std::env::var("AT_SPI_BUS_ADDRESS")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                if let Ok(parsed) = address.parse() {
+                    if let Ok(conn) = AccessibilityConnection::from_address(parsed).await {
+                        return Ok(conn);
+                    }
+                }
+            }
+            AccessibilityConnection::new().await
+        })
+        .await
+        .ok()
+    }
+
+    async fn build_proxy<'a>(
+        conn: &'a AccessibilityConnection,
+        oref: &atspi::ObjectRefOwned,
+    ) -> Option<AccessibleProxy<'a>> {
+        let name = oref.name_as_str()?.to_owned();
+        let path = oref.path_as_str().to_owned();
+        AccessibleProxy::builder(conn.connection())
+            .cache_properties(atspi::zbus::proxy::CacheProperties::No)
+            .destination(name)
+            .ok()?
+            .path(path)
+            .ok()?
+            .build()
+            .await
+            .ok()
+    }
+
+    async fn inspect_modal_subtree(
+        conn: &AccessibilityConnection,
+        root: AccessibleProxy<'_>,
+        root_active_or_modal: bool,
+        remaining_budget: &mut usize,
+    ) -> Option<AlertContent> {
+        let mut alert = AlertContent::default();
+        let mut is_active = root_active_or_modal;
+        let mut stack: Vec<(AccessibleProxy<'_>, usize)> = vec![(root, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if *remaining_budget == 0 {
+                break;
+            }
+            *remaining_budget -= 1;
+            if depth > 0 {
+                if let Ok(role) = node.get_role().await {
+                    match role {
+                        atspi::Role::PasswordText => {
+                            alert.has_secure_field = true;
+                        }
+                        atspi::Role::Button | atspi::Role::ToggleButton => {
+                            let label = node.name().await.unwrap_or_default();
+                            alert.button_titles.push(label);
+                        }
+                        _ => {}
+                    }
+                }
+                if !is_active {
+                    if let Ok(state) = node.get_state().await {
+                        if state.contains(atspi::State::Focused)
+                            || state.contains(atspi::State::Active)
+                        {
+                            is_active = true;
+                        }
+                    }
+                }
+            }
+            if depth >= SHELL_MODAL_MAX_DEPTH {
+                continue;
+            }
+            if let Ok(children) = node.get_children().await {
+                for child in children.into_iter().rev() {
+                    if let Some(proxy) = build_proxy(conn, &child).await {
+                        stack.push((proxy, depth + 1));
+                    }
+                }
+            }
+        }
+        is_active.then_some(alert)
+    }
+
+    async fn probe_pid_async(pid: u32) -> bool {
+        let Some(conn) = connect().await else {
+            return false;
+        };
+        let Ok(root) = conn.root_accessible_on_registry().await else {
+            return false;
+        };
+        let Ok(dbus) = atspi::zbus::fdo::DBusProxy::new(conn.connection()).await else {
+            return false;
+        };
+        let Ok(apps) = root.get_children().await else {
+            return false;
+        };
+
+        let mut dialogs = Vec::new();
+        let mut budget = SHELL_MODAL_MAX_NODES;
+        for app_ref in apps {
+            if budget == 0 {
+                break;
+            }
+            let Some(bus_name) = app_ref.name_as_str() else {
+                continue;
+            };
+            let Ok(bus) = atspi::zbus::names::BusName::try_from(bus_name.to_owned()) else {
+                continue;
+            };
+            if dbus.get_connection_unix_process_id(bus).await.ok() != Some(pid) {
+                continue;
+            }
+            let Some(app) = build_proxy(conn, &app_ref).await else {
+                continue;
+            };
+            let Ok(top_levels) = app.get_children().await else {
+                continue;
+            };
+            let mut queue: Vec<(AccessibleProxy<'_>, usize)> = Vec::new();
+            for child in top_levels.into_iter().rev() {
+                if let Some(proxy) = build_proxy(conn, &child).await {
+                    queue.push((proxy, 1));
+                }
+            }
+            while let Some((node, depth)) = queue.pop() {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                let role = match node.get_role().await {
+                    Ok(role) => role,
+                    Err(_) => continue,
+                };
+                let state = match node.get_state().await {
+                    Ok(state) => state,
+                    Err(_) => continue,
+                };
+                if !state.contains(atspi::State::Showing) {
+                    continue;
+                }
+                if matches!(role, atspi::Role::Dialog | atspi::Role::Alert) {
+                    let active_or_modal = state.contains(atspi::State::Active)
+                        || state.contains(atspi::State::Modal);
+                    if let Some(alert) =
+                        inspect_modal_subtree(conn, node, active_or_modal, &mut budget).await
+                    {
+                        dialogs.push(alert);
+                        if shell_modal_is_auth_prompt(&dialogs) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                if depth < 3 {
+                    if let Ok(children) = node.get_children().await {
+                        for child in children.into_iter().rev() {
+                            if let Some(proxy) = build_proxy(conn, &child).await {
+                                queue.push((proxy, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shell_modal_is_auth_prompt(&dialogs)
+    }
+
+    pub(super) fn probe_shell_auth_modal(pid: u32) -> bool {
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(SHELL_MODAL_PROBE_TIMEOUT, probe_pid_async(pid))
+                    .await
+                    .unwrap_or(false)
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn live_probe_shell_auth_modal(pid: u32) -> bool {
+    shell_atspi::probe_shell_auth_modal(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_probe_shell_auth_modal(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn live_shell_compositors() -> Vec<(u32, String)> {
+    let mut compositors = Vec::new();
+    for proc in crate::proc_fs::list_processes() {
+        let names = ProcessNames::read(proc.pid);
+        if let Some(owner) = names.shell_prompt_owner() {
+            compositors.push((proc.pid, owner));
+        }
+    }
+    compositors
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_shell_compositors() -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+fn shell_compositor_has_active_auth_modal(pid: u32) -> bool {
+    #[cfg(test)]
+    if let Some(active) = fixture::shell_modal_active_for_pid(pid) {
+        return active;
+    }
+    probe_shell_modal_cached(
+        &SHELL_MODAL_CACHE,
+        pid,
+        Instant::now(),
+        live_probe_shell_auth_modal,
+    )
+}
+
+fn active_shell_auth_modal_from(
+    compositors: impl IntoIterator<Item = (u32, String)>,
+    mut has_modal: impl FnMut(u32) -> bool,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    for (pid, owner) in compositors {
+        if seen.insert(pid) && has_modal(pid) {
+            return Some(owner);
+        }
+    }
+    None
+}
+
+fn active_shell_auth_modal(windows: &[SeenWindow]) -> Option<String> {
+    #[cfg(test)]
+    if let Some(shell) = fixture::shell_modal() {
+        return shell.active_owner();
+    }
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for window in windows {
+        let Some(pid) = window.pid else {
+            continue;
+        };
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(owner) = ProcessNames::read(pid).shell_prompt_owner() {
+            candidates.push((pid, owner));
+        }
+    }
+    for (pid, owner) in live_shell_compositors() {
+        if seen.insert(pid) {
+            candidates.push((pid, owner));
+        }
+    }
+    active_shell_auth_modal_from(candidates, shell_compositor_has_active_auth_modal)
+}
+
+/// Whether any OS security or consent prompt (either a dedicated prompt-owner
+/// window or an active in-compositor shell authentication modal) is currently
+/// on screen.
+pub fn security_prompt_on_screen() -> bool {
+    #[cfg(test)]
+    if fixture::shown().is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(shell) = fixture::shell_modal() {
+        return shell.active_owner().is_some();
+    }
+    let windows = live_windows();
+    let mut owner_of = cached_owner();
+    if !prompt_windows(&windows, &mut owner_of).is_empty() {
+        return true;
+    }
+    active_shell_auth_modal(&windows).is_some()
+}
+
 /// Refuse input addressed to `pid` when `pid` draws prompts.
 pub fn refuse_pid(input: PromptInput, pid: u32) -> Result<(), PromptProtected> {
     if input == PromptInput::Allow {
         return Ok(());
     }
-    match ProcessNames::read(pid).prompt_owner() {
-        Some(owner) => Err(PromptProtected { owner }),
-        None => Ok(()),
+    #[cfg(test)]
+    if let Some(shell) = fixture::shell_modal() {
+        if shell.pid == pid {
+            return match shell.active_owner() {
+                Some(owner) => Err(PromptProtected { owner }),
+                None => Ok(()),
+            };
+        }
+    }
+    match ProcessNames::read(pid).prompt_owner_kind() {
+        (PromptOwner::Always, Some(owner)) => Err(PromptProtected { owner }),
+        (PromptOwner::ConsentAlertsOnly, Some(owner)) => {
+            if shell_compositor_has_active_auth_modal(pid) {
+                Err(PromptProtected { owner })
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
     }
 }
 
 /// Refuse screen-absolute pointer input at any of `points` that a prompt
-/// window covers.
+/// window covers, or while an in-compositor shell auth modal is active.
 pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), PromptProtected> {
     if input == PromptInput::Allow || points.is_empty() {
         return Ok(());
     }
     let windows = live_windows();
+    if let Some(owner) = active_shell_auth_modal(&windows) {
+        return Err(PromptProtected { owner });
+    }
     let mut owner_of = cached_owner();
     for &(x, y) in points {
         if let Some(owner) = prompt_covering(&windows, &mut owner_of, x, y) {
@@ -312,12 +743,15 @@ pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), Pr
 }
 
 /// Refuse keyboard input that the focused window would receive when that
-/// window is a prompt.
+/// window is a prompt, or while an in-compositor shell auth modal is active.
 pub fn refuse_focused_keys(input: PromptInput) -> Result<(), PromptProtected> {
     if input == PromptInput::Allow {
         return Ok(());
     }
     let windows = live_windows();
+    if let Some(owner) = active_shell_auth_modal(&windows) {
+        return Err(PromptProtected { owner });
+    }
     match prompt_taking_keys(live_focused(), &windows, cached_owner()) {
         Some(owner) => Err(PromptProtected { owner }),
         None => Ok(()),
@@ -325,8 +759,9 @@ pub fn refuse_focused_keys(input: PromptInput) -> Result<(), PromptProtected> {
 }
 
 /// Refuse input addressed to `pid` (and `window_id`, when named): the pid
-/// draws prompts, or a prompt would take the input instead: the keyboard
-/// focus for `keys`, a window over the target for pointer input.
+/// draws prompts, an in-compositor shell auth modal is active, or a prompt
+/// would take the input instead: the keyboard focus for `keys`, a window over
+/// the target for pointer input.
 pub fn refuse_target(
     input: PromptInput,
     pid: u32,
@@ -341,6 +776,9 @@ pub fn refuse_target(
         return refuse_focused_keys(input);
     }
     let windows = live_windows();
+    if let Some(owner) = active_shell_auth_modal(&windows) {
+        return Err(PromptProtected { owner });
+    }
     match prompt_over_target(pid, window_id, &windows, cached_owner()) {
         Some(owner) => Err(PromptProtected { owner }),
         None => Ok(()),
@@ -383,6 +821,9 @@ impl Check {
             Check::FocusedKeys => refuse_focused_keys(input),
             Check::Window(window_id) => {
                 let windows = live_windows();
+                if let Some(owner) = active_shell_auth_modal(&windows) {
+                    return Err(PromptProtected { owner });
+                }
                 match prompt_at_window(window_id, &windows, cached_owner()) {
                     Some(owner) => Err(PromptProtected { owner }),
                     None => Ok(()),
@@ -401,6 +842,13 @@ async fn guard(args: &Value, check: Check) -> Result<(), ToolResult> {
     if let Some(shown) = fixture::shown() {
         return match check.shown_refusal(shown) {
             Some(refusal) => Err(refusal.result()),
+            None => Ok(()),
+        };
+    }
+    #[cfg(test)]
+    if let Some(shell) = fixture::shell_modal() {
+        return match shell.active_owner() {
+            Some(owner) => Err(PromptProtected { owner }.result()),
             None => Ok(()),
         };
     }
@@ -453,18 +901,34 @@ pub(crate) async fn guard_window(args: &Value, window_id: u64) -> Result<(), Too
 /// invocations under `#[tokio::test]` run their guard on that thread.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use super::PromptProtected;
-    use std::cell::Cell;
+    use super::{shell_modal_is_auth_prompt, PromptProtected};
+    use cua_driver_core::security_prompt::AlertContent;
+    use std::cell::{Cell, RefCell};
 
     /// The prompt's screen rectangle `(x, y, width, height)` and its pid.
     #[derive(Clone, Copy)]
     pub(crate) struct PromptShown((f64, f64, f64, f64), u32);
+
+    /// Simulated in-compositor shell state for unit tests.
+    #[derive(Clone)]
+    pub(crate) struct ShellModalState {
+        pub(crate) pid: u32,
+        pub(crate) owner: String,
+        pub(crate) dialogs: Vec<AlertContent>,
+    }
+
+    impl ShellModalState {
+        pub(super) fn active_owner(&self) -> Option<String> {
+            shell_modal_is_auth_prompt(&self.dialogs).then(|| self.owner.clone())
+        }
+    }
 
     /// The pid the fixture's prompt belongs to: a value no real process has.
     pub(crate) const PROMPT_PID: u32 = u32::MAX;
 
     thread_local! {
         static SHOWN: Cell<Option<PromptShown>> = const { Cell::new(None) };
+        static SHELL_MODAL: RefCell<Option<ShellModalState>> = const { RefCell::new(None) };
     }
 
     impl PromptShown {
@@ -506,8 +970,45 @@ pub(crate) mod fixture {
         }
     }
 
+    pub(crate) struct ShellModalGuard;
+
+    impl Drop for ShellModalGuard {
+        fn drop(&mut self) {
+            SHELL_MODAL.with(|state| *state.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn set_shell_modal(
+        pid: u32,
+        owner: &str,
+        dialogs: Vec<AlertContent>,
+    ) -> ShellModalGuard {
+        SHELL_MODAL.with(|state| {
+            *state.borrow_mut() = Some(ShellModalState {
+                pid,
+                owner: owner.to_owned(),
+                dialogs,
+            });
+        });
+        ShellModalGuard
+    }
+
     pub(super) fn shown() -> Option<PromptShown> {
         SHOWN.with(Cell::get)
+    }
+
+    pub(super) fn shell_modal() -> Option<ShellModalState> {
+        SHELL_MODAL.with(|state| state.borrow().clone())
+    }
+
+    pub(super) fn shell_modal_active_for_pid(pid: u32) -> Option<bool> {
+        SHELL_MODAL.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .filter(|shell| shell.pid == pid)
+                .map(|shell| shell.active_owner().is_some())
+        })
     }
 }
 
@@ -688,6 +1189,158 @@ mod tests {
         assert!(guard_target(&json!({}), fixture::PROMPT_PID, None, false)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn shell_compositors_classify_as_consent_alerts_only_not_always() {
+        for (exe, comm, expected) in [
+            (Some("gnome-shell"), None, "gnome-shell"),
+            (Some(".gnome-shell-wrapped"), None, ".gnome-shell-wrapped"),
+            (None, Some(".gnome-shell-wr"), ".gnome-shell-wr"),
+            (Some("cinnamon"), None, "cinnamon"),
+        ] {
+            let names = ProcessNames {
+                exe: exe.map(str::to_owned),
+                argv0: None,
+                comm: comm.map(str::to_owned),
+            };
+            assert_eq!(names.prompt_owner(), None);
+            assert_eq!(names.shell_prompt_owner().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn shell_modal_probe_cache_respects_50ms_ttl() {
+        let cache = Mutex::new(ShellModalCache::default());
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+        assert!(probe_shell_modal_cached(&cache, 42, t0, |_| {
+            calls += 1;
+            true
+        }));
+        // Within 50 ms TTL: cached result returned without invoking probe again.
+        assert!(probe_shell_modal_cached(
+            &cache,
+            42,
+            t0 + Duration::from_millis(49),
+            |_| {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 1);
+        // At/after 50 ms TTL: probe runs again and refreshes cache.
+        assert!(!probe_shell_modal_cached(
+            &cache,
+            42,
+            t0 + Duration::from_millis(50),
+            |_| {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn idle_shell_and_non_auth_dialogs_have_zero_false_positives() {
+        // Idle shell: no dialogs -> not a prompt.
+        assert!(!shell_modal_is_auth_prompt(&[]));
+        // Non-auth power dialog -> not a prompt.
+        assert!(!shell_modal_is_auth_prompt(&[AlertContent {
+            has_secure_field: false,
+            button_titles: vec!["Cancel".into(), "Power Off".into()],
+        }]));
+        // Password field modal -> auth prompt regardless of button labels.
+        assert!(shell_modal_is_auth_prompt(&[AlertContent {
+            has_secure_field: true,
+            button_titles: vec!["Cancel".into(), "OK".into()],
+        }]));
+        // Auth action button modal -> auth prompt.
+        assert!(shell_modal_is_auth_prompt(&[AlertContent {
+            has_secure_field: false,
+            button_titles: vec!["Cancel".into(), "Authenticate".into()],
+        }]));
+    }
+
+    #[tokio::test]
+    async fn idle_shell_compositor_allows_all_guards_and_active_modal_refuses_all_guards() {
+        const SHELL_PID: u32 = 9001;
+
+        // 1. Idle gnome-shell: zero false positives across all guards and browser parity.
+        {
+            let _idle = fixture::set_shell_modal(SHELL_PID, "gnome-shell", vec![]);
+            assert!(!security_prompt_on_screen());
+            assert_eq!(refuse_pid(PromptInput::Refuse, SHELL_PID), Ok(()));
+            assert_eq!(
+                refuse_target(PromptInput::Refuse, APP, Some(1), false),
+                Ok(())
+            );
+            assert_eq!(
+                refuse_points(PromptInput::Refuse, &[(100.0, 100.0)]),
+                Ok(())
+            );
+            assert_eq!(refuse_focused_keys(PromptInput::Refuse), Ok(()));
+            assert!(guard_target(&json!({}), APP, Some(1), false).await.is_ok());
+            assert!(guard_points(&json!({}), vec![(100.0, 100.0)]).await.is_ok());
+            assert!(guard_focused_keys(&json!({})).await.is_ok());
+            assert!(guard_window(&json!({}), 1).await.is_ok());
+        }
+
+        // 2. Active gnome-shell polkit modal with PasswordText: refuses all guards with
+        // SECURITY_PROMPT_PROTECTED and effect_started: false, and reports prompt on screen.
+        {
+            let _active = fixture::set_shell_modal(
+                SHELL_PID,
+                "gnome-shell",
+                vec![AlertContent {
+                    has_secure_field: true,
+                    button_titles: vec!["Cancel".into(), "Authenticate".into()],
+                }],
+            );
+            assert!(security_prompt_on_screen());
+            assert_eq!(
+                refuse_pid(PromptInput::Refuse, SHELL_PID),
+                Err(PromptProtected {
+                    owner: "gnome-shell".into()
+                })
+            );
+            assert!(refuse_target(PromptInput::Refuse, APP, Some(1), false).is_err());
+            assert!(refuse_points(PromptInput::Refuse, &[(100.0, 100.0)]).is_err());
+            assert!(refuse_focused_keys(PromptInput::Refuse).is_err());
+
+            for refused in [
+                guard_target(&json!({}), APP, Some(1), false)
+                    .await
+                    .unwrap_err(),
+                guard_target(&json!({}), APP, Some(1), true)
+                    .await
+                    .unwrap_err(),
+                guard_points(&json!({}), vec![(100.0, 100.0)])
+                    .await
+                    .unwrap_err(),
+                guard_focused_keys(&json!({})).await.unwrap_err(),
+                guard_window(&json!({}), 1).await.unwrap_err(),
+            ] {
+                let structured = refused.structured_content.unwrap();
+                assert_eq!(structured["status"], "refused");
+                assert_eq!(structured["effect_started"], false);
+                assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
+                assert_eq!(structured["refusal"]["owner"], "gnome-shell");
+            }
+
+            // PromptInput::Allow bypasses shell modal refusal.
+            assert_eq!(refuse_pid(PromptInput::Allow, SHELL_PID), Ok(()));
+            assert!(guard_target(&json!({ ALLOW_ARG: true }), APP, Some(1), false)
+                .await
+                .is_ok());
+            assert!(guard_points(&json!({ ALLOW_ARG: true }), vec![(100.0, 100.0)])
+                .await
+                .is_ok());
+            assert!(guard_focused_keys(&json!({ ALLOW_ARG: true }))
+                .await
+                .is_ok());
+        }
     }
 }
 
