@@ -377,9 +377,9 @@ fn focused_document_worker_error(
         return match error {
             UiaDeadlineError::Timeout => FocusedDocumentTypeOutcome::Unanswered,
             UiaDeadlineError::Busy if probe_is_for_target => FocusedDocumentTypeOutcome::Unanswered,
-            UiaDeadlineError::Busy | UiaDeadlineError::Unavailable => {
-                FocusedDocumentTypeOutcome::NotApplicable
-            }
+            UiaDeadlineError::Busy
+            | UiaDeadlineError::Unavailable
+            | UiaDeadlineError::WorkerDisconnected => FocusedDocumentTypeOutcome::NotApplicable,
         };
     }
     match error {

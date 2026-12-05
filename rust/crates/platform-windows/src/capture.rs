@@ -599,7 +599,7 @@ unsafe fn screenshot_via_dxgi_duplication(
         return None;
     }
     let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
-        let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
+        let overlay = overlay.map(|hidden| HWND(hidden.hwnd() as *mut _));
         if !duplication_shows_target(hwnd, frame, overlay) {
             anyhow::bail!("the window is hidden, moved or covered");
         }

@@ -1616,6 +1616,12 @@ pub struct HiddenOverlay {
     method: ExclusionMethod,
 }
 
+impl HiddenOverlay {
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+}
+
 impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for CaptureExcluder {
     type Hidden = HiddenOverlay;
 

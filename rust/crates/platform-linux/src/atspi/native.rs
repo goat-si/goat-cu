@@ -702,20 +702,6 @@ mod text_read_range_tests {
 /// editable text widget or a terminal without a Value interface, its
 /// non-empty Text content (the typed string, or the terminal buffer). A
 /// SpinButton implements Text and Value, so it keeps its numeric value.
-/// Callers pass `has_editable: false` for password fields and `true` for a
-/// terminal.
-fn editable_text_value(
-    has_editable: bool,
-    has_value: bool,
-    value: Option<String>,
-    text_content: &str,
-) -> Option<String> {
-    if value.is_some() || has_value || !has_editable || text_content.is_empty() {
-        return value;
-    }
-    Some(text_content.to_owned())
-}
-
 /// The `(value, name)` the walk records for a node from its Text content.
 ///
 /// An editable text widget's typed content is its value, reported separately
@@ -2646,7 +2632,7 @@ async fn collect_visited_bounded_opts<'a>(
                 has_editable,
                 has_value,
                 value,
-                text_content,
+                text_content.clone(),
                 name,
             );
         }
@@ -2687,7 +2673,7 @@ async fn collect_visited_bounded_opts<'a>(
                 labelled = true;
             }
         }
-        let name = text_content_name(
+        let mut name = text_content_name(
             name,
             is_password,
             labelled,
@@ -3317,6 +3303,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 line,
                 name,
                 unlabelled_note,
+                redacted_value,
             } = indexed_row(visited, &parents, pos, idx, true);
             md.push_str(&format!("{indent}{line}\n"));
             rows.push((v.depth, line));
@@ -3436,6 +3423,7 @@ struct IndexedRow {
     /// The name the row shows (borrowed from a label when it has none).
     name: String,
     unlabelled_note: Option<String>,
+    redacted_value: Option<String>,
 }
 
 /// The row of the indexed node at `pos`, numbered `idx`. `parents` covers
@@ -3503,6 +3491,7 @@ fn indexed_row(
         line,
         name,
         unlabelled_note,
+        redacted_value,
     }
 }
 
@@ -10641,7 +10630,7 @@ async fn element_bounds_for_visited(
             if accessible_frame
                 .is_some_and(|frame| screen_extent_unproven(window, frame, top_level))
             {
-                return (Vec::new(), true);
+                return (Vec::new(), true, None);
             }
             accessible_frame.and_then(|frame| screen_extent_rebase(window, frame, top_level))
         } else {
