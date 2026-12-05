@@ -109,6 +109,8 @@ pub(super) struct FixtureState {
     semantic_full_dom_times_out: bool,
     semantic_truncated_dom: bool,
     screenshot_data: String,
+    screenshot_has_sensitive: bool,
+    screenshot_fail: bool,
     viewport_css_width: f64,
     viewport_css_height: f64,
     /// Layout-viewport document scroll offset, as `cssLayoutViewport.pageY`.
@@ -265,6 +267,8 @@ impl Default for FixtureState {
             semantic_full_dom_times_out: false,
             semantic_truncated_dom: false,
             screenshot_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZJrAAAAAASUVORK5CYII=".into(),
+            screenshot_has_sensitive: false,
+            screenshot_fail: false,
             viewport_css_width: 800.0,
             viewport_css_height: 600.0,
             layout_scroll_y: 0.0,
@@ -653,7 +657,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         "targetId": "T1",
                         "type": "page",
                         "title": "Fixture",
-                        "url": "https://fixture.test/",
+                        "url": st.main_url.clone(),
                         "attached": false,
                     }));
                 }
@@ -666,7 +670,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     "targetId": "T1",
                     "type": "page",
                     "title": "Fixture after navigation",
-                    "url": "https://fixture.test/",
+                    "url": st.main_url.clone(),
                     "attached": true,
                 }
             })),
@@ -783,7 +787,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::ok(if st.semantic_large_page {
                         large_semantic_document(&st.semantic_html_style)
                     } else {
-                        main_document()
+                        let mut doc = main_document();
+                        doc["root"]["documentURL"] = json!(st.main_url);
+                        doc
                     })
                 }
             }
@@ -887,6 +893,33 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         "value": st.tab_visible
                     }
                 }))
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expr| expr.contains("cua_sensitive_mask_apply")) =>
+            {
+                MockReply::ok(json!({
+                    "result": {
+                        "type": "boolean",
+                        "value": st.screenshot_has_sensitive
+                    }
+                }))
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expr| expr.contains("cua_sensitive_mask_remove")) =>
+            {
+                MockReply::ok(json!({
+                    "result": {
+                        "type": "number",
+                        "value": 1
+                    }
+                }))
+            }
+            "Page.captureScreenshot" if is_tab && st.screenshot_fail => {
+                MockReply::err(-32000, "fixture screenshot failure")
             }
             "Page.captureScreenshot" if is_tab => {
                 MockReply::ok(json!({"data": st.screenshot_data.clone()}))
@@ -7052,4 +7085,121 @@ async fn a_failed_single_line_probe_refuses_before_typing() {
     );
     assert!(recorded_calls(&f, "Input.insertText").is_empty());
     assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+}
+
+#[tokio::test]
+async fn screenshot_sensitive_mask_injects_and_removes_unconditionally_and_skips_when_absent() {
+    // Absent: probe returns false -> zero cleanup call (zero DOM mutation).
+    let absent = fixture().await;
+    let (target, tab) = bind(&absent).await;
+    let res = GetBrowserStateTool::new(absent.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab,
+            "include_snapshot": false, "include_screenshot": true,
+            "session": SESSION
+        }))
+        .await;
+    assert_eq!(structured(&res)["status"], "ok");
+    let evals = recorded_calls(&absent, "Runtime.evaluate");
+    assert_eq!(
+        evals
+            .iter()
+            .filter(|(_, p)| p["expression"].as_str().unwrap_or("").contains("cua_sensitive_mask_apply"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        evals
+            .iter()
+            .filter(|(_, p)| p["expression"].as_str().unwrap_or("").contains("cua_sensitive_mask_remove"))
+            .count(),
+        0,
+        "absent data-sensitive must perform zero cleanup/mutation"
+    );
+
+    // Present + capture failure: cleanup MUST still run unconditionally.
+    let present_fail = fixture_with(|st| {
+        st.screenshot_has_sensitive = true;
+        st.screenshot_fail = true;
+    })
+    .await;
+    let (target, tab) = bind(&present_fail).await;
+    let res = GetBrowserStateTool::new(present_fail.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab,
+            "include_snapshot": false, "include_screenshot": true,
+            "session": SESSION
+        }))
+        .await;
+    assert_eq!(structured(&res)["status"], "refused");
+    let evals = recorded_calls(&present_fail, "Runtime.evaluate");
+    assert_eq!(
+        evals
+            .iter()
+            .filter(|(_, p)| p["expression"].as_str().unwrap_or("").contains("cua_sensitive_mask_apply"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        evals
+            .iter()
+            .filter(|(_, p)| p["expression"].as_str().unwrap_or("").contains("cua_sensitive_mask_remove"))
+            .count(),
+        1,
+        "cleanup must run unconditionally even when Page.captureScreenshot fails"
+    );
+}
+
+#[tokio::test]
+async fn url_sanitization_runs_after_origin_scope_and_redacts_reported_urls() {
+    let f = fixture_with(|st| {
+        st.main_url = "https://alice:topsecret@fixture.test/cb?code=oauth999&page=2#access_token=frag777".into();
+    })
+    .await;
+    let bind_res = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 4242, "window_id": 7, "session": SESSION,
+            "origin_scope": ["https://fixture.test"]
+        }))
+        .await;
+    let b = structured(&bind_res);
+    assert_eq!(b["status"], "ok", "{b}");
+    let tab_url = b["tabs"][0]["url"].as_str().unwrap();
+    assert_eq!(
+        tab_url,
+        "https://fixture.test/cb?code=[REDACTED]&page=2#access_token=[REDACTED]"
+    );
+    assert!(!tab_url.contains("topsecret"));
+    assert!(!tab_url.contains("oauth999"));
+    assert!(!tab_url.contains("frag777"));
+
+    let target = b["target_id"].as_str().unwrap().to_owned();
+    let tab = b["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+    let dom_snap_res = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "dom_refs_v1",
+            "origin_scope": ["https://fixture.test"]
+        }))
+        .await;
+    let ds = structured(&dom_snap_res);
+    assert_eq!(ds["status"], "ok", "{ds}");
+    assert_eq!(
+        ds["url"],
+        "https://fixture.test/cb?code=[REDACTED]&page=2#access_token=[REDACTED]"
+    );
+
+    let sem_snap_res = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "semantic_v2",
+            "origin_scope": ["https://fixture.test"]
+        }))
+        .await;
+    let ss = structured(&sem_snap_res);
+    assert_eq!(ss["status"], "ok", "{ss}");
+    assert_eq!(
+        ss["page"]["url"],
+        "https://fixture.test/cb?code=[REDACTED]&page=2#access_token=[REDACTED]"
+    );
 }

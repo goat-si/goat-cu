@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use super::redaction::{
+    clean_and_scrub_semantic_text, has_data_sensitive_seal, is_sensitive_input, REDACTED,
+};
 use super::store::{BrowserActionKind, BrowserVisibility, FrameRef, RefEntry, SemanticScope};
 
 pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
@@ -84,16 +87,9 @@ struct DomMeta {
     order: usize,
     css_hidden: bool,
     transparent: bool,
+    data_sensitive: bool,
     parent_backend_node_id: Option<i64>,
     frame_id: Option<String>,
-}
-
-fn is_password_input(meta: &DomMeta) -> bool {
-    meta.tag.eq_ignore_ascii_case("input")
-        && meta
-            .attrs
-            .get("type")
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,6 +311,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     fn walk(
         node: &Value,
         inherited_hidden: bool,
+        inherited_sensitive: bool,
         parent_backend_node_id: Option<i64>,
         inherited_frame_id: Option<&str>,
         order: &mut usize,
@@ -323,6 +320,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
         let attrs = attributes(node);
         let hidden = inherited_hidden || statically_hidden(&attrs);
+        let sensitive = inherited_sensitive || has_data_sensitive_seal(&attrs);
         let transparent = statically_transparent(&attrs)
             || parent_backend_node_id
                 .and_then(|parent| index.nodes.get(&parent))
@@ -350,6 +348,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                     order: *order,
                     css_hidden: hidden,
                     transparent,
+                    data_sensitive: sensitive,
                     parent_backend_node_id,
                     frame_id: frame_id.map(str::to_owned),
                 },
@@ -361,6 +360,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                 walk(
                     child,
                     hidden,
+                    sensitive,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
                     order,
@@ -376,6 +376,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                 walk(
                     shadow_root,
                     hidden,
+                    sensitive,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
                     order,
@@ -387,6 +388,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
             walk(
                 content_document,
                 hidden,
+                sensitive,
                 backend_node_id.or(parent_backend_node_id),
                 content_document.get("frameId").and_then(Value::as_str),
                 order,
@@ -399,6 +401,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
     let mut order = 0;
     walk(
         root,
+        false,
         false,
         None,
         root.get("frameId").and_then(Value::as_str),
@@ -565,11 +568,25 @@ pub(crate) fn compose_accessibility_tree(
         let states = ax_states(ax);
         let visibility = classify_visibility(dom_meta, layout_meta, viewport);
         let actions = action_kinds(&role, dom_meta, &states, layout_meta);
-        let name = ax_value_string(ax.get("name")).and_then(clean_semantic_text);
-        let value = if dom_meta.is_some_and(is_password_input) {
-            None
+        let sealed = dom_meta.is_some_and(|meta| meta.data_sensitive);
+        let raw_name = ax_value_string(ax.get("name"));
+        let raw_value = ax_value_string(ax.get("value"));
+        let sensitive_input = dom_meta
+            .is_some_and(|meta| is_sensitive_input(&meta.tag, &meta.attrs, raw_name.as_deref()));
+        let name = if sealed {
+            (raw_name.as_deref().is_some_and(|text| !text.trim().is_empty())
+                || !actions.is_empty())
+            .then(|| REDACTED.to_owned())
         } else {
-            ax_value_string(ax.get("value")).and_then(clean_semantic_text)
+            raw_name.and_then(clean_semantic_text)
+        };
+        let value = if sealed || sensitive_input {
+            raw_value
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+                .then(|| REDACTED.to_owned())
+        } else {
+            raw_value.and_then(clean_semantic_text)
         };
         let document_order = dom_meta.map_or(fallback_order, |meta| meta.order);
         nodes.push(SemanticNode {
@@ -717,10 +734,26 @@ fn supplement_dom_actions(
         if actions.is_empty() {
             continue;
         }
-        let name = ["aria-label", "placeholder", "title", "name", "id"]
+        let raw_name = ["aria-label", "placeholder", "title", "name", "id"]
             .iter()
-            .find_map(|key| meta.attrs.get(*key).cloned())
-            .and_then(clean_semantic_text);
+            .find_map(|key| meta.attrs.get(*key).cloned());
+        let sensitive_input = is_sensitive_input(&meta.tag, &meta.attrs, raw_name.as_deref());
+        let name = if meta.data_sensitive {
+            Some(REDACTED.to_owned())
+        } else {
+            raw_name.and_then(clean_semantic_text)
+        };
+        let value = if meta.data_sensitive || sensitive_input {
+            meta.attrs
+                .get("value")
+                .is_some_and(|text| !text.trim().is_empty())
+                .then(|| REDACTED.to_owned())
+        } else {
+            meta.attrs
+                .get("value")
+                .cloned()
+                .and_then(clean_semantic_text)
+        };
         nodes.push(SemanticNode {
             ax_id: format!("dom-{backend_node_id}"),
             parent_ax_id: meta
@@ -730,14 +763,7 @@ fn supplement_dom_actions(
             backend_node_id: Some(backend_node_id),
             role,
             name,
-            value: (!is_password_input(meta))
-                .then(|| {
-                    meta.attrs
-                        .get("value")
-                        .cloned()
-                        .and_then(clean_semantic_text)
-                })
-                .flatten(),
+            value,
             states,
             frame: frame.clone(),
             visibility,
@@ -992,22 +1018,7 @@ fn ax_value_string(value: Option<&Value>) -> Option<String> {
 }
 
 fn clean_semantic_text(value: String) -> Option<String> {
-    let normalized = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{00a0}'
-            | '\u{2007}' | '\u{202f}' => ' ',
-            '\u{e000}'..='\u{f8ff}' => ' ',
-            _ => ch,
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    Some(normalized.chars().take(MAX_SEMANTIC_TEXT_CHARS).collect())
+    clean_and_scrub_semantic_text(&value, MAX_SEMANTIC_TEXT_CHARS)
 }
 
 fn remove_redundant_static_text(nodes: &mut Vec<SemanticNode>) {
@@ -1275,6 +1286,7 @@ mod tests {
             order: 0,
             css_hidden: false,
             transparent: false,
+            data_sensitive: false,
             parent_backend_node_id: None,
             frame_id: None,
         };
@@ -1893,5 +1905,123 @@ mod tests {
             clean_semantic_text("\u{e001} Reply\u{00a0}now \u{f8ff}".to_owned()).as_deref(),
             Some("Reply now")
         );
+    }
+
+    #[test]
+    fn data_sensitive_seals_descendants_shadow_roots_and_same_process_iframes_without_unsealing() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {
+                    "nodeType": 1,
+                    "nodeName": "DIV",
+                    "backendNodeId": 10,
+                    "attributes": ["data-sensitive", "true"],
+                    "children": [
+                        {
+                            "nodeType": 1,
+                            "nodeName": "BUTTON",
+                            "backendNodeId": 11,
+                            "attributes": ["data-sensitive", "false", "aria-label", "Attempt unseal"]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "DIV",
+                            "backendNodeId": 12,
+                            "shadowRoots": [{
+                                "nodeType": 11,
+                                "shadowRootType": "open",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "INPUT",
+                                    "backendNodeId": 13,
+                                    "attributes": ["aria-label", "Shadow Secret", "value", "top-secret"]
+                                }]
+                            }]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "IFRAME",
+                            "backendNodeId": 14,
+                            "contentDocument": {
+                                "nodeType": 9,
+                                "frameId": "F_CHILD",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "BUTTON",
+                                    "backendNodeId": 15,
+                                    "attributes": ["aria-label", "Iframe Secret"]
+                                }]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "nodeType": 1,
+                    "nodeName": "BUTTON",
+                    "backendNodeId": 20,
+                    "attributes": ["data-sensitive", "false", "aria-label", "Public button"]
+                }
+            ]
+        }));
+        assert!(dom.nodes[&10].data_sensitive);
+        assert!(dom.nodes[&11].data_sensitive, "data-sensitive=false must not unseal ancestor");
+        assert!(dom.nodes[&13].data_sensitive, "open shadow root inherits seal");
+        assert!(dom.nodes[&15].data_sensitive, "same-process iframe inherits seal");
+        assert!(!dom.nodes[&20].data_sensitive, "standalone data-sensitive=false stays unsealed");
+
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["b11", "i13", "b20"]},
+            {"nodeId": "b11", "parentId": "root", "backendDOMNodeId": 11, "role": {"value": "button"}, "name": {"value": "Attempt unseal"}},
+            {"nodeId": "i13", "parentId": "root", "backendDOMNodeId": 13, "role": {"value": "textbox"}, "name": {"value": "Shadow Secret"}, "value": {"value": "top-secret"}},
+            {"nodeId": "b20", "parentId": "root", "backendDOMNodeId": 20, "role": {"value": "button"}, "name": {"value": "Public button"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &LayoutIndex::default(), &Viewport::default(), frame());
+        let b11 = doc.nodes.iter().find(|n| n.backend_node_id == Some(11)).unwrap();
+        assert_eq!(b11.role, "button");
+        assert_eq!(b11.name.as_deref(), Some("[REDACTED]"));
+        assert!(b11.actions.contains(&BrowserActionKind::Click));
+
+        let i13 = doc.nodes.iter().find(|n| n.backend_node_id == Some(13)).unwrap();
+        assert_eq!(i13.role, "textbox");
+        assert_eq!(i13.name.as_deref(), Some("[REDACTED]"));
+        assert_eq!(i13.value.as_deref(), Some("[REDACTED]"));
+        assert!(i13.actions.contains(&BrowserActionKind::Type));
+
+        let b20 = doc.nodes.iter().find(|n| n.backend_node_id == Some(20)).unwrap();
+        assert_eq!(b20.name.as_deref(), Some("Public button"));
+    }
+
+    #[test]
+    fn sensitive_inputs_redact_values_while_benign_code_fields_stay_visible() {
+        let dom = build_dom_index(&json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 1,
+                 "attributes": ["type", "tel", "aria-label", "Phone", "value", "555-0100"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 2,
+                 "attributes": ["type", "text", "autocomplete", "one-time-code", "value", "987654"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 3,
+                 "attributes": ["type", "text", "aria-label", "Verification Code", "value", "112233"]},
+                {"nodeType": 1, "nodeName": "INPUT", "backendNodeId": 4,
+                 "attributes": ["type", "text", "aria-label", "Promo code", "value", "SAVE20"]}
+            ]
+        }));
+        let ax = json!({"nodes": [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["1", "2", "3", "4"]},
+            {"nodeId": "1", "parentId": "root", "backendDOMNodeId": 1, "role": {"value": "textbox"}, "name": {"value": "Phone"}, "value": {"value": "555-0100"}},
+            {"nodeId": "2", "parentId": "root", "backendDOMNodeId": 2, "role": {"value": "textbox"}, "name": {"value": "OTP"}, "value": {"value": "987654"}},
+            {"nodeId": "3", "parentId": "root", "backendDOMNodeId": 3, "role": {"value": "textbox"}, "name": {"value": "Verification Code"}, "value": {"value": "112233"}},
+            {"nodeId": "4", "parentId": "root", "backendDOMNodeId": 4, "role": {"value": "textbox"}, "name": {"value": "Promo code"}, "value": {"value": "SAVE20"}}
+        ]});
+        let doc = compose_accessibility_tree(&ax, &dom, &LayoutIndex::default(), &Viewport::default(), frame());
+        for id in [1, 2, 3] {
+            let node = doc.nodes.iter().find(|n| n.backend_node_id == Some(id)).unwrap();
+            assert_eq!(node.value.as_deref(), Some("[REDACTED]"), "id={id}");
+        }
+        let promo = doc.nodes.iter().find(|n| n.backend_node_id == Some(4)).unwrap();
+        assert_eq!(promo.value.as_deref(), Some("SAVE20"));
     }
 }

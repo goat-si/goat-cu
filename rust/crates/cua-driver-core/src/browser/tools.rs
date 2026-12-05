@@ -37,6 +37,7 @@ use super::platform::{
     PrepareStrategy,
 };
 use super::pointer::BrowserPointerTool;
+use super::redaction::{sanitize_and_scrub_text, sanitize_url};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::session_schema as schema_session;
 use super::store::BrowserActionKind;
@@ -1178,8 +1179,8 @@ impl Tool for GetBrowserStateTool {
                         if in_scope(&t.url) {
                             json!({
                                 "tab_id": t.tab_id,
-                                "title": t.title,
-                                "url": t.url,
+                                "title": sanitize_and_scrub_text(&t.title),
+                                "url": sanitize_url(&t.url),
                                 "active": t.active,
                             })
                         } else {
@@ -1196,7 +1197,7 @@ impl Tool for GetBrowserStateTool {
                     .tabs
                     .values()
                     .all(|t| in_scope(&t.url))
-                    .then(|| record.native_title.clone());
+                    .then(|| sanitize_and_scrub_text(&record.native_title));
                 let quality = match record.quality {
                     BindingQuality::Exact => "exact",
                     BindingQuality::Heuristic => "heuristic",
@@ -1804,13 +1805,16 @@ impl Tool for BrowserNavigateTool {
                 {
                     return refusal.to_tool_result();
                 }
-                ToolResult::text(format!("navigated {tab_id} to {url}")).with_structured(json!({
-                    "status": "ok",
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "url": url,
-                    "refs_invalidated": true,
-                }))
+                let reported_url = sanitize_url(&url);
+                ToolResult::text(format!("navigated {tab_id} to {reported_url}")).with_structured(
+                    json!({
+                        "status": "ok",
+                        "target_id": target_id,
+                        "tab_id": tab_id,
+                        "url": reported_url,
+                        "refs_invalidated": true,
+                    }),
+                )
             }
             Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
         }

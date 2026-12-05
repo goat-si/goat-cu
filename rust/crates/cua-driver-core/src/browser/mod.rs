@@ -58,6 +58,7 @@ pub mod pointer;
 mod prepare;
 pub mod protection;
 mod reconnect;
+pub(crate) mod redaction;
 pub mod refusal;
 pub mod secret_fence;
 pub mod secret_fill;

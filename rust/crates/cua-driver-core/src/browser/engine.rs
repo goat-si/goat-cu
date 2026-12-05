@@ -51,6 +51,10 @@ use super::platform::{
 };
 use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
 use super::reconnect::{ReconnectGates, ReconnectKey};
+use super::redaction::{
+    is_data_sensitive_attr_value, is_sensitive_input, sanitize_and_scrub_text, sanitize_url,
+    REDACTED, SENSITIVE_MASK_APPLY_JS, SENSITIVE_MASK_REMOVE_JS,
+};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
     build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
@@ -2610,7 +2614,21 @@ impl BrowserEngine {
             Some(clip) => (clip.x, clip.y, clip.width, clip.height),
             None => (0.0, 0.0, viewport.width, viewport.height),
         };
-        let response = conn
+        let mask_applied = conn
+            .call(
+                Some(&cdp_session),
+                "Runtime.evaluate",
+                json!({
+                    "expression": SENSITIVE_MASK_APPLY_JS,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|reply| reply.pointer("/result/value").and_then(Value::as_bool))
+            == Some(true);
+        let capture_result = conn
             .call(
                 Some(&cdp_session),
                 "Page.captureScreenshot",
@@ -2627,8 +2645,22 @@ impl BrowserEngine {
                     },
                 }),
             )
-            .await
-            .map_err(|error| route_err("Page.captureScreenshot failed", error))?;
+            .await;
+        if mask_applied {
+            let _ = conn
+                .call(
+                    Some(&cdp_session),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": SENSITIVE_MASK_REMOVE_JS,
+                        "returnByValue": true,
+                        "awaitPromise": false,
+                    }),
+                )
+                .await;
+        }
+        let response =
+            capture_result.map_err(|error| route_err("Page.captureScreenshot failed", error))?;
         let data_base64 = response
             .get("data")
             .and_then(Value::as_str)
@@ -2742,7 +2774,13 @@ impl BrowserEngine {
             .get("frameId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        collect_interactive(&root, root_frame_id.as_deref(), true, &mut collected);
+        collect_interactive(
+            &root,
+            root_frame_id.as_deref(),
+            true,
+            false,
+            &mut collected,
+        );
 
         let mut entries: Vec<RefEntry> = Vec::new();
         for c in collected {
@@ -2813,6 +2851,7 @@ impl BrowserEngine {
                             &child_root,
                             child_root_frame.as_deref(),
                             true,
+                            false,
                             &mut child_collected,
                         );
                         for c in child_collected {
@@ -2889,6 +2928,7 @@ impl BrowserEngine {
             listed.push((format_ref(snapshot_id, idx), entry.clone()));
             refs.insert(idx, entry);
         }
+        let reported_url = sanitize_url(&url);
         // A new snapshot supersedes prior ones for the tab: only the
         // latest namespace stays resolvable, so refs can never mix
         // across snapshots of a mutating page.
@@ -2900,7 +2940,7 @@ impl BrowserEngine {
                     SnapshotRecord {
                         id: snapshot_id,
                         generation: record.generation,
-                        url: url.clone(),
+                        url: reported_url.clone(),
                         refs,
                         semantic: None,
                         semantic_root_identity: None,
@@ -2911,7 +2951,7 @@ impl BrowserEngine {
         });
         Ok(SnapshotOutcome {
             snapshot_id,
-            url,
+            url: reported_url,
             refs: listed,
             truncated,
             oopif,
@@ -3247,10 +3287,11 @@ impl BrowserEngine {
                 OopifStatus::Unsupported
             };
             let next_offset = page.next_offset;
-            let title = document.document_title().unwrap_or(&tab.title).to_owned();
+            let title =
+                sanitize_and_scrub_text(document.document_title().unwrap_or(&tab.title));
             let (outcome, new_refs) = self.semantic_outcome(
                 snapshot.id,
-                snapshot.url.clone(),
+                sanitize_url(&snapshot.url),
                 title,
                 page,
                 document.complete,
@@ -3440,10 +3481,12 @@ impl BrowserEngine {
         } else {
             "viewport"
         };
+        let reported_url = sanitize_url(&url);
+        let reported_title = sanitize_and_scrub_text(&title);
         let (outcome, refs) = self.semantic_outcome(
             snapshot_id,
-            url.clone(),
-            title.clone(),
+            reported_url.clone(),
+            reported_title.clone(),
             page,
             semantic.complete,
             scope,
@@ -3455,7 +3498,7 @@ impl BrowserEngine {
             .update_target(session, target_id, |stored_target| {
                 if let Some(stored_tab) = stored_target.tabs.get_mut(tab_id) {
                     stored_tab.url = url.clone();
-                    stored_tab.title = title;
+                    stored_tab.title = reported_title;
                     let mut continuations = HashMap::new();
                     if let (Some(token), Some(offset)) = (continuation_token, next_offset) {
                         continuations.insert(
@@ -3475,7 +3518,7 @@ impl BrowserEngine {
                         SnapshotRecord {
                             id: snapshot_id,
                             generation: record.generation,
-                            url,
+                            url: reported_url,
                             refs,
                             semantic: Some(semantic),
                             semantic_root_identity,
@@ -3549,9 +3592,11 @@ fn collect_interactive(
     node: &Value,
     frame_id: Option<&str>,
     in_root_frame: bool,
+    inherited_sealed: bool,
     out: &mut Vec<CollectedNode>,
 ) {
     let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
+    let mut sealed = inherited_sealed;
     if node_type == 1 {
         let name = node
             .get("nodeName")
@@ -3574,6 +3619,9 @@ fn collect_interactive(
                 .find(|kv| kv[0].eq_ignore_ascii_case(key))
                 .map(|kv| kv[1].as_str())
         };
+        if !sealed && attr("data-sensitive").is_some_and(is_data_sensitive_attr_value) {
+            sealed = true;
+        }
         let closed_select = name == "select"
             && attr("multiple").is_none()
             && attr("size").and_then(|size| size.trim().parse::<u32>().ok()) <= Some(1);
@@ -3581,15 +3629,37 @@ fn collect_interactive(
             || INTERACTIVE_ATTRS.iter().any(|a| attr(a).is_some());
         if interactive {
             if let Some(backend) = node.get("backendNodeId").and_then(Value::as_i64) {
-                let label = LABEL_ATTRS
-                    .iter()
-                    .filter_map(|k| attr(k).map(|v| format!("{k}={v}")))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let label = if sealed {
+                    Some(REDACTED.to_owned())
+                } else {
+                    let attr_map: HashMap<String, String> = attrs
+                        .chunks_exact(2)
+                        .map(|kv| (kv[0].to_ascii_lowercase(), kv[1].clone()))
+                        .collect();
+                    let sensitive = is_sensitive_input(&name, &attr_map, None);
+                    let built = LABEL_ATTRS
+                        .iter()
+                        .filter_map(|&k| {
+                            let raw_val = attr(k)?;
+                            if k == "value" && sensitive {
+                                if raw_val.trim().is_empty() {
+                                    return None;
+                                }
+                                return Some(format!("value={REDACTED}"));
+                            }
+                            if k == "href" {
+                                return Some(format!("href={}", sanitize_url(raw_val)));
+                            }
+                            Some(format!("{k}={}", sanitize_and_scrub_text(raw_val)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (!built.is_empty()).then_some(built)
+                };
                 out.push(CollectedNode {
                     backend_node_id: backend,
                     node_name: name,
-                    label: (!label.is_empty()).then_some(label),
+                    label,
                     frame_id: frame_id.map(str::to_owned),
                     in_root_frame,
                 });
@@ -3601,7 +3671,7 @@ fn collect_interactive(
     }
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for child in children {
-            collect_interactive(child, frame_id, in_root_frame, out);
+            collect_interactive(child, frame_id, in_root_frame, sealed, out);
         }
     }
     if let Some(shadow_roots) = node.get("shadowRoots").and_then(Value::as_array) {
@@ -3609,7 +3679,7 @@ fn collect_interactive(
             if shadow_root.get("shadowRootType").and_then(Value::as_str) == Some("user-agent") {
                 continue;
             }
-            collect_interactive(shadow_root, frame_id, in_root_frame, out);
+            collect_interactive(shadow_root, frame_id, in_root_frame, sealed, out);
         }
     }
     if let Some(content_document) = node.get("contentDocument") {
@@ -3620,7 +3690,7 @@ fn collect_interactive(
             .get("frameId")
             .or_else(|| content_document.get("frameId"))
             .and_then(Value::as_str);
-        collect_interactive(content_document, child_frame_id, false, out);
+        collect_interactive(content_document, child_frame_id, false, sealed, out);
     }
 }
 
@@ -3970,7 +4040,7 @@ mod tests {
     fn collector_composes_shadow_dom_and_same_process_iframes() {
         let doc = fixture_doc();
         let mut out = Vec::new();
-        collect_interactive(&doc, Some("F_MAIN"), true, &mut out);
+        collect_interactive(&doc, Some("F_MAIN"), true, false, &mut out);
         let backends: Vec<i64> = out.iter().map(|e| e.backend_node_id).collect();
         assert_eq!(
             backends,
@@ -4017,7 +4087,7 @@ mod tests {
             ]
         });
         let mut out = Vec::new();
-        collect_interactive(&doc, Some("F_MAIN"), true, &mut out);
+        collect_interactive(&doc, Some("F_MAIN"), true, false, &mut out);
         let backends: Vec<i64> = out.iter().map(|e| e.backend_node_id).collect();
         assert_eq!(backends, vec![1, 2, 300, 301, 3, 400, 4]);
     }
@@ -4087,5 +4157,88 @@ allow:
                 .unwrap_err();
         assert_eq!(refusal.code, BrowserRefusalCode::BrowserOriginOutsideScope);
         assert!(authorize_live_browser_origin(None, "https://app.example.com").is_err());
+    }
+
+    #[test]
+    fn collect_interactive_redacts_sealed_subtrees_sensitive_inputs_and_urls() {
+        let root = json!({
+            "nodeType": 9,
+            "frameId": "F_MAIN",
+            "children": [
+                {
+                    "nodeType": 1,
+                    "nodeName": "DIV",
+                    "attributes": ["data-sensitive", ""],
+                    "children": [
+                        {
+                            "nodeType": 1,
+                            "nodeName": "BUTTON",
+                            "backendNodeId": 1,
+                            "attributes": ["data-sensitive", "false", "aria-label", "Inner Secret"]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "DIV",
+                            "shadowRoots": [{
+                                "nodeType": 11,
+                                "shadowRootType": "open",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "INPUT",
+                                    "backendNodeId": 2,
+                                    "attributes": ["aria-label", "Shadow Secret", "value", "abc"]
+                                }]
+                            }]
+                        },
+                        {
+                            "nodeType": 1,
+                            "nodeName": "IFRAME",
+                            "frameId": "F_CHILD",
+                            "contentDocument": {
+                                "nodeType": 9,
+                                "frameId": "F_CHILD",
+                                "children": [{
+                                    "nodeType": 1,
+                                    "nodeName": "A",
+                                    "backendNodeId": 3,
+                                    "attributes": ["href", "https://example.test/secret"]
+                                }]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "nodeType": 1,
+                    "nodeName": "INPUT",
+                    "backendNodeId": 4,
+                    "attributes": ["type", "password", "name", "pwd", "value", "hunter2"]
+                },
+                {
+                    "nodeType": 1,
+                    "nodeName": "A",
+                    "backendNodeId": 5,
+                    "attributes": [
+                        "aria-label", "Pay\u{202E}load ghp_1234567890abcdefghijklmnop",
+                        "href", "https://user:pass@example.test/cb?token=secret&page=1"
+                    ]
+                }
+            ]
+        });
+        let mut out = Vec::new();
+        collect_interactive(&root, Some("F_MAIN"), true, false, &mut out);
+        let by_id = |id: i64| out.iter().find(|n| n.backend_node_id == id).unwrap();
+        assert_eq!(by_id(1).label.as_deref(), Some("[REDACTED]"));
+        assert_eq!(by_id(2).label.as_deref(), Some("[REDACTED]"));
+        assert_eq!(by_id(3).label.as_deref(), Some("[REDACTED]"));
+        let pwd_label = by_id(4).label.as_deref().unwrap();
+        assert!(pwd_label.contains("value=[REDACTED]"), "{pwd_label}");
+        assert!(!pwd_label.contains("hunter2"), "{pwd_label}");
+        let link_label = by_id(5).label.as_deref().unwrap();
+        assert!(link_label.contains("aria-label=Payload [REDACTED]"), "{link_label}");
+        assert!(
+            link_label.contains("href=https://example.test/cb?token=[REDACTED]&page=1"),
+            "{link_label}"
+        );
+        assert!(!link_label.contains("pass@"), "{link_label}");
     }
 }
