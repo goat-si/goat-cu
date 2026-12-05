@@ -196,6 +196,19 @@ fn def() -> &'static ToolDef {
                     "minimum": 0,
                     "maximum": 500,
                     "description": "Optional bounded AXObserver quiet-window settle duration in milliseconds before walking the accessibility tree (capped at 500 ms). Default 0."
+                },
+                "caret_query": {
+                    "type": "object",
+                    "description": "Optional character-box / caret geometry lookup on a target element via AXRangeForPosition, AXBoundsForRange, and AXBoundsForTextMarkerRange. Returns additive `caret_geometry` clamped to visible bounds with HiDPI screenshot coordinates.",
+                    "properties": {
+                        "element_index": { "type": "integer", "minimum": 0, "description": "Element index in the returned snapshot to inspect." },
+                        "element_token": { "type": "string", "description": "Existing snapshot-qualified element_token to inspect." },
+                        "char_index": { "type": "integer", "minimum": 0, "description": "Zero-based character offset for AXBoundsForRange." },
+                        "char_length": { "type": "integer", "minimum": 0, "description": "Character range length for AXBoundsForRange (default 1)." },
+                        "x": { "type": "number", "description": "Screen x coordinate (points) for AXRangeForPosition lookup." },
+                        "y": { "type": "number", "description": "Screen y coordinate (points) for AXRangeForPosition lookup." }
+                    },
+                    "additionalProperties": false
                 }
             },
             "additionalProperties": false
@@ -587,6 +600,18 @@ impl Tool for GetWindowStateTool {
                         }));
                 }
             };
+        let caret_query = match parse_caret_query(args.get("caret_query")) {
+            Ok(query) => query,
+            Err(detail) => {
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    serde_json::json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
         let screenshot_out_file = args.opt_str("screenshot_out_file").map(|s| {
             // Expand ~ prefix.
             if let Some(relative) = s.strip_prefix("~/") {
@@ -1440,6 +1465,51 @@ impl Tool for GetWindowStateTool {
                 structured["background_input"] = report;
             }
         }
+        if let Some(ref cq) = caret_query {
+            let visible_clip = screenshot_frame.as_ref().map(|(bounds, _)| {
+                crate::ax::text_geometry::TextRect {
+                    x: bounds.x,
+                    y: bounds.y,
+                    width: bounds.width,
+                    height: bounds.height,
+                }
+            });
+            let (win_origin, px_per_pt) = match (screenshot_frame.as_ref(), screenshot_dims) {
+                (Some((bounds, _)), Some((width, _))) if bounds.width > 0.0 => {
+                    ((bounds.x, bounds.y), f64::from(width) / bounds.width)
+                }
+                (Some((bounds, scale)), None) if *scale > 0.0 => ((bounds.x, bounds.y), *scale),
+                _ => ((0.0, 0.0), 1.0),
+            };
+            let resolved_element = resolve_caret_target_element(
+                &self.state.snapshots,
+                pid,
+                window_id,
+                session_id.as_deref(),
+                snapshot_id,
+                cq,
+            );
+            if let Some(retained) = resolved_element {
+                let cq_clone = cq.clone();
+                let geom = latency::spawn_blocking(move || {
+                    let ptr = retained.as_ptr();
+                    if ptr == 0 {
+                        return Err(crate::ax::text_geometry::TextGeometryError::NoValue);
+                    }
+                    let source = unsafe {
+                        crate::ax::text_geometry::NativeAxTextGeometry::new(
+                            ptr as crate::ax::bindings::AXUIElementRef,
+                        )
+                    };
+                    evaluate_caret_query(&source, &cq_clone, visible_clip, win_origin, px_per_pt)
+                })
+                .await;
+                if let Ok(Ok(geometry)) = geom {
+                    structured["caret_geometry"] =
+                        serde_json::to_value(&geometry).unwrap_or(Value::Null);
+                }
+            }
+        }
         apply_screenshot_dimensions(&mut structured, screenshot_dims, encoding.mime_type());
         if let Some((bounds, scale)) = screenshot_frame {
             structured["window_bounds"] = serde_json::json!({
@@ -1554,6 +1624,137 @@ impl Tool for GetWindowStateTool {
             structured_content: Some(structured),
             ..Default::default()
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CaretQuerySpec {
+    element_index: Option<usize>,
+    element_token: Option<String>,
+    char_index: Option<usize>,
+    char_length: usize,
+    point: Option<(f64, f64)>,
+}
+
+fn parse_caret_query(value: Option<&Value>) -> Result<Option<CaretQuerySpec>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return Err("caret_query must be an object".to_owned());
+    };
+    let element_index = match obj.get("element_index") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "caret_query.element_index must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let element_token = match obj.get("element_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(_) => return Err("caret_query.element_token must be a non-empty string".to_owned()),
+    };
+    if element_index.is_none() && element_token.is_none() {
+        return Err("caret_query requires element_index or element_token".to_owned());
+    }
+    let char_index = match obj.get("char_index") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "caret_query.char_index must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let char_length = match obj.get("char_length") {
+        None | Some(Value::Null) => 1,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| "caret_query.char_length must be a non-negative integer".to_owned())?,
+    };
+    let point = match (obj.get("x"), obj.get("y")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => None,
+        (Some(xv), Some(yv)) => {
+            let x = xv
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "caret_query.x must be a finite number".to_owned())?;
+            let y = yv
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "caret_query.y must be a finite number".to_owned())?;
+            Some((x, y))
+        }
+        _ => return Err("caret_query requires both x and y when querying by position".to_owned()),
+    };
+    if char_index.is_none() && point.is_none() {
+        return Err("caret_query requires char_index or (x, y)".to_owned());
+    }
+    Ok(Some(CaretQuerySpec {
+        element_index,
+        element_token,
+        char_index,
+        char_length,
+        point,
+    }))
+}
+
+fn resolve_caret_target_element(
+    snapshots: &crate::ax::Snapshots,
+    pid: i32,
+    window_id: u32,
+    session_id: Option<&str>,
+    current_snapshot_id: Option<u32>,
+    query: &CaretQuerySpec,
+) -> Option<crate::ax::snapshot::RetainedElement> {
+    let token = query.element_token.clone().or_else(|| {
+        let sid = current_snapshot_id?;
+        let idx = query.element_index?;
+        Some(cua_driver_core::element_token::token_for(sid, idx))
+    })?;
+    let mut lookup = serde_json::json!({
+        "window_id": u64::from(window_id),
+        "element_token": token,
+    });
+    if let Some(sid) = session_id {
+        lookup["_session_id"] = serde_json::json!(sid);
+    }
+    match snapshots.resolve(pid, &lookup).ok()? {
+        cua_driver_core::element_token::ResolvedElement::Element { element, .. } => Some(element),
+        cua_driver_core::element_token::ResolvedElement::None => None,
+    }
+}
+
+fn evaluate_caret_query<S: crate::ax::text_geometry::TextGeometrySource>(
+    source: &S,
+    query: &CaretQuerySpec,
+    visible_clip: Option<crate::ax::text_geometry::TextRect>,
+    window_origin: (f64, f64),
+    screenshot_scale: f64,
+) -> Result<
+    crate::ax::text_geometry::CaretGeometryResult,
+    crate::ax::text_geometry::TextGeometryError,
+> {
+    if let Some((x, y)) = query.point {
+        crate::ax::text_geometry::resolve_position_geometry(
+            source,
+            x,
+            y,
+            visible_clip,
+            window_origin,
+            screenshot_scale,
+        )
+    } else {
+        crate::ax::text_geometry::resolve_range_geometry(
+            source,
+            query.char_index.unwrap_or(0),
+            query.char_length,
+            visible_clip,
+            window_origin,
+            screenshot_scale,
+        )
     }
 }
 
@@ -5014,5 +5215,85 @@ mod canonical_output_tests {
         };
         assert!(should_retry_chromium_web_wake(&tree, true));
         assert!(!should_retry_chromium_web_wake(&tree, false));
+    }
+
+    #[test]
+    fn caret_query_schema_parsing_and_contract_output() {
+        let props = &def().input_schema["properties"];
+        assert_eq!(props["caret_query"]["type"], "object");
+        let parsed = parse_caret_query(Some(&serde_json::json!({
+            "element_index": 2,
+            "char_index": 5,
+            "char_length": 1
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.element_index, Some(2));
+        assert_eq!(parsed.char_index, Some(5));
+        assert_eq!(parsed.char_length, 1);
+
+        struct MockSrc;
+        impl crate::ax::text_geometry::TextGeometrySource for MockSrc {
+            fn range_for_position(
+                &self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<(usize, usize), crate::ax::text_geometry::TextGeometryError> {
+                Ok((5, 1))
+            }
+            fn bounds_for_range(
+                &self,
+                _location: usize,
+                _length: usize,
+            ) -> Result<
+                crate::ax::text_geometry::TextRect,
+                crate::ax::text_geometry::TextGeometryError,
+            > {
+                Ok(crate::ax::text_geometry::TextRect {
+                    x: 120.0,
+                    y: 240.0,
+                    width: 8.0,
+                    height: 16.0,
+                })
+            }
+            fn bounds_for_text_marker_range(
+                &self,
+            ) -> Result<
+                crate::ax::text_geometry::TextRect,
+                crate::ax::text_geometry::TextGeometryError,
+            > {
+                Err(crate::ax::text_geometry::TextGeometryError::AttributeUnsupported)
+            }
+            fn element_frame(&self) -> Option<crate::ax::text_geometry::TextRect> {
+                Some(crate::ax::text_geometry::TextRect {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 300.0,
+                    height: 100.0,
+                })
+            }
+        }
+        let geom = evaluate_caret_query(&MockSrc, &parsed, None, (100.0, 200.0), 2.0).unwrap();
+        let mut out = tree_output_fields(
+            10,
+            100,
+            0,
+            0,
+            true,
+            String::new(),
+            Vec::new(),
+            false,
+            None,
+            Some(1),
+            100,
+            None,
+        );
+        out["caret_geometry"] = serde_json::to_value(&geom).unwrap();
+        assert_eq!(out["caret_geometry"]["caret"]["screenshot_x"], 48.0);
+        assert_eq!(out["caret_geometry"]["caret"]["screenshot_y"], 96.0);
+        assert!(
+            cua_driver_contract::validate_success_output("get_window_state", out).unwrap(),
+            "get_window_state output with additive caret_geometry must satisfy contract schema"
+        );
     }
 }
