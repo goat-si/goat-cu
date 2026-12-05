@@ -87,6 +87,9 @@ struct ApplicationGrant {
     launch: bool,
     all_windows: bool,
     terminate: TerminationGrant,
+    #[allow(dead_code)]
+    scope: crate::app_policy::AppGrantScope,
+    signing_identity: Option<crate::app_policy::SigningIdentitySpec>,
 }
 
 impl ApplicationGrant {
@@ -380,6 +383,18 @@ impl SessionManifest {
         adapter_id: &str,
         resource: &serde_json::Value,
     ) -> Result<(), String> {
+        self.authorize_protected_resource_with_verifier(adapter_id, resource, None)
+    }
+
+    /// [`Self::authorize_protected_resource`] with an explicit read-only
+    /// signing-identity verifier override (defaults to the installed platform
+    /// verifier when `None`).
+    pub fn authorize_protected_resource_with_verifier(
+        &self,
+        adapter_id: &str,
+        resource: &serde_json::Value,
+        verifier: Option<&dyn crate::app_policy::SigningIdentityVerifier>,
+    ) -> Result<(), String> {
         let kind = resource
             .get("kind")
             .and_then(serde_json::Value::as_str)
@@ -408,8 +423,8 @@ impl SessionManifest {
                     })
             }
             "private_observation" => match kind {
-                "window" => self.authorize_desktop_window(resource),
-                "application" => self.authorize_desktop_application(resource),
+                "window" => self.authorize_desktop_window(resource, verifier),
+                "application" => self.authorize_desktop_application(resource, verifier),
                 "display" => self.desktop_display.then_some(()).ok_or_else(|| {
                     "desktop display observation is outside the capability manifest".to_owned()
                 }),
@@ -433,15 +448,15 @@ impl SessionManifest {
                     if listed {
                         Ok(())
                     } else {
-                        self.authorize_desktop_window(resource)
+                        self.authorize_desktop_window(resource, verifier)
                     }
                 }
                 "session_trajectory_recording" => Ok(()),
                 _ => refused(),
             },
             "desktop_input" => match kind {
-                "window_input" => self.authorize_desktop_window(resource),
-                "application_input" => self.authorize_desktop_application(resource),
+                "window_input" => self.authorize_desktop_window(resource, verifier),
+                "application_input" => self.authorize_desktop_application(resource, verifier),
                 "display_input" => self.desktop_display.then_some(()).ok_or_else(|| {
                     "desktop-wide input is outside the capability manifest".to_owned()
                 }),
@@ -481,7 +496,16 @@ impl SessionManifest {
                 let attested_executable = resource
                     .pointer("/fingerprint/executable")
                     .and_then(serde_json::Value::as_str);
-                let app_allowed = self.applications.iter().any(|application| {
+                let tier = crate::app_policy::evaluate_app_grant(
+                    None,
+                    attested_executable,
+                    crate::app_policy::AppGrantScope::Session,
+                    false,
+                )
+                .map_err(|refusal| refusal.to_string())?;
+                let mut signing_refusal: Option<crate::app_policy::AppPolicyRefusal> = None;
+                let mut app_allowed = false;
+                for application in &self.applications {
                     let identity_matches =
                         application.bundle_id.as_deref().is_some_and(|allowed| {
                             bundle_grant_matches(allowed, None, attested_executable)
@@ -490,16 +514,41 @@ impl SessionManifest {
                             .as_deref()
                             .zip(attested_executable)
                             .is_some_and(|(allowed, actual)| allowed == actual);
-                    identity_matches
+                    let termination_allowed = match application.terminate {
+                        TerminationGrant::Deny => false,
+                        TerminationGrant::DriverLaunched => driver_owned,
+                        TerminationGrant::Any => true,
+                    };
+                    if identity_matches
                         && application.executable_identity_matches(attested_executable)
-                        && match application.terminate {
-                            TerminationGrant::Deny => false,
-                            TerminationGrant::DriverLaunched => driver_owned,
-                            TerminationGrant::Any => true,
+                        && termination_allowed
+                    {
+                        if let Some(spec) = application.signing_identity.as_ref() {
+                            match crate::app_policy::verify_signing_identity(
+                                spec,
+                                tier,
+                                attested_executable.map(Path::new),
+                                Some(pid),
+                                verifier,
+                            ) {
+                                Ok(()) => {
+                                    app_allowed = true;
+                                    break;
+                                }
+                                Err(refusal) => {
+                                    signing_refusal = Some(refusal);
+                                }
+                            }
+                        } else {
+                            app_allowed = true;
+                            break;
                         }
-                });
+                    }
+                }
                 if self.terminable_pids.contains(&pid) || app_allowed {
                     Ok(())
+                } else if let Some(refusal) = signing_refusal {
+                    Err(refusal.to_string())
                 } else {
                     Err(format!(
                         "process pid {pid} is outside the capability manifest"
@@ -532,7 +581,76 @@ impl SessionManifest {
         }
     }
 
-    fn authorize_desktop_window(&self, resource: &serde_json::Value) -> Result<(), String> {
+    /// Evaluate an attested desktop application/window resource against this
+    /// manifest's application grants, three-tier app policy, and optional
+    /// signing-identity pins. Returns a structured [`AppPolicyRefusal`]
+    /// (`effect_started: false`) on policy or signing-identity failure.
+    pub fn authorize_application_grant(
+        &self,
+        resource: &serde_json::Value,
+        require_all_windows: bool,
+        verifier: Option<&dyn crate::app_policy::SigningIdentityVerifier>,
+    ) -> Result<bool, crate::app_policy::AppPolicyRefusal> {
+        let bundle_id = resource
+            .get("bundle_id")
+            .and_then(serde_json::Value::as_str);
+        let attested_executable = resource
+            .pointer("/fingerprint/executable")
+            .and_then(serde_json::Value::as_str);
+        let pid = resource
+            .get("pid")
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| {
+                resource
+                    .pointer("/fingerprint/pid")
+                    .and_then(serde_json::Value::as_i64)
+            });
+        let tier = crate::app_policy::evaluate_app_grant(
+            bundle_id,
+            attested_executable,
+            crate::app_policy::AppGrantScope::Session,
+            false,
+        )?;
+        let mut signing_refusal: Option<crate::app_policy::AppPolicyRefusal> = None;
+        for application in &self.applications {
+            let matched = (!require_all_windows || application.all_windows)
+                && (application.bundle_id.as_deref().is_some_and(|allowed| {
+                    bundle_grant_matches(allowed, bundle_id, attested_executable)
+                }) || application
+                    .executable
+                    .as_deref()
+                    .zip(attested_executable)
+                    .is_some_and(|(allowed, actual)| allowed == actual))
+                && application.executable_identity_matches(attested_executable);
+            if !matched {
+                continue;
+            }
+            if let Some(spec) = application.signing_identity.as_ref() {
+                match crate::app_policy::verify_signing_identity(
+                    spec,
+                    tier,
+                    attested_executable.map(Path::new),
+                    pid,
+                    verifier,
+                ) {
+                    Ok(()) => return Ok(true),
+                    Err(refusal) => signing_refusal = Some(refusal),
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+        if let Some(refusal) = signing_refusal {
+            return Err(refusal);
+        }
+        Ok(false)
+    }
+
+    fn authorize_desktop_window(
+        &self,
+        resource: &serde_json::Value,
+        verifier: Option<&dyn crate::app_policy::SigningIdentityVerifier>,
+    ) -> Result<(), String> {
         let pid = resource
             .get("pid")
             .and_then(serde_json::Value::as_i64)
@@ -541,11 +659,12 @@ impl SessionManifest {
             .get("window_id")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| "window resource did not attest a window_id".to_owned())?;
+        let app_match = self
+            .authorize_application_grant(resource, true, verifier)
+            .map_err(|refusal| refusal.to_string())?;
         // An existing-profile browser is reachable only through the browser
         // tools; listing it never grants desktop access to its windows.
-        if self.desktop_windows.contains(&(pid, window_id))
-            || self.resource_matches_application(resource, true)
-        {
+        if self.desktop_windows.contains(&(pid, window_id)) || app_match {
             Ok(())
         } else {
             Err(format!(
@@ -554,52 +673,25 @@ impl SessionManifest {
         }
     }
 
-    fn authorize_desktop_application(&self, resource: &serde_json::Value) -> Result<(), String> {
+    fn authorize_desktop_application(
+        &self,
+        resource: &serde_json::Value,
+        verifier: Option<&dyn crate::app_policy::SigningIdentityVerifier>,
+    ) -> Result<(), String> {
         let pid = resource
             .get("pid")
             .and_then(serde_json::Value::as_i64)
             .ok_or_else(|| "application resource did not attest a pid".to_owned())?;
-        if self.desktop_applications.contains(&pid)
-            || self.resource_matches_application(resource, false)
-        {
+        let app_match = self
+            .authorize_application_grant(resource, false, verifier)
+            .map_err(|refusal| refusal.to_string())?;
+        if self.desktop_applications.contains(&pid) || app_match {
             Ok(())
         } else {
             Err(format!(
                 "desktop application pid {pid} is outside the capability manifest"
             ))
         }
-    }
-
-    fn resource_matches_application(
-        &self,
-        resource: &serde_json::Value,
-        require_all_windows: bool,
-    ) -> bool {
-        let bundle_id = resource
-            .get("bundle_id")
-            .and_then(serde_json::Value::as_str);
-        // The process path the platform adapter read from the OS for this
-        // exact pid. It is the only identity an `executable` grant accepts.
-        // `bundle_id` and `launch_path` come from `list_apps`, which on Windows
-        // and Linux pairs a running process with an installed app by file name
-        // only, and `launch_path` is a launcher command line, not the running
-        // image. When the OS image path cannot be read, an executable grant
-        // fails closed; `launch_path` is honoured only by `launch_app`, before
-        // any process exists.
-        let attested_executable = resource
-            .pointer("/fingerprint/executable")
-            .and_then(serde_json::Value::as_str);
-        self.applications.iter().any(|application| {
-            (!require_all_windows || application.all_windows)
-                && (application.bundle_id.as_deref().is_some_and(|allowed| {
-                    bundle_grant_matches(allowed, bundle_id, attested_executable)
-                }) || application
-                    .executable
-                    .as_deref()
-                    .zip(attested_executable)
-                    .is_some_and(|(allowed, actual)| allowed == actual))
-                && application.executable_identity_matches(attested_executable)
-        })
     }
 
     fn authorize_resource_origin(&self, resource: &serde_json::Value) -> Result<(), String> {
@@ -945,6 +1037,10 @@ struct RawApplicationResource {
     windows: Option<String>,
     #[serde(default)]
     terminate: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    signing_identity: Option<crate::app_policy::SigningIdentitySpec>,
 }
 
 #[cfg(feature = "yaml")]
@@ -1545,6 +1641,22 @@ fn validate_applications(
                 ));
             }
         };
+        let scope = match raw.scope.as_deref() {
+            Some(value) => crate::app_policy::AppGrantScope::parse(value)?,
+            None => crate::app_policy::AppGrantScope::Session,
+        };
+        let signing_identity = raw
+            .signing_identity
+            .as_ref()
+            .map(crate::app_policy::SigningIdentitySpec::normalized)
+            .transpose()?;
+        crate::app_policy::evaluate_app_grant(
+            bundle_id.as_deref(),
+            executable.as_deref(),
+            scope,
+            false,
+        )
+        .map_err(|refusal| refusal.to_string())?;
         if validated.iter().any(|application: &ApplicationGrant| {
             application.bundle_id == bundle_id && application.executable == executable
         }) {
@@ -1565,6 +1677,8 @@ fn validate_applications(
             launch: raw.launch,
             all_windows,
             terminate,
+            scope,
+            signing_identity,
         });
     }
     Ok(validated)
@@ -3184,5 +3298,194 @@ resources:
         assert!(grants.pids.contains(&5151));
         assert!(grants.bundle_ids.contains("com.apple.TextEdit"));
         assert!(grants.executables.is_empty());
+    }
+
+    #[test]
+    fn manifest_enforces_three_tier_app_policy_and_persistent_grant_refusal() {
+        // HardDenied app refused in bounded capability manifest.
+        let hard_denied = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.apple.KeychainAccess
+      windows: all
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            hard_denied.contains(crate::app_policy::HARD_DENIED_APP_CODE),
+            "{hard_denied}"
+        );
+
+        // SessionOnly app refuses persistent/"always" promotion.
+        let persistent_mail = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.apple.Mail
+      windows: all
+      scope: always
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            persistent_mail.contains(crate::app_policy::PERSISTENT_GRANT_FORBIDDEN_CODE),
+            "{persistent_mail}"
+        );
+
+        // SessionOnly app is allowed when scope is session/task or omitted.
+        let session_mail = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.apple.Mail
+      windows: all
+      scope: session
+"#,
+        )
+        .unwrap();
+        let resource = serde_json::json!({
+            "kind": "window",
+            "pid": 1001,
+            "window_id": 7,
+            "bundle_id": "com.apple.Mail",
+        });
+        assert!(session_mail
+            .authorize_protected_resource("private_observation", &resource)
+            .is_ok());
+
+        // Allowable app permits persistent/"always" promotion.
+        assert!(manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.apple.TextEdit
+      windows: all
+      scope: always
+"#,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn manifest_signing_identity_is_additive_and_fails_closed_on_mismatch() {
+        use crate::app_policy::{
+            ObservedCodeIdentity, SigningIdentityVerifier, APP_IDENTITY_MISMATCH_CODE,
+        };
+
+        struct MockVerifier(Result<ObservedCodeIdentity, String>);
+        impl SigningIdentityVerifier for MockVerifier {
+            fn inspect_executable(
+                &self,
+                _executable_path: &Path,
+                _pid: Option<i64>,
+            ) -> Result<ObservedCodeIdentity, String> {
+                self.0.clone()
+            }
+        }
+
+        // Manifest omitting signing_identity stays 100% backwards-compatible.
+        let legacy = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.apple.TextEdit
+      windows: all
+"#,
+        )
+        .unwrap();
+        let resource_without_exe = serde_json::json!({
+            "kind": "window",
+            "pid": 2001,
+            "window_id": 11,
+            "bundle_id": "com.apple.TextEdit",
+        });
+        assert!(legacy
+            .authorize_protected_resource("private_observation", &resource_without_exe)
+            .is_ok());
+
+        // Manifest declaring signing_identity enforces Team ID + signing ID match.
+        let pinned = manifest(
+            r#"
+version: 3
+allow:
+  tools: [get_window_state]
+resources:
+  apps:
+    - bundle_id: com.example.Editor
+      windows: all
+      scope: persistent
+      signing_identity:
+        team_id: TEAM123456
+        signing_id: com.example.Editor
+"#,
+        )
+        .unwrap();
+        let attested_resource = serde_json::json!({
+            "kind": "window",
+            "pid": 2002,
+            "window_id": 12,
+            "bundle_id": "com.example.Editor",
+            "fingerprint": {
+                "pid": 2002,
+                "executable": "/Applications/Editor.app/Contents/MacOS/Editor"
+            }
+        });
+
+        let valid = MockVerifier(Ok(ObservedCodeIdentity {
+            team_id: Some("TEAM123456".into()),
+            signing_id: Some("com.example.Editor".into()),
+            cdhash: None,
+        }));
+        assert!(pinned
+            .authorize_protected_resource_with_verifier(
+                "private_observation",
+                &attested_resource,
+                Some(&valid),
+            )
+            .is_ok());
+
+        let tampered = MockVerifier(Ok(ObservedCodeIdentity {
+            team_id: Some("OTHER99999".into()),
+            signing_id: Some("com.example.Editor".into()),
+            cdhash: None,
+        }));
+        let refusal = pinned
+            .authorize_application_grant(&attested_resource, true, Some(&tampered))
+            .unwrap_err();
+        assert_eq!(refusal.code, APP_IDENTITY_MISMATCH_CODE);
+        assert!(!refusal.effect_started);
+
+        let err = pinned
+            .authorize_protected_resource_with_verifier(
+                "private_observation",
+                &attested_resource,
+                Some(&tampered),
+            )
+            .unwrap_err();
+        assert!(err.contains(APP_IDENTITY_MISMATCH_CODE), "{err}");
+
+        // Unreadable signature also fails closed.
+        let unreadable = MockVerifier(Err("unsigned binary".into()));
+        let refusal = pinned
+            .authorize_application_grant(&attested_resource, true, Some(&unreadable))
+            .unwrap_err();
+        assert_eq!(refusal.code, APP_IDENTITY_MISMATCH_CODE);
+        assert!(!refusal.effect_started);
     }
 }

@@ -84,6 +84,7 @@ pub mod action_target;
 pub mod actionability;
 pub mod agent_cursor;
 pub mod app_names;
+pub mod app_policy;
 mod application_identity;
 pub mod authorization;
 pub mod background_input;

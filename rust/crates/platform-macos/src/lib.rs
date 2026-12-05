@@ -29,6 +29,8 @@ pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod capture_consent;
 #[cfg(target_os = "macos")]
+pub mod code_identity;
+#[cfg(target_os = "macos")]
 pub mod cursor;
 #[cfg(target_os = "macos")]
 pub mod damage_watch;
@@ -184,6 +186,9 @@ pub fn register_tools_with_cursor_and_provider(
         // Keep the display awake while tools run, so the screen saver and
         // display sleep do not lock the session mid-task.
         display_awake::install();
+        // Install the read-only macOS signing-identity verifier for manifests
+        // that pin Team ID / signing ID / CDHash on application grants.
+        code_identity::install();
         let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
         tools::register_all(
             &mut r,
