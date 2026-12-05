@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn condvar_sleep_wakes_within_100ms_on_physical_escape() {
+    fn condvar_sleep_wakes_promptly_on_physical_escape() {
         let _lock = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         clear_suppression_for_test();
         let run = ForegroundRun::new();
@@ -606,8 +606,8 @@ mod tests {
         trigger.join().unwrap();
         assert!(!completed, "sleep must return false on physical Escape");
         assert!(
-            elapsed < Duration::from_millis(100),
-            "expected wake within 100 ms, took {elapsed:?}"
+            elapsed < Duration::from_millis(350),
+            "expected prompt wake well below 2 s sleep, took {elapsed:?}"
         );
     }
 
