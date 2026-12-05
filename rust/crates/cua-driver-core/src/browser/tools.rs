@@ -1673,20 +1673,41 @@ impl BrowserNavigateTool {
     pub fn new(engine: Arc<BrowserEngine>) -> Self {
         let def = ToolDef {
             name: "browser_navigate".into(),
-            description: "Navigate one tab of an exactly-bound browser target to a \
-                new URL (http/https/about only). Refused for heuristic bindings. \
-                Navigation invalidates all p<snapshot>:<index> refs for the tab."
+            description: "Navigate one tab of an exactly-bound browser target: goto an \
+                http/https/about:blank URL (rejecting embedded userinfo and link-local/cloud \
+                metadata targets), traverse history (back/forward), or reload, with optional \
+                bounded wait_until settling. Refused for heuristic bindings. Navigation \
+                invalidates all p<snapshot>:<index> refs for the tab."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "target_id": schema_target_id(),
                     "tab_id": schema_tab_id(),
-                    "url": { "type": "string", "description": "Destination URL (http:, https:, or about:)." },
+                    "url": { "type": "string", "description": "Destination URL (http://, https://, or exact about:blank). Required when action is \"goto\"." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["goto", "back", "forward", "reload"],
+                        "default": "goto",
+                        "description": "Navigation action: goto (default), back, forward, or reload."
+                    },
+                    "wait_until": {
+                        "type": "string",
+                        "enum": ["commit", "domcontentloaded", "load"],
+                        "default": "commit",
+                        "description": "Bounded settle event to wait for after navigation: commit (default), domcontentloaded, or load."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "default": 5000,
+                        "description": "Maximum settle wait budget in milliseconds (500..=30000, default 5000)."
+                    },
                     "session": schema_session(),
                     "origin_scope": super::origin_scope::schema(),
                 },
-                "required": ["target_id", "tab_id", "url"],
+                "required": ["target_id", "tab_id"],
                 "additionalProperties": true
             }),
             read_only: false,
@@ -1695,6 +1716,128 @@ impl BrowserNavigateTool {
             open_world: true,
         };
         Self { def, engine }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigateAction {
+    Goto,
+    Back,
+    Forward,
+    Reload,
+}
+
+impl NavigateAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Goto => "goto",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitUntil {
+    Commit,
+    DomContentLoaded,
+    Load,
+}
+
+impl WaitUntil {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::DomContentLoaded => "domcontentloaded",
+            Self::Load => "load",
+        }
+    }
+}
+
+async fn wait_for_navigation_settle(
+    conn: &CdpConnection,
+    cdp_session: &str,
+    cdp_target_id: &str,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<super::cdp_ws::CdpEvent>,
+    wait_until: WaitUntil,
+    already_committed: bool,
+    deadline: tokio::time::Instant,
+) -> (bool, Option<super::cdp_ws::CdpDialogState>) {
+    if let Some(open) = conn.dialog_state(cdp_target_id) {
+        return (false, Some(open));
+    }
+    let mut saw_commit = already_committed;
+    let mut saw_dcl = false;
+    let mut saw_load = false;
+
+    let satisfied = |commit: bool, dcl: bool, load: bool| match wait_until {
+        WaitUntil::Commit => commit,
+        WaitUntil::DomContentLoaded => dcl || load,
+        WaitUntil::Load => load,
+    };
+
+    // Drain any events already queued before sleeping.
+    while let Ok(ev) = events.try_recv() {
+        if ev.session_id.as_deref() != Some(cdp_session) {
+            continue;
+        }
+        match ev.method.as_str() {
+            "Page.javascriptDialogOpening" => {
+                if let Some(open) = conn.dialog_state(cdp_target_id) {
+                    return (false, Some(open));
+                }
+            }
+            "Page.frameNavigated" => {
+                if ev.params.pointer("/frame/parentId").is_none() {
+                    saw_commit = true;
+                }
+            }
+            "Page.domContentEventFired" => saw_dcl = true,
+            "Page.loadEventFired" => saw_load = true,
+            _ => {}
+        }
+    }
+    if satisfied(saw_commit, saw_dcl, saw_load) {
+        return (true, conn.dialog_state(cdp_target_id));
+    }
+
+    loop {
+        if let Some(open) = conn.dialog_state(cdp_target_id) {
+            return (false, Some(open));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (false, conn.dialog_state(cdp_target_id));
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        match tokio::time::timeout(step, events.recv()).await {
+            Ok(Some(ev)) => {
+                if ev.session_id.as_deref() != Some(cdp_session) {
+                    continue;
+                }
+                match ev.method.as_str() {
+                    "Page.javascriptDialogOpening" => {
+                        if let Some(open) = conn.dialog_state(cdp_target_id) {
+                            return (false, Some(open));
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        if ev.params.pointer("/frame/parentId").is_none() {
+                            saw_commit = true;
+                        }
+                    }
+                    "Page.domContentEventFired" => saw_dcl = true,
+                    "Page.loadEventFired" => saw_load = true,
+                    _ => {}
+                }
+                if satisfied(saw_commit, saw_dcl, saw_load) {
+                    return (true, conn.dialog_state(cdp_target_id));
+                }
+            }
+            Ok(None) => return (satisfied(saw_commit, saw_dcl, saw_load), conn.dialog_state(cdp_target_id)),
+            Err(_) => {}
+        }
     }
 }
 
@@ -1733,32 +1876,84 @@ impl Tool for BrowserNavigateTool {
             Ok(scope) => scope,
             Err(error) => return error,
         };
-        let (target_id, tab_id, url) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("url"),
-        ) {
-            (Ok(t), Ok(tab), Ok(u)) => (t, tab, u),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
+        {
+            (Ok(t), Ok(tab)) => (t, tab),
+            (Err(e), _) | (_, Err(e)) => return e,
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("about:"))
-        {
-            return ToolResult::error(format!(
-                "browser_navigate only accepts http/https/about URLs, got: {url}"
-            ));
-        }
-        if let Err(refusal) =
-            super::origin_scope::authorize_navigation_destination(scope.as_ref(), &url)
-        {
-            return refusal.to_tool_result();
-        }
+        let action = match args.get("action") {
+            None | Some(Value::Null) => NavigateAction::Goto,
+            Some(Value::String(s)) => match s.as_str() {
+                "goto" => NavigateAction::Goto,
+                "back" => NavigateAction::Back,
+                "forward" => NavigateAction::Forward,
+                "reload" => NavigateAction::Reload,
+                other => {
+                    return ToolResult::error(format!(
+                        "action must be goto, back, forward, or reload, got {other:?}"
+                    ))
+                }
+            },
+            Some(_) => return ToolResult::error("Field action has wrong type: expected string"),
+        };
+        let wait_until = match args.get("wait_until") {
+            None | Some(Value::Null) => WaitUntil::Commit,
+            Some(Value::String(s)) => match s.as_str() {
+                "commit" => WaitUntil::Commit,
+                "domcontentloaded" => WaitUntil::DomContentLoaded,
+                "load" => WaitUntil::Load,
+                other => {
+                    return ToolResult::error(format!(
+                        "wait_until must be commit, domcontentloaded, or load, got {other:?}"
+                    ))
+                }
+            },
+            Some(_) => {
+                return ToolResult::error("Field wait_until has wrong type: expected string")
+            }
+        };
+        let timeout_ms: u64 = match args.get("timeout_ms") {
+            None | Some(Value::Null) => 5_000,
+            Some(value) => match value.as_u64() {
+                Some(ms) if (500..=30_000).contains(&ms) => ms,
+                _ => {
+                    return ToolResult::error(
+                        "timeout_ms must be an integer between 500 and 30000",
+                    )
+                }
+            },
+        };
+
+        let goto_url = match action {
+            NavigateAction::Goto => {
+                let url = match args.require_str("url") {
+                    Ok(u) => u,
+                    Err(e) => return e,
+                };
+                if let Err(reason) = super::origin_scope::validate_navigation_url(&url) {
+                    return ToolResult::error(reason);
+                }
+                if let Err(refusal) =
+                    super::origin_scope::authorize_navigation_destination(scope.as_ref(), &url)
+                {
+                    return refusal.to_tool_result();
+                }
+                Some(url)
+            }
+            NavigateAction::Back | NavigateAction::Forward | NavigateAction::Reload => {
+                if args.get("url").is_some_and(|v| !v.is_null()) {
+                    return ToolResult::error(format!(
+                        "url is only valid for action=\"goto\", not {:?}",
+                        action.as_str()
+                    ));
+                }
+                None
+            }
+        };
 
         let _mutation = match self
             .engine
@@ -1777,49 +1972,258 @@ impl Tool for BrowserNavigateTool {
             Err(refusal) => return refusal.to_tool_result(),
         };
 
-        match validated
-            .conn
-            .call(
-                Some(&validated.cdp_session),
-                "Page.navigate",
-                json!({ "url": url }),
+        let conn = &validated.conn;
+        let cdp = validated.cdp_session.as_str();
+        let cdp_target_id = validated.tab.cdp_target_id.as_str();
+        let before_doc = self
+            .engine
+            .try_live_top_level_document(conn, cdp)
+            .await;
+        let previous_loader = before_doc.as_ref().map(|(_, loader)| loader.as_str());
+        let previous_url = before_doc
+            .as_ref()
+            .map(|(u, _)| u.clone())
+            .unwrap_or_else(|| validated.tab.url.clone());
+
+        // For history traversal, inspect Page.getNavigationHistory BEFORE navigating.
+        let history_target: Option<(i64, String)> = match action {
+            NavigateAction::Back | NavigateAction::Forward => {
+                let history = match conn
+                    .call(Some(cdp), "Page.getNavigationHistory", json!({}))
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(error) => {
+                        return ToolResult::error(format!(
+                            "Page.getNavigationHistory failed: {error}"
+                        ))
+                    }
+                };
+                let current_index = match history.get("currentIndex").and_then(Value::as_i64) {
+                    Some(idx) if idx >= 0 => idx,
+                    _ => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "browser navigation history did not report a usable currentIndex",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let entries = match history.get("entries").and_then(Value::as_array) {
+                    Some(list) => list,
+                    None => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "browser navigation history did not report entries",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let target_index = if action == NavigateAction::Back {
+                    current_index - 1
+                } else {
+                    current_index + 1
+                };
+                if target_index < 0 || (target_index as usize) >= entries.len() {
+                    return BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserActionUnavailable,
+                        format!(
+                            "cannot navigate {}: no {} history entry exists (index {current_index} of {})",
+                            action.as_str(),
+                            action.as_str(),
+                            entries.len()
+                        ),
+                    )
+                    .to_tool_result();
+                }
+                let entry = &entries[target_index as usize];
+                let entry_id = match entry.get("id").and_then(Value::as_i64) {
+                    Some(id) => id,
+                    None => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "history entry is missing a valid id",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let entry_url = match entry.get("url").and_then(Value::as_str) {
+                    Some(u) if !u.is_empty() => u.to_owned(),
+                    _ => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserOriginOutsideScope,
+                            "history entry URL is missing or empty; refusing history navigation",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                if let Err(reason) = super::origin_scope::validate_navigation_url(&entry_url) {
+                    return BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserOriginOutsideScope,
+                        format!("history entry blocked by URL policy: {reason}"),
+                    )
+                    .to_tool_result();
+                }
+                if let Err(refusal) = super::origin_scope::authorize_navigation_destination(
+                    scope.as_ref(),
+                    &entry_url,
+                ) {
+                    return refusal.to_tool_result();
+                }
+                if let Err(refusal) = BrowserEngine::authorize_manifest_navigation_url(&entry_url) {
+                    return refusal.to_tool_result();
+                }
+                Some((entry_id, entry_url))
+            }
+            NavigateAction::Goto | NavigateAction::Reload => None,
+        };
+
+        // Subscribe before dispatching so commit/load/dialog events cannot race.
+        let mut events = conn.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        let nav_future = async {
+            match action {
+                NavigateAction::Goto => {
+                    let url = goto_url.as_deref().expect("validated above");
+                    conn.call(Some(cdp), "Page.navigate", json!({ "url": url }))
+                        .await
+                }
+                NavigateAction::Back | NavigateAction::Forward => {
+                    let (entry_id, _) = history_target.as_ref().expect("validated above");
+                    conn.call(
+                        Some(cdp),
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry_id }),
+                    )
+                    .await
+                }
+                NavigateAction::Reload => conn.call(Some(cdp), "Page.reload", json!({})).await,
+            }
+        };
+
+        let (nav_loader, opened_during_call) =
+            match call_until_dialog(conn, cdp_target_id, nav_future).await {
+                Ok(Ok(result)) => {
+                    if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
+                        return ToolResult::error(format!("navigation failed: {err_text}"));
+                    }
+                    (
+                        result
+                            .get("loaderId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        None,
+                    )
+                }
+                Ok(Err(error)) => {
+                    return ToolResult::error(format!("navigation CDP call failed: {error}"))
+                }
+                Err(open) => (None, Some(open)),
+            };
+
+        // Refs die with the old document.
+        self.engine
+            .store
+            .invalidate_tab_snapshots(&session, &target_id, &tab_id);
+
+        let fallback_url = goto_url
+            .as_deref()
+            .or_else(|| history_target.as_ref().map(|(_, u)| u.as_str()))
+            .unwrap_or(previous_url.as_str());
+
+        if let Some(open) = opened_during_call {
+            let reported_url = sanitize_url(fallback_url);
+            return ToolResult::text(format!(
+                "navigation ({}) in {tab_id} opened a {} dialog that is blocking the page",
+                action.as_str(),
+                open.kind
+            ))
+            .with_structured(json!({
+                "status": "ok",
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "action": action.as_str(),
+                "wait_until": wait_until.as_str(),
+                "url": reported_url,
+                "committed_url": reported_url,
+                "settled": false,
+                "refs_invalidated": true,
+                "dialog": dialog_block(&open),
+            }));
+        }
+
+        let already_committed =
+            action == NavigateAction::Goto && wait_until == WaitUntil::Commit;
+        let (settled_event, opened_during_wait) = wait_for_navigation_settle(
+            conn,
+            cdp,
+            cdp_target_id,
+            &mut events,
+            wait_until,
+            already_committed,
+            deadline,
+        )
+        .await;
+
+        if let Some(open) = opened_during_wait {
+            let reported_url = sanitize_url(fallback_url);
+            return ToolResult::text(format!(
+                "navigation ({}) in {tab_id} opened a {} dialog that is blocking the page",
+                action.as_str(),
+                open.kind
+            ))
+            .with_structured(json!({
+                "status": "ok",
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "action": action.as_str(),
+                "wait_until": wait_until.as_str(),
+                "url": reported_url,
+                "committed_url": reported_url,
+                "settled": false,
+                "refs_invalidated": true,
+                "dialog": dialog_block(&open),
+            }));
+        }
+
+        // Post-redirect check: committed document must satisfy URL safety,
+        // call origin_scope, and capability manifest.
+        let committed_raw = match self
+            .engine
+            .confirm_navigation(
+                &validated,
+                nav_loader.as_deref(),
+                previous_loader,
+                scope.as_ref(),
+                fallback_url,
+                deadline,
             )
             .await
         {
-            Ok(result) => {
-                if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
-                    return ToolResult::error(format!("navigation failed: {err_text}"));
-                }
-                // Refs die with the old document.
-                self.engine
-                    .store
-                    .invalidate_tab_snapshots(&session, &target_id, &tab_id);
-                // Post-redirect check: the committed document must still be
-                // inside the call's scope and the manifest.
-                if let Err(refusal) = self
-                    .engine
-                    .confirm_navigation(
-                        &validated,
-                        result.get("loaderId").and_then(Value::as_str),
-                        scope.as_ref(),
-                    )
-                    .await
-                {
-                    return refusal.to_tool_result();
-                }
-                let reported_url = sanitize_url(&url);
-                ToolResult::text(format!("navigated {tab_id} to {reported_url}")).with_structured(
-                    json!({
-                        "status": "ok",
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "url": reported_url,
-                        "refs_invalidated": true,
-                    }),
-                )
-            }
-            Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
-        }
+            Ok(url) => url,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let reported_url = sanitize_url(&committed_raw);
+        let settled = match wait_until {
+            WaitUntil::Commit => true,
+            WaitUntil::DomContentLoaded | WaitUntil::Load => settled_event,
+        };
+        ToolResult::text(format!(
+            "navigated {tab_id} ({}) to {reported_url}",
+            action.as_str()
+        ))
+        .with_structured(json!({
+            "status": "ok",
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "action": action.as_str(),
+            "wait_until": wait_until.as_str(),
+            "url": reported_url,
+            "committed_url": reported_url,
+            "settled": settled,
+            "refs_invalidated": true,
+        }))
     }
 }
 

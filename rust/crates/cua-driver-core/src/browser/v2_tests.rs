@@ -189,6 +189,12 @@ pub(super) struct FixtureState {
     /// used when `navigate_commits` is set, so other tests keep a static page.
     navigate_lands_on: Option<String>,
     navigate_commits: bool,
+    /// Events to emit alongside `Page.navigate`, `Page.navigateToHistoryEntry`, or `Page.reload`.
+    navigate_events: Vec<&'static str>,
+    /// Open a blocking JS dialog when navigating (`beforeunload` / `alert`).
+    navigate_opens_dialog: bool,
+    /// Scripted `Page.getNavigationHistory` reply: `(current_index, [(id, url)])`.
+    nav_history: Option<(i64, Vec<(i64, String)>)>,
     /// Frame-tree reads that still show the old document after
     /// `Page.navigate` answered (a commit reported just after the reply).
     navigate_commit_after_reads: usize,
@@ -319,6 +325,9 @@ impl Default for FixtureState {
             dom_click_reads_before_failure: None,
             navigate_lands_on: None,
             navigate_commits: false,
+            navigate_events: Vec::new(),
+            navigate_opens_dialog: false,
+            nav_history: None,
             navigate_commit_after_reads: 0,
             pending_commit: None,
             dom_read_navigates_to: None,
@@ -977,17 +986,124 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "Page.captureScreenshot" if is_tab => {
                 MockReply::ok(json!({"data": st.screenshot_data.clone()}))
             }
+            "Page.getNavigationHistory" if is_tab => {
+                let (idx, entries) = st.nav_history.clone().unwrap_or_else(|| {
+                    (0, vec![(1, st.main_url.clone())])
+                });
+                let entries_json: Vec<Value> = entries
+                    .into_iter()
+                    .map(|(id, url)| json!({ "id": id, "url": url, "title": "History" }))
+                    .collect();
+                MockReply::ok(json!({ "currentIndex": idx, "entries": entries_json }))
+            }
+            "Page.navigateToHistoryEntry" if is_tab => {
+                let entry_id = call.params["entryId"].as_i64().unwrap_or(-1);
+                let target_url = st
+                    .nav_history
+                    .as_ref()
+                    .and_then(|(_, list)| {
+                        list.iter().find(|(id, _)| *id == entry_id).map(|(_, u)| u.clone())
+                    })
+                    .unwrap_or_else(|| st.main_url.clone());
+                st.main_url = st.navigate_lands_on.clone().unwrap_or(target_url);
+                st.main_loader = format!("L_HIST_{entry_id}");
+                let mut events: Vec<MockEvent> = st
+                    .navigate_events
+                    .iter()
+                    .map(|method| MockEvent {
+                        method: (*method).to_owned(),
+                        session_id: Some(sess.clone()),
+                        params: if *method == "Page.frameNavigated" {
+                            json!({ "frame": { "id": "F_MAIN", "loaderId": st.main_loader, "url": st.main_url } })
+                        } else {
+                            json!({})
+                        },
+                    })
+                    .collect();
+                if events.is_empty() {
+                    events.push(MockEvent {
+                        method: "Page.frameNavigated".into(),
+                        session_id: Some(sess.clone()),
+                        params: json!({ "frame": { "id": "F_MAIN", "loaderId": st.main_loader, "url": st.main_url } }),
+                    });
+                }
+                MockReply::ok(json!({})).with_events(events)
+            }
+            "Page.reload" if is_tab => {
+                if st.navigate_opens_dialog {
+                    st.renderer_blocked = true;
+                    let events = st
+                        .page_sessions
+                        .iter()
+                        .map(|page_session| MockEvent {
+                            method: "Page.javascriptDialogOpening".into(),
+                            session_id: Some(page_session.clone()),
+                            params: json!({ "type": "beforeunload", "message": "Leave?", "url": st.main_url }),
+                        })
+                        .collect();
+                    return MockReply::hang().with_events(events);
+                }
+                st.main_loader = "L_MAIN_RELOADED".into();
+                let mut events: Vec<MockEvent> = st
+                    .navigate_events
+                    .iter()
+                    .map(|method| MockEvent {
+                        method: (*method).to_owned(),
+                        session_id: Some(sess.clone()),
+                        params: if *method == "Page.frameNavigated" {
+                            json!({ "frame": { "id": "F_MAIN", "loaderId": st.main_loader, "url": st.main_url } })
+                        } else {
+                            json!({})
+                        },
+                    })
+                    .collect();
+                if events.is_empty() {
+                    events.push(MockEvent {
+                        method: "Page.frameNavigated".into(),
+                        session_id: Some(sess.clone()),
+                        params: json!({ "frame": { "id": "F_MAIN", "loaderId": st.main_loader, "url": st.main_url } }),
+                    });
+                }
+                MockReply::ok(json!({})).with_events(events)
+            }
             "Page.navigate" if is_tab => {
+                if st.navigate_opens_dialog {
+                    st.renderer_blocked = true;
+                    let events = st
+                        .page_sessions
+                        .iter()
+                        .map(|page_session| MockEvent {
+                            method: "Page.javascriptDialogOpening".into(),
+                            session_id: Some(page_session.clone()),
+                            params: json!({ "type": "beforeunload", "message": "Leave?", "url": st.main_url }),
+                        })
+                        .collect();
+                    return MockReply::hang().with_events(events);
+                }
                 if st.navigate_commits {
                     let lands_on = st.navigate_lands_on.clone().unwrap_or_else(|| {
                         call.params["url"].as_str().unwrap_or_default().to_owned()
                     });
                     st.pending_commit = Some((lands_on, st.navigate_commit_after_reads));
                 }
+                let events: Vec<MockEvent> = st
+                    .navigate_events
+                    .iter()
+                    .map(|method| MockEvent {
+                        method: (*method).to_owned(),
+                        session_id: Some(sess.clone()),
+                        params: if *method == "Page.frameNavigated" {
+                            json!({ "frame": { "id": "F_MAIN", "loaderId": "L_MAIN_NAVIGATED", "url": st.main_url } })
+                        } else {
+                            json!({})
+                        },
+                    })
+                    .collect();
                 MockReply::ok(json!({
                     "frameId": "F_MAIN",
                     "loaderId": "L_MAIN_NAVIGATED",
                 }))
+                .with_events(events)
             }
             "Target.setAutoAttach" if is_oopif => MockReply::ok(json!({})),
             "Page.createIsolatedWorld" if is_tab || is_oopif => {
@@ -7489,4 +7605,111 @@ async fn trusted_ref_click_covered_reports_sanitized_intercepted_by_metadata() {
             .contains("Shadow Input"),
         "{intercepted}"
     );
+}
+
+#[tokio::test]
+async fn browser_navigate_blocks_userinfo_metadata_and_history_out_of_scope_or_oob() {
+    let f = fixture_with(|st| {
+        st.nav_history = Some((
+            1,
+            vec![
+                (10, "https://other.example/secret".into()),
+                (11, "https://fixture.test/current".into()),
+            ],
+        ));
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserNavigateTool::new(f.engine.clone());
+
+    // Pre-navigation safety guard rejects userinfo and cloud metadata before CDP.
+    for bad in [
+        "https://user:pass@fixture.test/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/",
+        "about:srcdoc",
+    ] {
+        let res = tool
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "url": bad, "session": SESSION
+            }))
+            .await;
+        assert_eq!(res.is_error, Some(true), "must reject {bad}");
+    }
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
+
+    // Forward out-of-bounds refuses with browser_action_unavailable.
+    let fwd = tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "forward", "session": SESSION
+        }))
+        .await;
+    assert_eq!(
+        structured(&fwd)["refusal"]["code"],
+        "browser_action_unavailable"
+    );
+    assert!(recorded_calls(&f, "Page.navigateToHistoryEntry").is_empty());
+
+    // Back into out-of-scope origin refuses BEFORE calling Page.navigateToHistoryEntry.
+    let back = tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "back",
+            "origin_scope": ["https://fixture.test"], "session": SESSION
+        }))
+        .await;
+    assert_eq!(
+        structured(&back)["refusal"]["code"],
+        "browser_origin_outside_scope"
+    );
+    assert!(recorded_calls(&f, "Page.navigateToHistoryEntry").is_empty());
+}
+
+#[tokio::test]
+async fn browser_navigate_supports_back_reload_wait_until_and_dialog_escape() {
+    let f = fixture_with(|st| {
+        st.nav_history = Some((
+            1,
+            vec![
+                (10, "https://fixture.test/prev?token=secret123".into()),
+                (11, "https://fixture.test/current".into()),
+            ],
+        ));
+        st.navigate_events = vec!["Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired"];
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserNavigateTool::new(f.engine.clone());
+
+    let back = tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "action": "back",
+            "wait_until": "load", "timeout_ms": 2000,
+            "origin_scope": ["https://fixture.test"], "session": SESSION
+        }))
+        .await;
+    let s = structured(&back);
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!(s["action"], "back");
+    assert_eq!(s["wait_until"], "load");
+    assert_eq!(s["settled"], true);
+    assert_eq!(s["refs_invalidated"], true);
+    assert_eq!(
+        s["committed_url"],
+        "https://fixture.test/prev?token=[REDACTED]"
+    );
+
+    // Dialog during reload returns immediately with settled=false and dialog metadata.
+    let dialog_f = fixture_with(|st| st.navigate_opens_dialog = true).await;
+    let (dt, dtab) = bind(&dialog_f).await;
+    let reload = BrowserNavigateTool::new(dialog_f.engine.clone())
+        .invoke(json!({
+            "target_id": dt, "tab_id": dtab, "action": "reload",
+            "wait_until": "load", "timeout_ms": 5000, "session": SESSION
+        }))
+        .await;
+    let ds = structured(&reload);
+    assert_eq!(ds["status"], "ok", "{ds}");
+    assert_eq!(ds["settled"], false);
+    assert_eq!(ds["dialog"]["present"], true);
+    assert_eq!(ds["dialog"]["kind"], "beforeunload");
 }

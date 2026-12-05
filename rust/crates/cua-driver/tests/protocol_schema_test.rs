@@ -201,7 +201,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     );
     for (name, required) in [
         ("browser_prepare", &[][..]),
-        ("browser_navigate", &["target_id", "tab_id", "url"][..]),
+        ("browser_navigate", &["target_id", "tab_id"][..]),
         ("browser_click", &["target_id", "tab_id"][..]),
         ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
     ] {

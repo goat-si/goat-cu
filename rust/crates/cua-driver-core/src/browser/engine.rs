@@ -2276,34 +2276,87 @@ impl BrowserEngine {
         }
     }
 
-    /// After `Page.navigate`: the main frame must show the navigation's own
-    /// committed document (its returned loader) and that document must be
-    /// inside the scope and the manifest. Same-document navigations return no
-    /// loader and are checked by URL. A short bounded wait covers a commit the
-    /// browser reports just after answering `Page.navigate`.
+    /// Authorize a raw URL against the active capability manifest (if any),
+    /// prior to issuing a history navigation (`back`/`forward`).
+    pub(crate) fn authorize_manifest_navigation_url(url: &str) -> Result<(), BrowserRefusal> {
+        let manifest_context = crate::tool::current_dispatch_authorization_context()
+            .filter(|context| context.capability_manifest().is_some());
+        if let Some(context) = manifest_context.as_deref() {
+            authorize_live_browser_origin(context.capability_manifest(), url)?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort read of the current top-level `(url, loader_id)`.
+    pub(crate) async fn try_live_top_level_document(
+        &self,
+        conn: &Arc<CdpConnection>,
+        cdp_session: &str,
+    ) -> Option<(String, String)> {
+        self.live_top_level_document(conn, cdp_session).await.ok()
+    }
+
+    /// After `Page.navigate`, `Page.navigateToHistoryEntry`, or `Page.reload`:
+    /// prove the committed document (matching `navigation_loader` when
+    /// supplied), verify it satisfies the navigation URL safety policy, and
+    /// confirm it remains inside `origin_scope` and the capability manifest.
+    /// Returns the proven raw committed URL.
     pub(crate) async fn confirm_navigation(
         &self,
         validated: &ValidatedTab,
         navigation_loader: Option<&str>,
+        previous_loader: Option<&str>,
         scope: Option<&OriginScope>,
-    ) -> Result<(), BrowserRefusal> {
-        const ATTEMPTS: usize = 5;
+        fallback_url: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, BrowserRefusal> {
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
         let manifest_context = crate::tool::current_dispatch_authorization_context()
             .filter(|context| context.capability_manifest().is_some());
-        if scope.is_none() && manifest_context.is_none() {
-            return Ok(());
+        let strict_scope = scope.is_some() || manifest_context.is_some();
+        let outside =
+            |refusal: BrowserRefusal| refusal.with_detail(json!({ "navigation_committed": true }));
+
+        if !strict_scope {
+            if let Ok((live_url, live_loader)) = self
+                .live_top_level_document(&validated.conn, &validated.cdp_session)
+                .await
+            {
+                let committed = match (navigation_loader, previous_loader) {
+                    (Some(expected), _) => expected == live_loader,
+                    (None, Some(prev)) => prev != live_loader,
+                    (None, None) => true,
+                };
+                if committed {
+                    if let Err(reason) = origin_scope::validate_navigation_url(&live_url) {
+                        return Err(outside(refuse(
+                            BrowserRefusalCode::BrowserOriginOutsideScope,
+                            format!("post-redirect destination blocked by URL policy: {reason}"),
+                        )));
+                    }
+                    return Ok(live_url);
+                }
+            }
+            return Ok(fallback_url.to_owned());
         }
-        let mut attempt = 0;
+
+        const ATTEMPTS: usize = 5;
+        let mut attempt = 0usize;
         let url = loop {
             attempt += 1;
             let (url, loader_id) = self
                 .live_top_level_document(&validated.conn, &validated.cdp_session)
                 .await?;
-            if navigation_loader.is_none_or(|expected| expected == loader_id) {
+            let committed = match (navigation_loader, previous_loader) {
+                (Some(expected), _) => expected == loader_id,
+                (None, Some(prev)) => prev != loader_id || attempt >= 2,
+                (None, None) => true,
+            };
+            if committed {
                 break url;
             }
-            if attempt == ATTEMPTS {
+            let now = tokio::time::Instant::now();
+            if attempt >= ATTEMPTS || now >= deadline {
                 return Err(refuse(
                     BrowserRefusalCode::BrowserOriginOutsideScope,
                     "the navigation's committed document could not be proven, so the tab is \
@@ -2311,15 +2364,19 @@ impl BrowserEngine {
                 )
                 .with_detail(json!({ "navigation_committed": "unproven" })));
             }
-            tokio::time::sleep(RETRY_DELAY).await;
+            tokio::time::sleep(RETRY_DELAY.min(deadline - now)).await;
         };
-        let outside =
-            |refusal: BrowserRefusal| refusal.with_detail(json!({ "navigation_committed": true }));
+        if let Err(reason) = origin_scope::validate_navigation_url(&url) {
+            return Err(outside(refuse(
+                BrowserRefusalCode::BrowserOriginOutsideScope,
+                format!("post-redirect destination blocked by URL policy: {reason}"),
+            )));
+        }
         origin_scope::authorize_live_url(scope, &url).map_err(outside)?;
         if let Some(context) = manifest_context.as_deref() {
             authorize_live_browser_origin(context.capability_manifest(), &url).map_err(outside)?;
         }
-        Ok(())
+        Ok(url)
     }
 
     /// Animate platform-owned browser feedback without coupling it to input
