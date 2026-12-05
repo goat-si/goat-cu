@@ -4472,7 +4472,10 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     // Hold Shift around the key when it lives at the shifted level and the caller
     // didn't already pass Shift as a modifier. Resolve the Shift keycode from the
     // server's modifier map so the mask actually engages.
-    let shift_requested = modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift"));
+    let shift_requested = modifiers.iter().any(|m| {
+        cua_driver_core::modifiers::parse_modifier_token(m)
+            .is_some_and(|k| k.kind == cua_driver_core::modifiers::ModifierKind::Shift)
+    });
     let auto_shift_kc = if needs_shift && !shift_requested {
         let modmap = conn.get_modifier_mapping()?.reply()?;
         let kpm = modmap.keycodes_per_modifier() as usize;
@@ -4908,6 +4911,9 @@ fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Opti
 /// press_key terminal short-circuit gate) can test key identity against
 /// this canonical mapping instead of a local string comparison.
 pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
+    if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(key) {
+        return Ok(parsed.x11_keysym());
+    }
     // Common X11 keysym names.
     let keysym: u32 = match key.to_lowercase().as_str() {
         "return" | "enter" => 0xFF0D,
@@ -6196,12 +6202,21 @@ fn ping_window(
 fn modifiers_to_state(modifiers: &[&str]) -> KeyButMask {
     let mut state = 0u16;
     for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "shift" => state |= u16::from(KeyButMask::SHIFT),
-            "ctrl" | "control" => state |= u16::from(KeyButMask::CONTROL),
-            "alt" | "mod1" => state |= u16::from(KeyButMask::MOD1),
-            "super" | "mod4" | "win" | "meta" => state |= u16::from(KeyButMask::MOD4),
-            _ => {}
+        if let Some(parsed) = cua_driver_core::modifiers::parse_modifier_token(m) {
+            match parsed.kind {
+                cua_driver_core::modifiers::ModifierKind::Shift => {
+                    state |= u16::from(KeyButMask::SHIFT);
+                }
+                cua_driver_core::modifiers::ModifierKind::Control => {
+                    state |= u16::from(KeyButMask::CONTROL);
+                }
+                cua_driver_core::modifiers::ModifierKind::Alt => {
+                    state |= u16::from(KeyButMask::MOD1);
+                }
+                cua_driver_core::modifiers::ModifierKind::Meta => {
+                    state |= u16::from(KeyButMask::MOD4);
+                }
+            }
         }
     }
     KeyButMask::from(state)

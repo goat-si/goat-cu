@@ -869,4 +869,84 @@ mod tests {
             fs::remove_file(&j.path).unwrap();
         }
     }
+
+    #[test]
+    fn left_and_right_modifiers_are_tracked_and_recovered_independently() {
+        use cua_driver_core::modifiers::{
+            WIN_VK_LCONTROL, WIN_VK_LMENU, WIN_VK_LSHIFT, WIN_VK_LWIN, WIN_VK_RCONTROL,
+            WIN_VK_RMENU, WIN_VK_RSHIFT, WIN_VK_RWIN,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let lshift = HeldInput::Key {
+            vk: WIN_VK_LSHIFT,
+            scan: 0x2A,
+            extended: false,
+        };
+        let rshift = HeldInput::Key {
+            vk: WIN_VK_RSHIFT,
+            scan: 0x36,
+            extended: false,
+        };
+        let lctrl = HeldInput::Key {
+            vk: WIN_VK_LCONTROL,
+            scan: 0x1D,
+            extended: false,
+        };
+        let rctrl = HeldInput::Key {
+            vk: WIN_VK_RCONTROL,
+            scan: 0x1D,
+            extended: true,
+        };
+        let lalt = HeldInput::Key {
+            vk: WIN_VK_LMENU,
+            scan: 0x38,
+            extended: false,
+        };
+        let ralt = HeldInput::Key {
+            vk: WIN_VK_RMENU,
+            scan: 0x38,
+            extended: true,
+        };
+        let lwin = HeldInput::Key {
+            vk: WIN_VK_LWIN,
+            scan: 0x5B,
+            extended: true,
+        };
+        let rwin = HeldInput::Key {
+            vk: WIN_VK_RWIN,
+            scan: 0x5C,
+            extended: true,
+        };
+
+        // Even when scan codes match (0x1D for Ctrl, 0x38 for Alt), extended distinguishes sides.
+        assert_ne!(lctrl, rctrl);
+        assert_ne!(lalt, ralt);
+        assert_ne!(lshift, rshift);
+        assert_ne!(lwin, rwin);
+
+        let all = [lshift, rshift, lctrl, rctrl, lalt, ralt, lwin, rwin];
+        let mut j = journal(dir.path(), 42, Some(7), &all);
+        assert_eq!(j.counts.len(), 8);
+
+        // Releasing right control leaves left control held.
+        j.up(rctrl).unwrap();
+        assert!(j.counts.contains_key(&lctrl));
+        assert!(!j.counts.contains_key(&rctrl));
+
+        // Crash recovery sweeps the remaining 7 independent modifier entries.
+        let mut env = Fake {
+            idle: vec![Some(2_000); 8],
+            calls: 0,
+            released: Vec::new(),
+            fail: None,
+        };
+        let outcome = sweep_orphans(dir.path(), &mut env).unwrap();
+        assert_eq!(outcome.released, 7);
+        assert_eq!(outcome.pending, 0);
+        assert!(env.released.contains(&lctrl));
+        assert!(env.released.contains(&rshift));
+        assert!(env.released.contains(&ralt));
+        assert!(env.released.contains(&rwin));
+    }
 }

@@ -730,4 +730,55 @@ mod tests {
         assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn left_and_right_modifiers_are_tracked_and_recovered_independently() {
+        use cua_driver_core::modifiers::{
+            MACOS_VK_LEFT_COMMAND, MACOS_VK_LEFT_CONTROL, MACOS_VK_LEFT_OPTION,
+            MACOS_VK_LEFT_SHIFT, MACOS_VK_RIGHT_COMMAND, MACOS_VK_RIGHT_CONTROL,
+            MACOS_VK_RIGHT_OPTION, MACOS_VK_RIGHT_SHIFT,
+        };
+
+        let (dir, owner) = setup();
+        let path = dir.join("held-900-7.json");
+        let mut j = Journal::new(path.clone(), owner);
+        for code in [
+            MACOS_VK_LEFT_SHIFT,
+            MACOS_VK_RIGHT_SHIFT,
+            MACOS_VK_LEFT_OPTION,
+            MACOS_VK_RIGHT_OPTION,
+            MACOS_VK_LEFT_CONTROL,
+            MACOS_VK_RIGHT_CONTROL,
+            MACOS_VK_LEFT_COMMAND,
+            MACOS_VK_RIGHT_COMMAND,
+        ] {
+            j.note_down(key(code)).unwrap();
+        }
+        assert_eq!(j.held().len(), 8);
+
+        // Releasing right shift leaves left shift still held.
+        j.note_up(key(MACOS_VK_RIGHT_SHIFT)).unwrap();
+        assert!(j.held().contains(&key(MACOS_VK_LEFT_SHIFT)));
+        assert!(!j.held().contains(&key(MACOS_VK_RIGHT_SHIFT)));
+
+        // Crash recovery releases all remaining 7 left/right modifier codes independently.
+        let mut recovered = Vec::new();
+        let outcome = sweep_orphans(
+            &dir,
+            &|_| false,
+            &|_| true,
+            &mut |input| {
+                recovered.push(input);
+                true
+            },
+        );
+        assert_eq!(outcome.released, 7);
+        assert_eq!(outcome.unreleased, 0);
+        assert!(recovered.contains(&key(MACOS_VK_LEFT_SHIFT)));
+        assert!(recovered.contains(&key(MACOS_VK_RIGHT_OPTION)));
+        assert!(recovered.contains(&key(MACOS_VK_RIGHT_CONTROL)));
+        assert!(recovered.contains(&key(MACOS_VK_RIGHT_COMMAND)));
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

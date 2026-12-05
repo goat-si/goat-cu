@@ -2821,14 +2821,8 @@ extern "C" {
 fn parse_modifier_flags(modifiers: &[&str]) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
     for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "win" => {
-                flags |= CGEventFlags::CGEventFlagCommand
-            }
-            "shift" => flags |= CGEventFlags::CGEventFlagShift,
-            "option" | "alt" => flags |= CGEventFlags::CGEventFlagAlternate,
-            "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
-            _ => {}
+        if let Some((_, flag)) = super::keyboard::modifier_key_code_and_flag(m) {
+            flags |= flag;
         }
     }
     flags

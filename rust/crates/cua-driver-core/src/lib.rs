@@ -143,6 +143,7 @@ pub mod launch_guard;
 #[cfg(target_os = "linux")]
 pub mod linux_sandbox;
 pub mod mcp_result;
+pub mod modifiers;
 pub mod page;
 pub mod paths;
 pub mod perception_client;

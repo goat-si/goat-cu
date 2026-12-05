@@ -64,8 +64,11 @@ const XK_INSERT: u32 = 0xff63;
 const XK_SPACE: u32 = 0x0020;
 const XK_CAPS_LOCK: u32 = 0xffe5;
 pub(crate) const XK_SHIFT_L: u32 = 0xffe1;
+#[cfg(test)]
 const XK_CONTROL_L: u32 = 0xffe3;
+#[cfg(test)]
 const XK_ALT_L: u32 = 0xffe9;
+#[cfg(test)]
 const XK_SUPER_L: u32 = 0xffeb;
 const XK_F1: u32 = 0xffbe;
 
@@ -499,13 +502,7 @@ pub(crate) fn ensure_point_hits(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn modifier_keysym(name: &str) -> Option<u32> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "shift" => XK_SHIFT_L,
-        "control" | "ctrl" => XK_CONTROL_L,
-        "alt" | "option" => XK_ALT_L,
-        "command" | "cmd" | "super" | "win" | "meta" => XK_SUPER_L,
-        _ => return None,
-    })
+    cua_driver_core::modifiers::parse_modifier_token(name).map(|parsed| parsed.x11_keysym())
 }
 
 /// Resolve a key name into an X keysym. Named keys win; a single character
@@ -543,11 +540,10 @@ fn named_key_keysym(name: &str) -> Option<u32> {
         "pagedown" => XK_PAGE_DOWN,
         "insert" => XK_INSERT,
         "capslock" => XK_CAPS_LOCK,
-        "shift" => XK_SHIFT_L,
-        "control" | "ctrl" => XK_CONTROL_L,
-        "alt" | "option" => XK_ALT_L,
-        "command" | "cmd" | "super" | "win" | "meta" => XK_SUPER_L,
         _ => {
+            if let Some(sym) = modifier_keysym(&lower) {
+                return Some(sym);
+            }
             if let Some(rest) = lower.strip_prefix('f') {
                 if let Ok(number) = rest.parse::<u32>() {
                     if (1..=35).contains(&number) {
@@ -1209,6 +1205,10 @@ mod tests {
         assert_eq!(modifier_keysym("option"), Some(XK_ALT_L));
         assert_eq!(modifier_keysym("cmd"), Some(XK_SUPER_L));
         assert_eq!(modifier_keysym("shift"), Some(XK_SHIFT_L));
+        assert_eq!(modifier_keysym("rshift"), Some(cua_driver_core::modifiers::XK_SHIFT_R));
+        assert_eq!(modifier_keysym("rctrl"), Some(cua_driver_core::modifiers::XK_CONTROL_R));
+        assert_eq!(modifier_keysym("ralt"), Some(cua_driver_core::modifiers::XK_ALT_R));
+        assert_eq!(modifier_keysym("rcmd"), Some(cua_driver_core::modifiers::XK_SUPER_R));
         assert_eq!(modifier_keysym("hyper"), None);
     }
 }
