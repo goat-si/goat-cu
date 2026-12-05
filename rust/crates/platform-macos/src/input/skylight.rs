@@ -335,6 +335,16 @@ fn hand_back_outcome(posts: Option<RecordPosts>, confirmed: impl FnOnce() -> boo
 /// environment is [`LiveKeyEnv`]; tests drive the same code with a fake.
 trait KeyEnv {
     fn post_spi_available(&self) -> bool;
+    /// Physical-keydown collision guard evaluated before and after key-window
+    /// priming. Defaults to `Ok(())` for existing unit-test fakes.
+    fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
+        Ok(())
+    }
+    /// Whether `target_wid` is proven to reside on another macOS Space, so
+    /// background key-window priming could involuntarily front or switch Spaces.
+    fn window_is_off_space(&self, _target_wid: u32) -> bool {
+        false
+    }
     /// Whether `pid` requires an `AXFocusedUIElement` window match before
     /// `AXFocusedWindow == target` can skip key-window record priming.
     /// Defaults to `true` (strict VCL/CUA-1767 semantics) for existing fakes.
@@ -450,6 +460,20 @@ fn take_key_post_since(pid: pid_t, since: std::time::Instant) -> Option<std::tim
 impl KeyEnv for LiveKeyEnv {
     fn post_spi_available(&self) -> bool {
         is_available()
+    }
+    fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
+        crate::focus_arbiter::check_user_actively_typing()
+    }
+    fn window_is_off_space(&self, target_wid: u32) -> bool {
+        #[cfg(test)]
+        {
+            let _ = target_wid;
+            false
+        }
+        #[cfg(not(test))]
+        {
+            crate::windows::window_on_current_space_by_id(target_wid) == Some(false)
+        }
     }
     fn requires_element_prime(&self, pid: pid_t) -> bool {
         pid_requires_element_prime(pid)
@@ -752,6 +776,318 @@ impl WindowKeyScope {
             live,
             drained_ms,
         )
+    }
+}
+
+/// Maximum wall-clock duration a single [`BatchKeyLeaseGuard`] may keep a
+/// background key window held across consecutive same-target key steps.
+pub const BATCH_KEY_LEASE_MAX_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(2_000);
+
+/// Maximum number of consecutive same-`(pid, window_id)` background key steps
+/// served by one [`BatchKeyLeaseGuard`] before forcing a drain and restore.
+pub const BATCH_KEY_LEASE_MAX_STEPS: usize = 16;
+
+/// RAII holder for a batch-scoped background key-window lease shared across
+/// consecutive same-`(pid, window_id)` key steps (`press_key`, `type_text`,
+/// `hotkey`) inside `run_steps`.
+///
+/// Intermediate steps return [`HandBack::KeptForBatch`]; batch completion,
+/// non-key steps, target changes, errors, aborts, timeouts, step/duration caps,
+/// or `Drop` unconditionally drain and restore the prior key window.
+pub struct BatchKeyLeaseGuard {
+    pid: pid_t,
+    window_id: u32,
+    scope: Option<WindowKeyScope>,
+    started_at: std::time::Instant,
+    steps: usize,
+    max_duration: std::time::Duration,
+    max_steps: usize,
+}
+
+impl BatchKeyLeaseGuard {
+    pub fn new(pid: pid_t, window_id: u32, scope: Option<WindowKeyScope>) -> Self {
+        Self::with_limits(
+            pid,
+            window_id,
+            scope,
+            std::time::Instant::now(),
+            BATCH_KEY_LEASE_MAX_DURATION,
+            BATCH_KEY_LEASE_MAX_STEPS,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        pid: pid_t,
+        window_id: u32,
+        scope: Option<WindowKeyScope>,
+        started_at: std::time::Instant,
+        max_duration: std::time::Duration,
+        max_steps: usize,
+    ) -> Self {
+        Self {
+            pid,
+            window_id,
+            scope,
+            started_at,
+            steps: 0,
+            max_duration,
+            max_steps,
+        }
+    }
+
+    pub fn matches_and_valid(&self, pid: pid_t, window_id: u32, now: std::time::Instant) -> bool {
+        self.scope.is_some()
+            && self.pid == pid
+            && self.window_id == window_id
+            && self.steps < self.max_steps
+            && now.saturating_duration_since(self.started_at) < self.max_duration
+    }
+
+    pub fn take_scope(&mut self) -> Option<WindowKeyScope> {
+        self.scope.take()
+    }
+
+    /// Park `scope` back into this batch guard if step and duration budgets
+    /// remain; otherwise unconditionally clear the batch hold and drain now.
+    pub fn return_scope_for_batch(
+        &mut self,
+        mut scope: WindowKeyScope,
+        now: std::time::Instant,
+    ) -> HandBack {
+        self.steps = self.steps.saturating_add(1);
+        let remaining = self
+            .max_duration
+            .checked_sub(now.saturating_duration_since(self.started_at))
+            .filter(|rem| !rem.is_zero());
+        if self.steps < self.max_steps {
+            if let Some(window) = remaining {
+                let mut policy = scope.drain_policy;
+                policy.keep_for_batch_window = Some(window);
+                scope.set_drain_policy(policy);
+                let outcome = scope.try_keep_for_batch();
+                if outcome == HandBack::KeptForBatch {
+                    self.scope = Some(scope);
+                    return HandBack::KeptForBatch;
+                }
+                return outcome;
+            }
+        }
+        scope.clear_batch_hold();
+        scope.finish()
+    }
+
+    /// Unconditionally drain any held [`WindowKeyScope`] and restore the prior
+    /// key window.
+    pub fn drain_now(&mut self) -> HandBack {
+        if let Some(mut scope) = self.scope.take() {
+            scope.clear_batch_hold();
+            scope.finish()
+        } else {
+            HandBack::NotMoved
+        }
+    }
+}
+
+impl Drop for BatchKeyLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.drain_now();
+    }
+}
+
+impl cua_driver_core::batch_tools::BatchKeyLeaseHolder for BatchKeyLeaseGuard {
+    fn drain(&mut self) {
+        let _ = self.drain_now();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Check out a matching, non-expired [`WindowKeyScope`] from the active batch
+/// session. If the session holds a lease for a different `(pid, window_id)` or
+/// an expired lease, it is drained and restored immediately before returning
+/// `None`.
+pub(crate) fn checkout_batch_key_scope(
+    session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    pid: pid_t,
+    window_id: u32,
+) -> Option<(WindowKeyScope, BatchKeyLeaseGuard)> {
+    let session = session?;
+    let mut holder = session.take_holder()?;
+    let now = std::time::Instant::now();
+    let matches = holder
+        .as_any_mut()
+        .downcast_mut::<BatchKeyLeaseGuard>()
+        .is_some_and(|guard| guard.matches_and_valid(pid, window_id, now));
+    if !matches {
+        holder.drain();
+        return None;
+    }
+    let guard_box = holder.as_any_mut().downcast_mut::<BatchKeyLeaseGuard>()?;
+    let scope = guard_box.take_scope()?;
+    // Move the guard metadata out (with `scope: None` so dropping `holder` is a no-op).
+    let moved = BatchKeyLeaseGuard {
+        pid: guard_box.pid,
+        window_id: guard_box.window_id,
+        scope: None,
+        started_at: guard_box.started_at,
+        steps: guard_box.steps,
+        max_duration: guard_box.max_duration,
+        max_steps: guard_box.max_steps,
+    };
+    Some((scope, moved))
+}
+
+/// Return a [`WindowKeyScope`] to the active batch session on intermediate step
+/// success, or unconditionally drain and restore it on error, abort, final step,
+/// or cap exhaustion.
+pub(crate) fn checkin_or_finish_batch_key_scope(
+    session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    pid: pid_t,
+    window_id: u32,
+    mut scope: WindowKeyScope,
+    mut existing_guard: Option<BatchKeyLeaseGuard>,
+    step_succeeded: bool,
+    keep_for_next_step: bool,
+) -> HandBack {
+    if let (Some(session), true, true) = (session, step_succeeded, keep_for_next_step) {
+        let mut guard =
+            existing_guard.unwrap_or_else(|| BatchKeyLeaseGuard::new(pid, window_id, None));
+        let outcome = guard.return_scope_for_batch(scope, std::time::Instant::now());
+        if outcome == HandBack::KeptForBatch {
+            session.put_holder(Box::new(guard));
+            return HandBack::KeptForBatch;
+        }
+        return outcome;
+    }
+    if let Some(mut guard) = existing_guard.take() {
+        let _ = guard.drain_now();
+    }
+    scope.clear_batch_hold();
+    scope.finish()
+}
+
+/// Scoped background key-window handle used by `press_key`, `type_text`, and
+/// `hotkey`.
+///
+/// Behaves identically to [`WindowKeyScope`] via `Deref`/`DerefMut`. Calling
+/// [`ScopedKeyLease::complete_ok`] on an intermediate `run_steps` key step
+/// parks the underlying scope in the active [`BatchKeyLeaseSession`] returning
+/// [`HandBack::KeptForBatch`]; dropping without [`complete_ok`] (on any error,
+/// refusal, abort, timeout, or panic) unconditionally drains and restores the
+/// prior key window.
+pub struct ScopedKeyLease {
+    pid: pid_t,
+    window_id: u32,
+    scope: Option<WindowKeyScope>,
+    guard: Option<BatchKeyLeaseGuard>,
+    session: Option<std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    keep_for_next_step: bool,
+}
+
+impl ScopedKeyLease {
+    pub(crate) fn new(
+        pid: pid_t,
+        window_id: u32,
+        scope: WindowKeyScope,
+        guard: Option<BatchKeyLeaseGuard>,
+        session: Option<std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+        keep_for_next_step: bool,
+    ) -> Self {
+        Self {
+            pid,
+            window_id,
+            scope: Some(scope),
+            guard,
+            session,
+            keep_for_next_step,
+        }
+    }
+
+    pub fn from_plain(scope: WindowKeyScope) -> Self {
+        let pid = scope.pid;
+        let window_id = scope.target;
+        Self::new(pid, window_id, scope, None, None, false)
+    }
+
+    pub(crate) fn scope_slot_mut(&mut self) -> &mut Option<WindowKeyScope> {
+        &mut self.scope
+    }
+
+    /// Complete a successful step: keep the lease parked for the next batched
+    /// step when eligible, or drain and restore immediately.
+    pub fn complete_ok(mut self) -> HandBack {
+        let Some(scope) = self.scope.take() else {
+            return HandBack::NotMoved;
+        };
+        let guard = self.guard.take();
+        let session = self.session.take();
+        checkin_or_finish_batch_key_scope(
+            session.as_ref(),
+            self.pid,
+            self.window_id,
+            scope,
+            guard,
+            true,
+            self.keep_for_next_step,
+        )
+    }
+
+    /// Unconditionally drain and restore immediately (for errors, aborts, or
+    /// non-batchable completion paths).
+    pub fn finish(mut self) -> HandBack {
+        let Some(scope) = self.scope.take() else {
+            return HandBack::NotMoved;
+        };
+        let guard = self.guard.take();
+        let session = self.session.take();
+        checkin_or_finish_batch_key_scope(
+            session.as_ref(),
+            self.pid,
+            self.window_id,
+            scope,
+            guard,
+            false,
+            false,
+        )
+    }
+}
+
+impl std::ops::Deref for ScopedKeyLease {
+    type Target = WindowKeyScope;
+
+    fn deref(&self) -> &Self::Target {
+        self.scope
+            .as_ref()
+            .expect("ScopedKeyLease dereferenced after finish")
+    }
+}
+
+impl std::ops::DerefMut for ScopedKeyLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scope
+            .as_mut()
+            .expect("ScopedKeyLease dereferenced after finish")
+    }
+}
+
+impl Drop for ScopedKeyLease {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            let guard = self.guard.take();
+            let session = self.session.take();
+            let _ = checkin_or_finish_batch_key_scope(
+                session.as_ref(),
+                self.pid,
+                self.window_id,
+                scope,
+                guard,
+                false,
+                false,
+            );
+        }
     }
 }
 
@@ -1529,6 +1865,48 @@ pub struct ScopeEntryError {
     pub hand_back: Option<HandBack>,
 }
 
+/// Richer failure type for key-window scope entry that preserves structured
+/// pre-dispatch refusals (`user_actively_typing`, `off_space_would_front_refused`)
+/// without altering [`ScopeEntryError`]'s existing field layout.
+#[derive(Debug)]
+pub enum KeyScopeFailure {
+    Entry(ScopeEntryError),
+    UserTyping {
+        refusal: crate::focus_arbiter::UserActivelyTyping,
+        entry: KeyEntry,
+        hand_back: Option<HandBack>,
+    },
+    OffSpaceWouldFront {
+        pid: pid_t,
+        window_id: u32,
+    },
+}
+
+impl KeyScopeFailure {
+    pub fn into_entry_error(self) -> ScopeEntryError {
+        match self {
+            Self::Entry(error) => error,
+            Self::UserTyping {
+                refusal,
+                entry,
+                hand_back,
+            } => ScopeEntryError {
+                reason: refusal.to_string(),
+                entry,
+                hand_back,
+            },
+            Self::OffSpaceWouldFront { pid, window_id } => ScopeEntryError {
+                reason: format!(
+                    "window {window_id} of pid {pid} is on another Space; background key-window \
+                     priming refused because it would involuntarily front or switch Spaces"
+                ),
+                entry: KeyEntry::default(),
+                hand_back: None,
+            },
+        }
+    }
+}
+
 pub(crate) const KEY_POST_SPI_UNAVAILABLE: &str =
     "SLEventPostToPid is unavailable; no keys were sent";
 
@@ -1541,6 +1919,34 @@ pub fn enter_exact_window_key_inline_detailed(
     enter_scope(pid, target_wid)
 }
 
+/// Enter an exact key-window scope, returning structured [`KeyScopeFailure`]
+/// refusals for active user typing or off-Space protection.
+pub fn enter_exact_window_key_checked(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
+    enter_scope_with_checked(
+        &LiveKeyEnv,
+        LIVE_SCOPE_OPS,
+        pid,
+        target_wid,
+        FastPathEligibility::Ineligible,
+    )
+}
+
+pub(crate) fn enter_untargeted_key_scope_checked(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
+    enter_scope_with_checked(
+        &LiveKeyEnv,
+        LIVE_SCOPE_OPS,
+        pid,
+        target_wid,
+        FastPathEligibility::Eligible,
+    )
+}
+
 fn untouched(reason: String) -> ScopeEntryError {
     ScopeEntryError {
         reason,
@@ -1550,32 +1956,20 @@ fn untouched(reason: String) -> ScopeEntryError {
 }
 
 fn enter_scope(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, ScopeEntryError> {
-    enter_scope_with(
+    enter_scope_with_checked(
         &LiveKeyEnv,
         LIVE_SCOPE_OPS,
         pid,
         target_wid,
         FastPathEligibility::Ineligible,
     )
+    .map_err(KeyScopeFailure::into_entry_error)
 }
 
 #[derive(Clone, Copy)]
 enum FastPathEligibility {
     Ineligible,
     Eligible,
-}
-
-pub(crate) fn enter_untargeted_key_scope(
-    pid: pid_t,
-    target_wid: u32,
-) -> Result<WindowKeyScope, ScopeEntryError> {
-    enter_scope_with(
-        &LiveKeyEnv,
-        LIVE_SCOPE_OPS,
-        pid,
-        target_wid,
-        FastPathEligibility::Eligible,
-    )
 }
 
 pub(crate) fn invalidate_key_belief(pid: pid_t) {
@@ -1585,6 +1979,7 @@ pub(crate) fn invalidate_key_belief(pid: pid_t) {
     }
 }
 
+#[cfg(test)]
 fn enter_scope_with(
     env: &dyn KeyEnv,
     ops: ScopeOps,
@@ -1592,18 +1987,49 @@ fn enter_scope_with(
     target_wid: u32,
     eligibility: FastPathEligibility,
 ) -> Result<WindowKeyScope, ScopeEntryError> {
+    enter_scope_with_checked(env, ops, pid, target_wid, eligibility)
+        .map_err(KeyScopeFailure::into_entry_error)
+}
+
+fn enter_scope_with_checked(
+    env: &dyn KeyEnv,
+    ops: ScopeOps,
+    pid: pid_t,
+    target_wid: u32,
+    eligibility: FastPathEligibility,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
     // The posting function uses the same OnceLock, so availability cannot
     // disappear between this check and a later post.
     if !env.post_spi_available() {
-        return Err(untouched(KEY_POST_SPI_UNAVAILABLE.to_owned()));
+        return Err(KeyScopeFailure::Entry(untouched(
+            KEY_POST_SPI_UNAVAILABLE.to_owned(),
+        )));
     }
     // A hand-back in this app can move its key window. Wait for it;
     // refuse (nothing sent) if it does not finish.
     if !await_key_restores_for_pid(Some(pid), std::time::Duration::from_secs(2)) {
-        return Err(untouched(format!(
+        return Err(KeyScopeFailure::Entry(untouched(format!(
             "window {target_wid}: the previous key hand-back in this app did not finish within \
              2 s, so no keys were sent"
-        )));
+        ))));
+    }
+    // Pre-spoof physical keydown collision guard: never spoof key-window state
+    // while the user is actively typing.
+    if let Err(refusal) = env.check_user_typing() {
+        return Err(KeyScopeFailure::UserTyping {
+            refusal,
+            entry: KeyEntry::default(),
+            hand_back: None,
+        });
+    }
+    // Background off-Space guard: refuse before posting key-window records or
+    // AXFocusedWindow writes to an off-Space window that would involuntarily
+    // front or switch Spaces.
+    if env.window_is_off_space(target_wid) {
+        return Err(KeyScopeFailure::OffSpaceWouldFront {
+            pid,
+            window_id: target_wid,
+        });
     }
     // The app being frontmost changes nothing here: it already owns key
     // focus, so a window that is key is used as it is and any other window
@@ -1751,7 +2177,7 @@ fn enter_scope_with(
                 }
             });
             let disclosure = scope_disclosure(noted, hand_back);
-            return Err(ScopeEntryError {
+            return Err(KeyScopeFailure::Entry(ScopeEntryError {
                 reason: if disclosure.is_empty() {
                     error
                 } else {
@@ -1759,9 +2185,29 @@ fn enter_scope_with(
                 },
                 entry: noted,
                 hand_back,
-            });
+            }));
         }
     };
+    // Mid-spoof re-check: if a physical keydown began while priming key focus,
+    // immediately restore the prior key window and refuse before posting keys.
+    if primed != KeyPrime::AlreadyKey {
+        if let Err(refusal) = env.check_user_typing() {
+            note_focus_change();
+            let noted = entry.get();
+            let hand_back =
+                match restore_target(target_wid, previous, &order_before, &env.window_order(pid)) {
+                    Some(prev) => {
+                        Some(spawn_hand_back(ops, pid, target_wid, primed, prev, None, None))
+                    }
+                    None => Some(HandBack::NoTarget),
+                };
+            return Err(KeyScopeFailure::UserTyping {
+                refusal,
+                entry: noted,
+                hand_back,
+            });
+        }
+    }
     let pending_belief = ticket
         .filter(|ticket| {
             matches!(eligibility, FastPathEligibility::Eligible)
@@ -3173,41 +3619,61 @@ pub fn with_foreground_assist(
     body: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let _turn = foreground_turn()?;
-    let set_front = match set_front_process_fn() {
-        Some(f) => f,
-        None => {
-            // SPIs unavailable — run body anyway without activation.
-            body()?;
-            return Ok(false);
-        }
-    };
+    with_foreground_assist_with(
+        crate::focus_arbiter::check_user_actively_typing,
+        || {
+            let set_front = set_front_process_fn()?;
+            let mut prev_psn = [0u8; 8];
+            let prev_ok = get_front_process_fn()
+                .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
+                .unwrap_or(false);
+            let mut target_psn = [0u8; 8];
+            if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
+                return None;
+            }
+            unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
+            // `set_front` moves WindowServer's front process but does not make the
+            // target's NSWindow key, and AppKit installs a first responder only for a
+            // key window. Without this the app is "frontmost" to WindowServer while
+            // remaining, from AppKit's point of view, unfocused — so the AXFocused
+            // write in the body has no responder chain to attach to.
+            make_exact_window_key(target_pid, target_wid);
+            await_window_focused(target_pid, target_wid);
+            Some((set_front, prev_ok, prev_psn))
+        },
+        |(set_front, prev_ok, prev_psn)| {
+            if prev_ok {
+                unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
+            }
+        },
+        body,
+    )
+}
 
-    let mut prev_psn = [0u8; 8];
-    let prev_ok = get_front_process_fn()
-        .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
-        .unwrap_or(false);
+fn with_foreground_assist_with<S>(
+    mut check_typing: impl FnMut() -> Result<(), crate::focus_arbiter::UserActivelyTyping>,
+    front: impl FnOnce() -> Option<S>,
+    restore: impl FnOnce(S),
+    body: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    // Pre-assist guard: refuse before altering frontmost/key-window state.
+    check_typing().map_err(anyhow::Error::new)?;
 
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
+    let Some(saved) = front() else {
+        // SPIs unavailable or target PSN unresolvable — run body without activation.
         body()?;
         return Ok(false);
-    }
+    };
 
-    unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
-    // `set_front` moves WindowServer's front process but does not make the
-    // target's NSWindow key, and AppKit installs a first responder only for a
-    // key window. Without this the app is "frontmost" to WindowServer while
-    // remaining, from AppKit's point of view, unfocused — so the AXFocused
-    // write in the body has no responder chain to attach to.
-    make_exact_window_key(target_pid, target_wid);
-    await_window_focused(target_pid, target_wid);
+    // Mid-assist re-check: if a human keydown began during fronting/settle,
+    // restore the prior front process immediately and refuse without posting.
+    if let Err(typing) = check_typing() {
+        restore(saved);
+        return Err(anyhow::Error::new(typing));
+    }
 
     let result = body();
-
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
-
+    restore(saved);
     result?;
     Ok(true)
 }
@@ -3428,6 +3894,380 @@ fn preserves_exact_existing_focus(
     previous_process_known
         && previous_psn == target_psn
         && focused_window_id.is_some_and(|focused| focused.is(target_window_id))
+}
+
+// ── Occluded web-compositor pre-click wake probe ──────────────────────────────
+
+/// Maximum wall-clock budget for a pre-click occluded web-compositor wake probe.
+pub const COMPOSITOR_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Pointer delivery route selected for a web-compositor window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebCompositorPointerRoute {
+    /// Background route that does not activate or raise the target window.
+    NoActivation,
+    /// Bounded foreground-assist route explicitly authorized by foreground delivery.
+    ForegroundAssist,
+}
+
+impl WebCompositorPointerRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoActivation => "no_activation",
+            Self::ForegroundAssist => "foreground_assist",
+        }
+    }
+}
+
+/// Reason a pre-click web-compositor wake probe was skipped or did not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositorWakeSkipReason {
+    NotWebCompositor,
+    NotOccluded,
+    OffSpace,
+    OccluderFillsScreen,
+    SpiUnavailable,
+}
+
+impl CompositorWakeSkipReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotWebCompositor => "not_web_compositor",
+            Self::NotOccluded => "not_occluded",
+            Self::OffSpace => "off_space",
+            Self::OccluderFillsScreen => "occluder_fills_screen",
+            Self::SpiUnavailable => "spi_unavailable",
+        }
+    }
+}
+
+/// Structured report from the bounded pre-click occluded web-compositor wake probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebCompositorWakeReport {
+    pub route: WebCompositorPointerRoute,
+    pub woke: bool,
+    pub skip_reason: Option<CompositorWakeSkipReason>,
+}
+
+impl WebCompositorWakeReport {
+    pub fn should_annotate(&self) -> bool {
+        self.woke
+            || matches!(
+                self.skip_reason,
+                Some(
+                    CompositorWakeSkipReason::OccluderFillsScreen
+                        | CompositorWakeSkipReason::OffSpace
+                        | CompositorWakeSkipReason::SpiUnavailable
+                )
+            )
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pointer_route": self.route.as_str(),
+            "woke": self.woke,
+            "skip_reason": self.skip_reason.map(CompositorWakeSkipReason::as_str),
+        })
+    }
+}
+
+/// Whether a macOS bundle identifier belongs to a web-compositor browser or
+/// embedded web-runtime shell whose background rendering pipeline may throttle
+/// frames while occluded.
+pub(crate) fn is_web_compositor_bundle(bundle_id: Option<&str>) -> bool {
+    let Some(id) = bundle_id else {
+        return false;
+    };
+    let lower = id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.google.chrome"
+            | "com.google.chrome.canary"
+            | "com.google.chrome.beta"
+            | "org.chromium.chromium"
+            | "com.apple.safari"
+            | "com.apple.safaritechnologypreview"
+            | "com.brave.browser"
+            | "com.microsoft.edgemac"
+            | "company.thebrowser.browser"
+            | "org.mozilla.firefox"
+            | "com.operasoftware.opera"
+            | "com.vivaldi.vivaldi"
+            | "com.microsoft.vscode"
+            | "com.tinyspeck.slackmacgap"
+            | "com.hnc.discord"
+            | "com.linear"
+            | "notion.id"
+            | "com.figma.desktop"
+            | "md.obsidian"
+            | "com.github.electron"
+    ) || lower.contains("chromium")
+        || lower.contains("electron")
+        || lower.contains("webkit")
+}
+
+#[cfg(not(test))]
+pub(crate) fn is_web_compositor_pid(pid: pid_t) -> bool {
+    crate::browser::electron_js::ElectronJs::is_electron(pid)
+        || is_web_compositor_bundle(crate::apps::bundle_id_for_pid(pid).as_deref())
+}
+
+/// Pure testable decision and bounded wake probe for occluded web-compositor windows.
+///
+/// Never mutates window geometry when occlusion cannot be bypassed safely (such as
+/// `occluder_fills_screen` or `off_space`).
+pub(crate) fn probe_occluded_web_compositor_with(
+    is_web_compositor: bool,
+    foreground: bool,
+    on_current_space: Option<bool>,
+    occlusion: crate::windows::WindowOcclusionReport,
+    wake_budget: std::time::Duration,
+    mut run_wake: impl FnMut(std::time::Duration) -> bool,
+) -> WebCompositorWakeReport {
+    let route = if foreground {
+        WebCompositorPointerRoute::ForegroundAssist
+    } else {
+        WebCompositorPointerRoute::NoActivation
+    };
+    if !is_web_compositor {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::NotWebCompositor),
+        };
+    }
+    if on_current_space == Some(false) {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::OffSpace),
+        };
+    }
+    if !occlusion.occluded {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::NotOccluded),
+        };
+    }
+    if occlusion.occluder_fills_screen {
+        return WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::OccluderFillsScreen),
+        };
+    }
+    if run_wake(wake_budget) {
+        WebCompositorWakeReport {
+            route,
+            woke: true,
+            skip_reason: None,
+        }
+    } else {
+        WebCompositorWakeReport {
+            route,
+            woke: false,
+            skip_reason: Some(CompositorWakeSkipReason::SpiUnavailable),
+        }
+    }
+}
+
+/// Run a bounded, geometry-preserving pre-click compositor wake probe for an
+/// occluded web-compositor window.
+///
+/// Under `#[cfg(test)]`, never invokes live WindowServer or CoreGraphics calls.
+pub(crate) fn probe_occluded_web_compositor(
+    pid: pid_t,
+    window_id: u32,
+    foreground: bool,
+) -> WebCompositorWakeReport {
+    #[cfg(test)]
+    {
+        let _ = (pid, window_id);
+        probe_occluded_web_compositor_with(
+            false,
+            foreground,
+            Some(true),
+            crate::windows::WindowOcclusionReport::default(),
+            COMPOSITOR_WAKE_BUDGET,
+            |_| false,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        let is_web = is_web_compositor_pid(pid);
+        if !is_web {
+            return probe_occluded_web_compositor_with(
+                false,
+                foreground,
+                None,
+                crate::windows::WindowOcclusionReport::default(),
+                COMPOSITOR_WAKE_BUDGET,
+                |_| false,
+            );
+        }
+        let on_space = crate::windows::window_on_current_space_by_id(window_id);
+        let occlusion = crate::windows::inspect_window_occlusion(window_id);
+        probe_occluded_web_compositor_with(
+            true,
+            foreground,
+            on_space,
+            occlusion,
+            COMPOSITOR_WAKE_BUDGET,
+            |budget| {
+                // Read-only compositor surface poke via SLSHWCaptureWindowList forces
+                // WindowServer to materialize the backing store without altering window
+                // geometry, ordering, or activation state.
+                let started = std::time::Instant::now();
+                let woke = hw_capture_window(window_id).is_some();
+                let _ = started.elapsed().min(budget);
+                woke
+            },
+        )
+    }
+}
+
+// ── Space-switch settle poller ────────────────────────────────────────────────
+
+/// Bounded wall-clock deadline for waiting on a Space switch to stabilize after
+/// an authorized foreground focus activation.
+pub const SPACE_SWITCH_SETTLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(750);
+
+/// Poll interval while waiting for a Space switch and target bounds to stabilize.
+pub const SPACE_SWITCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Number of consecutive matching samples required to declare Space & bounds stable.
+const SPACE_SWITCH_STABLE_SAMPLES: usize = 2;
+
+/// One snapshot of active Space membership and target bounds during Space-switch settle.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpaceSettleSample {
+    pub active_space_id: Option<u64>,
+    pub target_on_current_space: Option<bool>,
+    pub bounds: Option<crate::windows::WindowBounds>,
+}
+
+type QuantizedBounds = (i64, i64, i64, i64);
+type SpaceBoundsSignature = (Option<u64>, QuantizedBounds);
+
+fn quantized_bounds(bounds: &crate::windows::WindowBounds) -> Option<QuantizedBounds> {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < 2.0
+        || bounds.height < 2.0
+    {
+        return None;
+    }
+    Some((
+        bounds.x.round() as i64,
+        bounds.y.round() as i64,
+        bounds.width.round() as i64,
+        bounds.height.round() as i64,
+    ))
+}
+
+/// Pure testable Space-switch settle loop.
+///
+/// When `was_off_space` is `false`, returns `true` immediately without polling.
+/// Otherwise polls up to `deadline_budget` until active Space membership shows
+/// the target on the current Space (or active Space transitioned from
+/// `space_before`) AND target bounds remain identical across two consecutive
+/// samples.
+pub(crate) fn await_space_switch_settled_with(
+    space_before: Option<u64>,
+    was_off_space: bool,
+    deadline_budget: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut sample: impl FnMut() -> SpaceSettleSample,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    if !was_off_space {
+        return true;
+    }
+    let deadline = now() + deadline_budget;
+    let mut last_stable: Option<SpaceBoundsSignature> = None;
+    let mut stable_streak = 0usize;
+
+    loop {
+        let current = sample();
+        let space_ready = current.target_on_current_space == Some(true)
+            || (current.active_space_id.is_some()
+                && space_before.is_some()
+                && current.active_space_id != space_before);
+        let bounds_key = current.bounds.as_ref().and_then(quantized_bounds);
+
+        if space_ready {
+            if let Some(bounds_key) = bounds_key {
+                let signature = (current.active_space_id, bounds_key);
+                if last_stable == Some(signature) {
+                    stable_streak += 1;
+                } else {
+                    last_stable = Some(signature);
+                    stable_streak = 1;
+                }
+                if stable_streak >= SPACE_SWITCH_STABLE_SAMPLES {
+                    return true;
+                }
+            } else {
+                last_stable = None;
+                stable_streak = 0;
+            }
+        } else {
+            last_stable = None;
+            stable_streak = 0;
+        }
+
+        if now() >= deadline {
+            return false;
+        }
+        sleep(poll_interval);
+    }
+}
+
+/// Poll active Space ID + target bounds stability up to [`SPACE_SWITCH_SETTLE_TIMEOUT`]
+/// (`750 ms`) after an authorized foreground focus switches Spaces.
+///
+/// Under `#[cfg(test)]`, never invokes live WindowServer calls.
+pub(crate) fn await_space_switch_settled(
+    window_id: u32,
+    space_before: Option<u64>,
+    was_off_space: bool,
+) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (window_id, space_before);
+        !was_off_space
+    }
+    #[cfg(not(test))]
+    {
+        await_space_switch_settled_with(
+            space_before,
+            was_off_space,
+            SPACE_SWITCH_SETTLE_TIMEOUT,
+            SPACE_SWITCH_POLL_INTERVAL,
+            || {
+                let active_space_id = SpaceQuery::new().and_then(|query| {
+                    query
+                        .current_space_for_window(window_id)
+                        .or_else(|| query.current_space_id())
+                });
+                let target_on_current_space =
+                    crate::windows::window_on_current_space_by_id(window_id);
+                let bounds = crate::windows::window_bounds_by_id(window_id);
+                SpaceSettleSample {
+                    active_space_id,
+                    target_on_current_space,
+                    bounds,
+                }
+            },
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -4575,6 +5415,255 @@ mod wp2_scope_tests {
                 called: true
             }
         );
+    }
+
+    #[test]
+    fn foreground_assist_refuses_before_fronting_when_user_is_actively_typing() {
+        use std::cell::Cell;
+        let fronted = Cell::new(false);
+        let restored = Cell::new(false);
+        let body_ran = Cell::new(false);
+        let err = super::with_foreground_assist_with(
+            || {
+                Err(crate::focus_arbiter::UserActivelyTyping {
+                    idle_ms: 150,
+                    threshold_ms: 1_000,
+                    retry_after_ms: 850,
+                })
+            },
+            || {
+                fronted.set(true);
+                Some(())
+            },
+            |()| restored.set(true),
+            || {
+                body_ran.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("must refuse when user is actively typing");
+        assert!(!fronted.get(), "must not front window before refusal");
+        assert!(!restored.get(), "nothing to restore");
+        assert!(!body_ran.get(), "body must not dispatch");
+        let typing = err
+            .downcast_ref::<crate::focus_arbiter::UserActivelyTyping>()
+            .expect("UserActivelyTyping error");
+        assert_eq!(typing.retry_after_ms, 850);
+    }
+
+    #[test]
+    fn foreground_assist_restores_immediately_if_human_keydown_begins_mid_assist() {
+        use std::cell::Cell;
+        let checks = Cell::new(0usize);
+        let fronted = Cell::new(false);
+        let restored = Cell::new(false);
+        let body_ran = Cell::new(false);
+        let err = super::with_foreground_assist_with(
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                if n == 0 {
+                    Ok(())
+                } else {
+                    Err(crate::focus_arbiter::UserActivelyTyping {
+                        idle_ms: 40,
+                        threshold_ms: 1_000,
+                        retry_after_ms: 960,
+                    })
+                }
+            },
+            || {
+                fronted.set(true);
+                Some(())
+            },
+            |()| restored.set(true),
+            || {
+                body_ran.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("must refuse when keydown begins mid-assist");
+        assert!(fronted.get());
+        assert!(restored.get(), "prior front process must be restored immediately");
+        assert!(!body_ran.get(), "body must not dispatch after mid-assist collision");
+        let typing = err
+            .downcast_ref::<crate::focus_arbiter::UserActivelyTyping>()
+            .expect("UserActivelyTyping error");
+        assert_eq!(typing.retry_after_ms, 960);
+    }
+
+    #[test]
+    fn occluded_web_compositor_probe_distinguishes_routes_and_skip_reasons() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let wake_calls = Cell::new(0usize);
+
+        let partial = crate::windows::WindowOcclusionReport {
+            occluded: true,
+            occluder_fills_screen: false,
+            occluder_window_id: Some(77),
+            occluder_pid: Some(200),
+        };
+        let bg_woke = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(true),
+            partial,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert_eq!(bg_woke.route, super::WebCompositorPointerRoute::NoActivation);
+        assert!(bg_woke.woke);
+        assert_eq!(bg_woke.skip_reason, None);
+        assert_eq!(wake_calls.get(), 1);
+        assert_eq!(bg_woke.to_json()["pointer_route"], "no_activation");
+        assert_eq!(bg_woke.to_json()["woke"], true);
+
+        let fg_woke = super::probe_occluded_web_compositor_with(
+            true,
+            true,
+            Some(true),
+            partial,
+            Duration::from_millis(120),
+            |_| true,
+        );
+        assert_eq!(
+            fg_woke.route,
+            super::WebCompositorPointerRoute::ForegroundAssist
+        );
+        assert_eq!(fg_woke.to_json()["pointer_route"], "foreground_assist");
+
+        // Fullscreen occluder skips without calling wake (zero geometry mutation).
+        let full = crate::windows::WindowOcclusionReport {
+            occluded: true,
+            occluder_fills_screen: true,
+            occluder_window_id: Some(88),
+            occluder_pid: Some(300),
+        };
+        let skipped_full = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(true),
+            full,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert!(!skipped_full.woke);
+        assert_eq!(
+            skipped_full.skip_reason,
+            Some(super::CompositorWakeSkipReason::OccluderFillsScreen)
+        );
+        assert_eq!(skipped_full.to_json()["skip_reason"], "occluder_fills_screen");
+        assert_eq!(wake_calls.get(), 1, "must not wake when occluder fills screen");
+
+        // Off-Space target skips without calling wake.
+        let skipped_space = super::probe_occluded_web_compositor_with(
+            true,
+            false,
+            Some(false),
+            partial,
+            Duration::from_millis(120),
+            |_| {
+                wake_calls.set(wake_calls.get() + 1);
+                true
+            },
+        );
+        assert!(!skipped_space.woke);
+        assert_eq!(
+            skipped_space.skip_reason,
+            Some(super::CompositorWakeSkipReason::OffSpace)
+        );
+        assert_eq!(skipped_space.to_json()["skip_reason"], "off_space");
+        assert_eq!(wake_calls.get(), 1, "must not wake off-Space window");
+
+        assert!(super::is_web_compositor_bundle(Some("com.google.Chrome")));
+        assert!(super::is_web_compositor_bundle(Some("com.apple.Safari")));
+        assert!(super::is_web_compositor_bundle(Some("com.microsoft.VSCode")));
+        assert!(!super::is_web_compositor_bundle(Some("com.apple.finder")));
+        assert!(!super::is_web_compositor_bundle(None));
+    }
+
+    #[test]
+    fn space_switch_settle_waits_for_space_and_stable_bounds_within_deadline() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let stable_bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let shifting_bounds = crate::windows::WindowBounds {
+            x: 40.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let mut samples = vec![
+            // Still on old Space.
+            super::SpaceSettleSample {
+                active_space_id: Some(1),
+                target_on_current_space: Some(false),
+                bounds: Some(shifting_bounds.clone()),
+            },
+            // Transitioned Space, bounds still animating.
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(shifting_bounds),
+            },
+            // First stable bounds reading on target Space.
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(stable_bounds.clone()),
+            },
+            // Second matching reading -> settled!
+            super::SpaceSettleSample {
+                active_space_id: Some(2),
+                target_on_current_space: Some(true),
+                bounds: Some(stable_bounds),
+            },
+        ]
+        .into_iter();
+
+        let settled = super::await_space_switch_settled_with(
+            Some(1),
+            true,
+            Duration::from_millis(750),
+            Duration::from_millis(20),
+            || samples.next().unwrap(),
+            || start + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+        );
+        assert!(settled, "must settle after 2 consecutive matching samples");
+        assert!(elapsed_ms.get() < 750);
+
+        // Deadline exhaustion returns false cleanly.
+        let timeout_ms = Cell::new(0u64);
+        let timed_out = super::await_space_switch_settled_with(
+            Some(1),
+            true,
+            Duration::from_millis(100),
+            Duration::from_millis(30),
+            || super::SpaceSettleSample {
+                active_space_id: Some(1),
+                target_on_current_space: Some(false),
+                bounds: None,
+            },
+            || start + Duration::from_millis(timeout_ms.get()),
+            |d| timeout_ms.set(timeout_ms.get() + d.as_millis() as u64),
+        );
+        assert!(!timed_out, "must return false when Space never settles");
     }
 }
 

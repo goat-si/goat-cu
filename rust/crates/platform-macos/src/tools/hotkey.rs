@@ -380,7 +380,7 @@ impl Tool for HotkeyTool {
             };
             let (key, modifiers) = match crate::input::keyboard::resolve_key_press(&raw_key, &modifiers) {
                 Ok(resolved) => resolved,
-                Err(_) => (raw_key, modifiers),
+                Err(error) => return super::press_key::invalid_key(error),
             };
             {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
@@ -533,7 +533,7 @@ impl Tool for HotkeyTool {
         // Window-only native Command equivalents use the app's menu route
         // whether or not the app is frontmost. That route checks the held
         // target window and returns its own result without posting the chord.
-        let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
+        let mut key_scope: Option<crate::input::skylight::ScopedKeyLease> = None;
         if !fg {
             if let (Some(wid), Some(combo)) = (
                 window_id,
@@ -653,7 +653,7 @@ impl Tool for HotkeyTool {
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
                             Some(&lease),
-                            super::prior_from_key_scope(_menu_key_scope.as_ref()),
+                            super::prior_from_key_scope(_menu_key_scope.as_deref()),
                             false,
                         )
                         .await
@@ -857,7 +857,7 @@ impl Tool for HotkeyTool {
                     args.opt_str("_session_id"),
                     from_zoom,
                     _mutation_lease.as_ref(),
-                    super::prior_from_key_scope(key_scope.as_ref()),
+                    super::prior_from_key_scope(key_scope.as_deref()),
                     // A hotkey combo (e.g. Cmd+C on a selected cell) is
                     // not a printable insertion: no cell guard here.
                     false,
@@ -921,7 +921,7 @@ impl Tool for HotkeyTool {
                     if !fg && element_ptr.is_none() {
                         if let Some(wid) = window_id {
                             let cached = key_scope.as_ref().is_some_and(|scope| scope.used_belief());
-                            let sample = super::key_delivery_guard::final_window_sample(pid, wid, key_scope)?;
+                            let sample = super::final_window_sample_scoped(pid, wid, key_scope)?;
                             let pending = key_scope.as_ref().is_some_and(|scope| scope.has_pending_belief());
                             if super::press_key::should_check_belief_conflict(cached) {
                                 super::press_key::verify_final_key_sample_with(pid, wid, false, cached, sample, |sample| match sample {
@@ -936,7 +936,7 @@ impl Tool for HotkeyTool {
                             }
                         }
                     }
-                    match (fg, coordinate_focus, window_id, element_ptr) {
+                    let outcome = match (fg, coordinate_focus, window_id, element_ptr) {
                         // Chrome's native omnibox and Chromium/Electron inputs
                         // require a genuine foreground HID chord. Keep the exact
                         // target frontmost until both key events are consumed;
@@ -987,7 +987,14 @@ impl Tool for HotkeyTool {
                             super::key_delivery_guard::capture_post_focus(crate::input::key_hold::deliver(crate::input::key_hold::KeyRoute::Pid(pid), &key, &m, duration, &control), pid, window_id, false, &focus_sample_in)
                         }
                         _ => super::key_delivery_guard::capture_post_focus(crate::input::key_hold::deliver(crate::input::key_hold::KeyRoute::Pid(pid), &key, &m, duration, &control), pid, window_id, false, &focus_sample_in),
+                    };
+                    if !fg && outcome.is_ok() {
+                        if let Some(mut scope) = key_scope.take() {
+                            scope.note_key_post_at(std::time::Instant::now());
+                            let _ = scope.complete_ok();
+                        }
                     }
+                    outcome
                 })
                 .await
             },

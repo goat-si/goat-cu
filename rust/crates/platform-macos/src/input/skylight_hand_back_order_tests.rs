@@ -442,3 +442,94 @@ fn batch_hold_window_expiry_and_finish_never_spawn_duplicate_hand_back() {
     assert!(await_key_restores_for_pid(Some(-99_134), Duration::from_secs(2)));
     assert_eq!(DUP_HAND_BACKS.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn batch_key_lease_guard_keeps_same_target_steps_and_drains_on_target_change_cap_or_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let _serial = key_scope_tests_serial();
+    static LEASE_HAND_BACKS: AtomicUsize = AtomicUsize::new(0);
+    LEASE_HAND_BACKS.store(0, Ordering::SeqCst);
+
+    fn count_lease_hb(_pid: pid_t, _target: u32, _primed: KeyPrime, _previous: u32) -> HandBack {
+        LEASE_HAND_BACKS.fetch_add(1, Ordering::SeqCst);
+        HandBack::Restored
+    }
+
+    let env = FakeEnv::new(true, 1, false);
+    let ops = ScopeOps {
+        window_order: |_| vec![1, 2, 3],
+        hand_back: count_lease_hb,
+    };
+    let session = cua_driver_core::batch_tools::BatchKeyLeaseSession::new();
+
+    // 1. Consecutive same-(pid, window_id) steps keep lease parked (HandBack::KeptForBatch).
+    let mut scope1 = enter_scope_with(&env, ops, -99_135, 2, FastPathEligibility::Ineligible)
+        .expect("enter scope 1");
+    scope1.set_drain_probe(|_, _| KeyFocus {
+        window: Some(2),
+        element_window: Some(2),
+    });
+    let lease1 = ScopedKeyLease::new(-99_135, 2, scope1, None, Some(session.clone()), true);
+    assert_eq!(lease1.complete_ok(), HandBack::KeptForBatch);
+    assert_eq!(LEASE_HAND_BACKS.load(Ordering::SeqCst), 0);
+
+    // Next step on same (pid, wid) checks out the parked scope without re-priming.
+    let (scope2, guard2) = checkout_batch_key_scope(Some(&session), -99_135, 2)
+        .expect("must reuse parked scope for same (pid, wid)");
+    let lease2 = ScopedKeyLease::new(
+        -99_135,
+        2,
+        scope2,
+        Some(guard2),
+        Some(session.clone()),
+        true,
+    );
+    assert_eq!(lease2.complete_ok(), HandBack::KeptForBatch);
+    assert_eq!(LEASE_HAND_BACKS.load(Ordering::SeqCst), 0);
+
+    // 2. Target change immediately drains and restores the prior window lease.
+    assert!(
+        checkout_batch_key_scope(Some(&session), -99_135, 3).is_none(),
+        "different window_id must drain previous lease and miss"
+    );
+    assert!(await_key_restores_for_pid(Some(-99_135), Duration::from_secs(2)));
+    assert_eq!(LEASE_HAND_BACKS.load(Ordering::SeqCst), 1);
+
+    // 3. Step cap (16) forces drain on the 16th step.
+    let env_cap = FakeEnv::new(true, 1, false);
+    let mut scope_cap = enter_scope_with(&env_cap, ops, -99_136, 2, FastPathEligibility::Ineligible)
+        .expect("enter cap scope");
+    scope_cap.set_drain_probe(|_, _| KeyFocus {
+        window: Some(2),
+        element_window: Some(2),
+    });
+    let mut guard_cap = BatchKeyLeaseGuard::new(-99_136, 2, None);
+    for step in 1..=BATCH_KEY_LEASE_MAX_STEPS {
+        let now = std::time::Instant::now();
+        let outcome = guard_cap.return_scope_for_batch(scope_cap, now);
+        if step < BATCH_KEY_LEASE_MAX_STEPS {
+            assert_eq!(outcome, HandBack::KeptForBatch, "step {step} kept");
+            scope_cap = guard_cap.take_scope().expect("parked scope");
+        } else {
+            assert_ne!(outcome, HandBack::KeptForBatch, "step 16 must drain");
+            break;
+        }
+    }
+    assert!(await_key_restores_for_pid(Some(-99_136), Duration::from_secs(2)));
+    assert_eq!(LEASE_HAND_BACKS.load(Ordering::SeqCst), 2);
+
+    // 4. Error / Drop without complete_ok unconditionally drains and restores.
+    let env_err = FakeEnv::new(true, 1, false);
+    let mut scope_err = enter_scope_with(&env_err, ops, -99_137, 2, FastPathEligibility::Ineligible)
+        .expect("enter err scope");
+    scope_err.set_drain_probe(|_, _| KeyFocus {
+        window: Some(2),
+        element_window: Some(2),
+    });
+    let lease_err = ScopedKeyLease::new(-99_137, 2, scope_err, None, Some(session.clone()), true);
+    drop(lease_err);
+    assert!(await_key_restores_for_pid(Some(-99_137), Duration::from_secs(2)));
+    assert_eq!(LEASE_HAND_BACKS.load(Ordering::SeqCst), 3);
+}

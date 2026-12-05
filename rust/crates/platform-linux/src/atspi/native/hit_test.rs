@@ -267,7 +267,8 @@ pub fn point_ownership(
     let result: Result<PointOwnership> = bounded_for(
         INPUT_QUERY_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Some(app) = app_for_pid(conn, pid).await? else {
                 return Ok(PointOwnership::Unknown);
             };

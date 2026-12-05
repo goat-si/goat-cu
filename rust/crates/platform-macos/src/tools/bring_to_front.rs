@@ -364,12 +364,24 @@ pub(crate) fn reactivate_application(pid: i32) -> bool {
     unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) }
 }
 
+#[cfg(test)]
 fn exact_result(
     pid: i32,
     window_id: u32,
     path: &'static str,
     request_accepted: bool,
     observation: ExactWindowObservation,
+) -> ToolResult {
+    exact_result_with_space_settled(pid, window_id, path, request_accepted, observation, true)
+}
+
+fn exact_result_with_space_settled(
+    pid: i32,
+    window_id: u32,
+    path: &'static str,
+    request_accepted: bool,
+    observation: ExactWindowObservation,
+    space_settled: bool,
 ) -> ToolResult {
     let outcome = classify_exact_outcome(request_accepted, pid, window_id, observation);
     let activated = outcome == ExactOutcome::Activated;
@@ -391,6 +403,7 @@ fn exact_result(
         "pid": pid,
         "window_id": window_id,
         "activated": activated,
+        "space_settled": space_settled,
         "path": path,
         "request_accepted": request_accepted,
         "process_activated": process_activated,
@@ -401,6 +414,7 @@ fn exact_result(
             "frontmost_ordinary": exact_window_frontmost_ordinary,
             "target_visible_ordinary": observation.target_visible_ordinary,
             "unobstructed": unobstructed,
+            "space_settled": space_settled,
         },
         "observed": {
             "frontmost_pid": frontmost_pid,
@@ -558,6 +572,17 @@ impl BringToFrontTool {
                 }));
             }
 
+            let was_off_space = window.on_current_space == Some(false);
+            let space_before = if was_off_space {
+                crate::input::skylight::SpaceQuery::new().and_then(|query| {
+                    query
+                        .current_space_for_window(window_id)
+                        .or_else(|| query.current_space_id())
+                })
+            } else {
+                None
+            };
+
             // The persistent kCPSNoWindows request owns process activation
             // without broadly ordering every application window. The separate
             // kCPSUserGenerated sequence then makes only the requested window
@@ -595,12 +620,18 @@ impl BringToFrontTool {
                 || skylight_exact_accepted
                 || cocoa_accepted
                 || ax_window_requested;
-            return exact_result(
+            let space_settled = crate::input::skylight::await_space_switch_settled(
+                window_id,
+                space_before,
+                was_off_space,
+            );
+            return exact_result_with_space_settled(
                 pid,
                 window_id,
                 path,
                 request_accepted,
                 wait_for_exact_window(pid, window_id),
+                space_settled,
             );
         }
 
@@ -1205,5 +1236,21 @@ mod tests {
         assert_eq!(structured["status"], "activated");
         assert_eq!(structured["activated"], true);
         assert_eq!(structured["exact_window_effect"]["verified"], true);
+    }
+
+    #[test]
+    fn exact_result_reports_space_settled_status() {
+        let obs = observation(Some(9), Some(true), Some(7), Some(7), true);
+        let settled = exact_result_with_space_settled(42, 7, "skylight_ax", true, obs, true)
+            .structured_content
+            .expect("structured settled result");
+        assert_eq!(settled["space_settled"], true);
+        assert_eq!(settled["exact_window_effect"]["space_settled"], true);
+
+        let unsettled = exact_result_with_space_settled(42, 7, "skylight_ax", true, obs, false)
+            .structured_content
+            .expect("structured unsettled result");
+        assert_eq!(unsettled["space_settled"], false);
+        assert_eq!(unsettled["exact_window_effect"]["space_settled"], false);
     }
 }

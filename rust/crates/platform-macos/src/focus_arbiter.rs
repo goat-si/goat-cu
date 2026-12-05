@@ -233,6 +233,144 @@ impl UndoWatch {
 /// activation means the user may have caused it.
 const USER_SWITCH_WINDOW_S: f64 = 1.0;
 
+/// CoreGraphics `kCGEventKeyDown` numeric event type.
+pub const KEY_DOWN_EVENT_TYPE: u32 = 10;
+
+/// CoreGraphics `kCGEventSourceStateHIDSystemState`.
+const HID_SYSTEM_STATE: i32 = 1;
+
+/// Default physical keydown collision guard window in milliseconds.
+///
+/// Background foreground-assist and key-window-spoof dispatches refuse when
+/// a hardware keydown occurred more recently than this threshold so synthetic
+/// focus transitions never steal live user typing.
+pub const USER_TYPING_GUARD_DEFAULT_MS: u64 = 1_000;
+
+/// Structured refusal when a recent physical keydown indicates the user is
+/// actively typing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "refused: user is actively typing (last physical keydown {idle_ms} ms ago; retry after {retry_after_ms} ms)"
+)]
+pub struct UserActivelyTyping {
+    pub idle_ms: u64,
+    pub threshold_ms: u64,
+    pub retry_after_ms: u64,
+}
+
+impl UserActivelyTyping {
+    pub const CODE: &'static str = "user_actively_typing";
+
+    pub fn to_tool_result(&self) -> cua_driver_core::protocol::ToolResult {
+        cua_driver_core::protocol::ToolResult::error(self.to_string())
+            .with_structured(serde_json::json!({
+                "code": Self::CODE,
+                "effect": "refused",
+                "dispatched": false,
+                "idle_ms": self.idle_ms,
+                "threshold_ms": self.threshold_ms,
+                "retry_after_ms": self.retry_after_ms,
+            }))
+            .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED)
+    }
+}
+
+/// Convert a [`UserActivelyTyping`] error buried in an [`anyhow::Error`] chain
+/// into its canonical structured refusal.
+pub fn user_typing_tool_result(
+    error: &anyhow::Error,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    error
+        .downcast_ref::<UserActivelyTyping>()
+        .map(UserActivelyTyping::to_tool_result)
+}
+
+/// Pure physical-keydown collision decision.
+///
+/// Refuses whenever `seconds_since_keydown` is finite, non-negative, and
+/// strictly younger than `threshold_ms`, computing `retry_after_ms` as
+/// `max(1, threshold_ms - idle_ms)`.
+pub fn check_physical_keydown_collision_with(
+    seconds_since_keydown: Option<f64>,
+    threshold_ms: u64,
+) -> Result<(), UserActivelyTyping> {
+    if threshold_ms == 0 {
+        return Ok(());
+    }
+    let Some(secs) = seconds_since_keydown else {
+        return Ok(());
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return Ok(());
+    }
+    let idle_ms = (secs * 1_000.0).floor() as u64;
+    if idle_ms < threshold_ms {
+        return Err(UserActivelyTyping {
+            idle_ms,
+            threshold_ms,
+            retry_after_ms: threshold_ms.saturating_sub(idle_ms).max(1),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type KeydownSecondsProbe = Box<dyn FnMut() -> Option<f64>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_KEYDOWN_SECONDS: std::cell::RefCell<Option<KeydownSecondsProbe>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Install a thread-local physical-keydown clock probe for tests without
+/// calling CoreGraphics.
+#[cfg(test)]
+pub(crate) fn with_test_keydown_probe<R>(
+    probe: impl FnMut() -> Option<f64> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<KeydownSecondsProbe>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_KEYDOWN_SECONDS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = TEST_KEYDOWN_SECONDS.with(|slot| slot.borrow_mut().replace(Box::new(probe)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Seconds elapsed since the last physical hardware keydown (`kCGEventKeyDown`).
+///
+/// Under `#[cfg(test)]`, never invokes CoreGraphics so live-call probes stay at
+/// zero OS calls; tests inject a deterministic probe via [`with_test_keydown_probe`].
+pub fn physical_keydown_seconds_ago() -> Option<f64> {
+    #[cfg(test)]
+    {
+        TEST_KEYDOWN_SECONDS.with(|slot| slot.borrow_mut().as_mut().and_then(|probe| probe()))
+    }
+    #[cfg(not(test))]
+    {
+        let since = unsafe {
+            CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, KEY_DOWN_EVENT_TYPE)
+        };
+        (since.is_finite() && since >= 0.0).then_some(since)
+    }
+}
+
+/// Refuse if a physical hardware keydown occurred within `threshold_ms`.
+pub fn check_physical_keydown_collision(threshold_ms: u64) -> Result<(), UserActivelyTyping> {
+    check_physical_keydown_collision_with(physical_keydown_seconds_ago(), threshold_ms)
+}
+
+/// Refuse if a physical hardware keydown occurred within [`USER_TYPING_GUARD_DEFAULT_MS`].
+pub fn check_user_actively_typing() -> Result<(), UserActivelyTyping> {
+    check_physical_keydown_collision(USER_TYPING_GUARD_DEFAULT_MS)
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
@@ -241,7 +379,6 @@ extern "C" {
 /// Whether the user pressed a mouse button or a modifier key on the real
 /// hardware just now. Events the driver posts to a pid do not count.
 fn user_switched_recently() -> bool {
-    const HID_SYSTEM_STATE: i32 = 1;
     const LEFT_MOUSE_DOWN: u32 = 1;
     const RIGHT_MOUSE_DOWN: u32 = 3;
     const FLAGS_CHANGED: u32 = 12;
@@ -312,5 +449,51 @@ mod tests {
         let loop_after = watch.clone();
         assert_eq!(watch.decide_with(|| armed, || true), Decision::Leave);
         assert_eq!(loop_after.decide_with(|| armed, || false), Decision::Leave);
+    }
+
+    #[test]
+    fn physical_keydown_collision_guard_refuses_within_threshold_with_retry_after() {
+        let err = check_physical_keydown_collision_with(Some(0.25), USER_TYPING_GUARD_DEFAULT_MS)
+            .expect_err("recent physical keydown must refuse");
+        assert_eq!(err.idle_ms, 250);
+        assert_eq!(err.threshold_ms, 1_000);
+        assert_eq!(err.retry_after_ms, 750);
+
+        let result = err.to_tool_result();
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "user_actively_typing");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["retry_after_ms"], 750);
+
+        // Exact edge: 999.9ms -> idle_ms = 999 -> retry_after_ms = max(1, 1) = 1.
+        let edge = check_physical_keydown_collision_with(Some(0.9999), 1_000)
+            .expect_err("999ms is inside 1000ms window");
+        assert_eq!(edge.idle_ms, 999);
+        assert_eq!(edge.retry_after_ms, 1);
+
+        // At/past threshold, unreadable, negative, or non-finite -> allowed.
+        assert!(check_physical_keydown_collision_with(Some(1.0), 1_000).is_ok());
+        assert!(check_physical_keydown_collision_with(Some(5.0), 1_000).is_ok());
+        assert!(check_physical_keydown_collision_with(None, 1_000).is_ok());
+        assert!(check_physical_keydown_collision_with(Some(f64::NAN), 1_000).is_ok());
+        assert!(check_physical_keydown_collision_with(Some(-0.5), 1_000).is_ok());
+        assert!(check_physical_keydown_collision_with(Some(0.0), 0).is_ok());
+    }
+
+    #[test]
+    fn test_keydown_probe_seam_drives_guard_without_live_os_calls() {
+        // Default test state has no live OS call and returns Ok.
+        assert!(check_user_actively_typing().is_ok());
+
+        let mut readings = vec![Some(0.1), Some(2.5)].into_iter();
+        with_test_keydown_probe(move || readings.next().flatten(), || {
+            let err = check_user_actively_typing().expect_err("first reading is 100ms");
+            assert_eq!(err.idle_ms, 100);
+            assert_eq!(err.retry_after_ms, 900);
+            assert!(check_user_actively_typing().is_ok());
+        });
+        assert!(check_user_actively_typing().is_ok());
     }
 }

@@ -9434,17 +9434,21 @@ class _UniffiFfiConverterTypeStatePredicate(_UniffiConverterRustBuffer):
 
 @dataclass
 class TypeTextInput:
-    def __init__(self, *, text:str, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str]):
+    def __init__(self, *, text:str, target:typing.Optional[ActionTarget], scope:typing.Optional[DesktopScope], session:typing.Optional[str], type_budget_ms:typing.Optional[int] = _DEFAULT):
         self.text = text
         self.target = target
         self.scope = scope
         self.session = session
+        if type_budget_ms is _DEFAULT:
+            self.type_budget_ms = None
+        else:
+            self.type_budget_ms = type_budget_ms
 
 
 
 
     def __str__(self):
-        return "TypeTextInput(text={}, target={}, scope={}, session={})".format(self.text, self.target, self.scope, self.session)
+        return "TypeTextInput(text={}, target={}, scope={}, session={}, type_budget_ms={})".format(self.text, self.target, self.scope, self.session, self.type_budget_ms)
     def __eq__(self, other):
         if self.text != other.text:
             return False
@@ -9453,6 +9457,8 @@ class TypeTextInput:
         if self.scope != other.scope:
             return False
         if self.session != other.session:
+            return False
+        if self.type_budget_ms != other.type_budget_ms:
             return False
         return True
 
@@ -9464,6 +9470,7 @@ class _UniffiFfiConverterTypeTypeTextInput(_UniffiConverterRustBuffer):
             target=_UniffiFfiConverterOptionalTypeActionTarget.read(buf),
             scope=_UniffiFfiConverterOptionalTypeDesktopScope.read(buf),
             session=_UniffiFfiConverterOptionalString.read(buf),
+            type_budget_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
         )
 
     @staticmethod
@@ -9472,6 +9479,7 @@ class _UniffiFfiConverterTypeTypeTextInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionTarget.check_lower(value.target)
         _UniffiFfiConverterOptionalTypeDesktopScope.check_lower(value.scope)
         _UniffiFfiConverterOptionalString.check_lower(value.session)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.type_budget_ms)
 
     @staticmethod
     def write(value, buf):
@@ -9479,6 +9487,7 @@ class _UniffiFfiConverterTypeTypeTextInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
         _UniffiFfiConverterOptionalTypeDesktopScope.write(value.scope, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.type_budget_ms, buf)
 
 class _UniffiFfiConverterSequenceTypeStatePredicate(_UniffiConverterRustBuffer):
     @classmethod

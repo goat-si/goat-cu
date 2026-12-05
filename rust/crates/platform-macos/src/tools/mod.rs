@@ -1076,16 +1076,53 @@ mod hand_back_order_outer_tests {
         assert_eq!(structured["dispatched"], false);
         assert!(key_post_preflight(|| true).is_ok());
     }
+
+    #[test]
+    fn system_drag_session_guard_refuses_synthetic_pointer_dispatch() {
+        assert!(super::refuse_if_system_drag_session("click").is_ok());
+        crate::windows::with_test_system_drag_session(true, || {
+            let err = super::refuse_if_system_drag_session("click")
+                .expect_err("active OS drag must refuse click");
+            let structured = err.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], "system_drag_session");
+            assert_eq!(structured["dispatched"], false);
+            assert_eq!(structured["effect"], "refused");
+        });
+        assert!(super::refuse_if_system_drag_session("drag").is_ok());
+    }
+
+    #[test]
+    fn background_off_space_guard_refuses_only_background_off_space() {
+        assert!(super::check_background_off_space(false, Some(true), 42, 7, "click").is_ok());
+        assert!(super::check_background_off_space(false, None, 42, 7, "click").is_ok());
+        assert!(super::check_background_off_space(true, Some(false), 42, 7, "click").is_ok());
+
+        let err = super::check_background_off_space(false, Some(false), 42, 7, "click")
+            .expect_err("background off-Space must refuse");
+        let structured = err.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "off_space_would_front_refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["pid"], 42);
+        assert_eq!(structured["window_id"], 7);
+    }
 }
 
 /// [`key_scope`] for an async tool: runs the blocking prime off the runtime and
 /// turns an unconfirmed key window into the structured `window_not_key`
 /// refusal. Foreground requests and pid-only calls hold no scope.
+///
+/// Inside `run_steps`, consecutive same-`(pid, window_id)` background key steps
+/// reuse an active [`crate::input::skylight::BatchKeyLeaseGuard`] within the
+/// 2,000 ms / 16-step cap; calling [`ScopedKeyLease::complete_ok`] keeps the
+/// lease parked across intermediate steps, while any error, abort, timeout,
+/// target change, non-key step, or `Drop` unconditionally drains and restores
+/// the prior key window.
 pub(crate) async fn acquire_key_scope(
     pid: i32,
     window_id: Option<u32>,
     foreground: bool,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::ScopedKeyLease>, cua_driver_core::protocol::ToolResult> {
     acquire_key_scope_with_eligibility(pid, window_id, foreground, false).await
 }
 
@@ -1094,17 +1131,45 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
     window_id: Option<u32>,
     foreground: bool,
     eligible: bool,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::ScopedKeyLease>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
     key_post_preflight(crate::input::skylight::is_available)?;
+    let batch_session = cua_driver_core::batch_tools::current_batch_key_lease();
+    let keep_for_next_step =
+        cua_driver_core::step_pacing::current() == cua_driver_core::step_pacing::StepPacing::Batched;
     // The latency trace's key_belief/scope fields are recorded inside the
     // scope entry, so the blocking prime must carry the trace with it.
     match crate::goat::action_latency::spawn_blocking(move || {
         let _span =
             crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
-        key_scope_or_refusal_with_eligibility(pid, wid, eligible)
+        if let Some((scope, guard)) = crate::input::skylight::checkout_batch_key_scope(
+            batch_session.as_ref(),
+            pid as libc::pid_t,
+            wid,
+        ) {
+            return Ok(Some(crate::input::skylight::ScopedKeyLease::new(
+                pid as libc::pid_t,
+                wid,
+                scope,
+                Some(guard),
+                batch_session,
+                keep_for_next_step,
+            )));
+        }
+        key_scope_or_refusal_with_eligibility(pid, wid, eligible).map(|opt| {
+            opt.map(|scope| {
+                crate::input::skylight::ScopedKeyLease::new(
+                    pid as libc::pid_t,
+                    wid,
+                    scope,
+                    None,
+                    batch_session,
+                    keep_for_next_step,
+                )
+            })
+        })
     })
     .await
     {
@@ -1112,6 +1177,24 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
         ))),
+    }
+}
+
+/// Wrapper around [`key_delivery_guard::final_window_sample`] for tools that
+/// hold an optional [`crate::input::skylight::ScopedKeyLease`].
+pub(crate) fn final_window_sample_scoped(
+    pid: i32,
+    wid: u32,
+    scope: &mut Option<crate::input::skylight::ScopedKeyLease>,
+) -> anyhow::Result<Option<u32>> {
+    match scope.as_mut() {
+        Some(lease) => key_delivery_guard::final_window_sample(pid, wid, lease.scope_slot_mut()),
+        None => {
+            let mut slot = None;
+            let sample = key_delivery_guard::final_window_sample(pid, wid, &mut slot)?;
+            *scope = slot.map(crate::input::skylight::ScopedKeyLease::from_plain);
+            Ok(sample)
+        }
     }
 }
 
@@ -1124,29 +1207,160 @@ pub(crate) fn key_scope_or_refusal(
     key_scope_or_refusal_with_eligibility(pid, wid, false)
 }
 
+/// Refusal code when macOS Secure Event Input (`IsSecureEventInputEnabled()`)
+/// is active and an action would front a window or enter a system drag session.
+pub(crate) const SECURE_INPUT_ACTIVE: &str = "secure_input_active";
+
+/// Refusal code when an OS drag session is active and a synthetic pointer
+/// click or drag is requested.
+pub(crate) const SYSTEM_DRAG_SESSION: &str = "system_drag_session";
+
+/// Refusal code when a background action targets an off-Space window and would
+/// involuntarily front or switch macOS Spaces.
+pub(crate) const OFF_SPACE_WOULD_FRONT_REFUSED: &str = "off_space_would_front_refused";
+
+/// Refuse before fronting a target or entering a system drag session when
+/// macOS Secure Event Input is active.
+pub(crate) fn refuse_if_secure_input_active(action: &str) -> Result<(), ToolResult> {
+    if crate::input::keyboard::secure_event_input_active() {
+        return Err(
+            ToolResult::error(format!(
+                "{action} refused: macOS Secure Event Input is active (password or protected \
+                 input session in progress); nothing was dispatched."
+            ))
+            .with_structured(serde_json::json!({
+                "code": SECURE_INPUT_ACTIVE,
+                "effect": "refused",
+                "dispatched": false,
+                "action": action,
+            }))
+            .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse synthetic pointer clicks/drags while a macOS OS drag session is active.
+pub(crate) fn refuse_if_system_drag_session(action: &str) -> Result<(), ToolResult> {
+    if crate::windows::system_drag_session_active() {
+        return Err(
+            ToolResult::error(format!(
+                "{action} refused: a system drag-and-drop session is currently active; \
+                 synthetic pointer input was not dispatched."
+            ))
+            .with_structured(serde_json::json!({
+                "code": SYSTEM_DRAG_SESSION,
+                "effect": "refused",
+                "dispatched": false,
+                "action": action,
+            }))
+            .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
+        );
+    }
+    Ok(())
+}
+
+/// Pure background off-Space guard: refuses when `!foreground` and the window is
+/// proven to sit on another Space (`on_current_space == Some(false)`).
+pub(crate) fn check_background_off_space(
+    foreground: bool,
+    on_current_space: Option<bool>,
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> Result<(), ToolResult> {
+    if !foreground && on_current_space == Some(false) {
+        return Err(off_space_would_front_refusal(pid, window_id, action));
+    }
+    Ok(())
+}
+
+/// Live background off-Space guard for window-addressed pointer/drag actions.
+/// Under `#[cfg(test)]`, skips live WindowServer queries (tests exercise
+/// [`check_background_off_space`] directly).
+pub(crate) fn refuse_if_background_off_space(
+    foreground: bool,
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> Result<(), ToolResult> {
+    if foreground {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let _ = (pid, window_id, action);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let on_space = crate::windows::window_on_current_space_by_id(window_id);
+        check_background_off_space(false, on_space, pid, window_id, action)
+    }
+}
+
+/// Structured refusal when a background action would involuntarily front or
+/// switch Spaces for an off-Space target window.
+pub(crate) fn off_space_would_front_refusal(
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> ToolResult {
+    ToolResult::error(format!(
+        "{action} refused: window {window_id} of pid {pid} is on another Space; background \
+         delivery cannot run without involuntarily fronting or switching Spaces. Switch to that \
+         Space or pass delivery_mode:\"foreground\" if the user allows it."
+    ))
+    .with_structured(serde_json::json!({
+        "code": OFF_SPACE_WOULD_FRONT_REFUSED,
+        "effect": "refused",
+        "dispatched": false,
+        "pid": pid,
+        "window_id": window_id,
+        "action": action,
+    }))
+    .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED)
+}
+
 fn key_scope_or_refusal_with_eligibility(
     pid: i32,
     wid: u32,
     eligible: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    let result = if eligible && crate::input::skylight::is_focus_without_raise_available() {
-        crate::input::skylight::enter_untargeted_key_scope(pid, wid)
-            .map(Some)
-            .map_err(|error| error.reason)
+    use crate::input::skylight::{
+        enter_exact_window_key_checked, enter_untargeted_key_scope_checked, KeyScopeFailure,
+    };
+    if !crate::input::skylight::is_available() {
+        return Err(pre_dispatch_refusal(
+            WINDOW_NOT_KEY,
+            crate::input::skylight::KEY_POST_SPI_UNAVAILABLE.to_owned(),
+        ));
+    }
+    if !crate::input::skylight::is_focus_without_raise_available() {
+        return Ok(None);
+    }
+    let result = if eligible {
+        enter_untargeted_key_scope_checked(pid, wid)
     } else {
-        key_scope(pid, Some(wid))
+        enter_exact_window_key_checked(pid, wid)
     };
     match result {
-        Ok(scope) => Ok(scope),
-        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
+        Ok(scope) => Ok(Some(scope)),
+        Err(KeyScopeFailure::UserTyping { refusal, .. }) => Err(refusal.to_tool_result()),
+        Err(KeyScopeFailure::OffSpaceWouldFront { pid, window_id }) => {
+            Err(off_space_would_front_refusal(pid, window_id, "key_scope"))
+        }
+        Err(KeyScopeFailure::Entry(_))
+            if crate::input::skylight::windowserver_connection_invalid() =>
+        {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Err(reason) => Err(background_refusal_result(
+        Err(KeyScopeFailure::Entry(error)) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
                 code: WINDOW_NOT_KEY,
-                reason,
+                reason: error.reason,
                 advice: Some("foreground"),
             },
         )),

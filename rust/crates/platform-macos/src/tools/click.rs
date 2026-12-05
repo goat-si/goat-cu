@@ -1892,6 +1892,17 @@ impl ClickTool {
             };
             let sx_shot = input.x;
             let sy_shot = input.y;
+            if !sx_shot.is_finite() || !sy_shot.is_finite() {
+                return super::invalid_arguments(
+                    "click coordinates x and y must be finite numbers.",
+                );
+            }
+            if let Err(refusal) = super::refuse_if_secure_input_active("click") {
+                return refusal;
+            }
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
+                return refusal;
+            }
             // ── Desktop-screenshot pixels → logical screen points ──────────────
             // The vision invariant: the pixel an agent reads off the screenshot it
             // was handed is the pixel that gets clicked. `get_desktop_state`
@@ -2035,6 +2046,9 @@ impl ClickTool {
         let y = args
             .opt_f64("y")
             .or_else(|| args.opt_i64("y").map(|i| i as f64));
+        if x.is_some_and(|v| !v.is_finite()) || y.is_some_and(|v| !v.is_finite()) {
+            return super::invalid_arguments("click coordinates x and y must be finite numbers.");
+        }
         let action = args.str_or("action", "press");
         if let Err(error) = validate_click_action(&action, element_guard.is_some()) {
             return super::invalid_arguments(format!("click: {error}"));
@@ -2084,6 +2098,17 @@ impl ClickTool {
                 }
             };
             if let Err(refusal) = crate::save_panel::guard_target_action(pid, window_id, action) {
+                return refusal;
+            }
+        }
+
+        // Pre-fronting Secure Event Input gate: refuse before any foreground
+        // click path that may activate or front its target window.
+        if delivery_mode.is_foreground() {
+            if let Err(refusal) = super::refuse_if_secure_input_active("click") {
+                return refusal;
+            }
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
                 return refusal;
             }
         }
@@ -3648,6 +3673,19 @@ impl ClickTool {
                     Err(refusal) => return refusal,
                 };
             let activation_policy = pixel_activation_policy(&button_str, fg, window_id.is_some());
+            if let Err(refusal) = super::refuse_if_system_drag_session("click") {
+                return refusal;
+            }
+            if let Some(wid) = window_id {
+                if let Err(refusal) =
+                    super::refuse_if_background_off_space(fg, pid, wid, "click")
+                {
+                    return refusal;
+                }
+            }
+            let compositor_wake = window_id.map(|wid| {
+                crate::input::skylight::probe_occluded_web_compositor(pid as libc::pid_t, wid, fg)
+            });
             let target_stamp = crate::ax::enablement::process_start_stamp(pid);
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -4016,6 +4054,9 @@ impl ClickTool {
                     ));
                     if let Some(evidence) = evidence {
                         structured["evidence"] = serde_json::json!([evidence.structured()]);
+                    }
+                    if let Some(wake) = compositor_wake.filter(|w| w.should_annotate()) {
+                        structured["compositor_wake"] = wake.to_json();
                     }
                     result.with_structured(structured).with_action_record(
                         pixel_click_action_record(
@@ -7380,6 +7421,9 @@ fn unconfirmed_selection_click(
 /// and came back with an error does not arrive here: it is an unverifiable
 /// click (`unresolved_perform_error`) unless a read-back confirms it.
 fn element_click_failure(error: &anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::focus_arbiter::user_typing_tool_result(error) {
+        return refusal;
+    }
     if let Some(failure) = error.downcast_ref::<ClickWriteFailure>() {
         if failure.disposition == cua_driver_contract::ErrorDisposition::NOT_DELIVERED {
             return super::pre_dispatch_refusal(
