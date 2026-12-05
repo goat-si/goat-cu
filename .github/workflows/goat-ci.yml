@@ -148,8 +148,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, target: x86_64-unknown-linux-gnu, runner: ubuntu-latest }
-          - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            python_sha256: ed82eead6b80ced86c75b6c7ecaa204e2dc4cb5b780eea0475f68414595afe55
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            python_sha256: e1ce94941e27f99e4cdbabdfe5e82d05a35b76afbae977b8531d4afcd35b2566
     # GOAT's Linux floor is glibc 2.28 (goat-si/goat scripts/release/verify-abi-floor.ts): linking
     # against Debian 10's glibc 2.28 keeps the binary running on Debian 10+, Ubuntu 18.10+ and RHEL 8+.
     # The "Check the glibc floor" step below fails the build if anything needs a newer symbol.
@@ -242,6 +248,22 @@ jobs:
       - name: Build
         working-directory: rust
         run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input --target ${{ matrix.target }}
+      # Debian 10's python3 is 3.7; the GOAT test scripts below need 3.9+ (os.pidfd_open). A pinned
+      # python-build-standalone CPython (built for glibc 2.17) runs them; it is not part of the release.
+      - name: Install pinned Python for the GOAT test scripts
+        env:
+          PYTHON_RELEASE: "20261201"
+          PYTHON_VERSION: "3.12.16"
+          PYTHON_TRIPLE: ${{ matrix.target }}
+          PYTHON_SHA256: ${{ matrix.python_sha256 }}
+        run: |
+          asset="cpython-$PYTHON_VERSION+$PYTHON_RELEASE-$PYTHON_TRIPLE-install_only.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$asset" "https://github.com/astral-sh/python-build-standalone/releases/download/$PYTHON_RELEASE/cpython-$PYTHON_VERSION%2B$PYTHON_RELEASE-$PYTHON_TRIPLE-install_only.tar.gz"
+          echo "$PYTHON_SHA256  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/goat-python"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/goat-python"
+          echo "$RUNNER_TEMP/goat-python/python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/goat-python/python/bin/python3" --version
       - name: Headless embedded process lifetime
         run: |
           python3 goat/lifetime/test_parent_death.py "rust/target/${{ matrix.target }}/release/cua-driver"
