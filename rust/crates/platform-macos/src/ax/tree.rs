@@ -2060,6 +2060,79 @@ pub fn compact_walk_nodes(nodes: &mut Vec<AXNode>) -> super::prune::PruneStats {
     super::prune::prune_compact_nodes(nodes)
 }
 
+/// Apply compact pruning in place on `tree` and re-render `tree_markdown`,
+/// preserving all indexed elements and completeness / truncation metadata
+/// (`tree.walk`, `observation_incomplete_reasons`, `truncated`, `nodes_skipped`).
+pub fn apply_compact_tree(
+    tree: &mut TreeWalkResult,
+    query: Option<&str>,
+) -> super::prune::PruneStats {
+    let stats = compact_walk_nodes(&mut tree.nodes);
+    let lines: Vec<(usize, String)> = tree
+        .nodes
+        .iter()
+        .map(|node| (node.depth, format_node_line(node)))
+        .collect();
+    let line_nodes: Vec<Option<usize>> = (0..tree.nodes.len()).map(Some).collect();
+    let mut tree_markdown = if let Some(q) = query {
+        filter_tree_with_original_text(&lines, &line_nodes, &tree.nodes, q)
+    } else {
+        render_lines(&lines)
+    };
+    if let Some(note) = tree.walk.note() {
+        tree_markdown.push('\n');
+        tree_markdown.push_str(&note);
+    }
+    tree.tree_markdown = tree_markdown;
+    stats
+}
+
+/// True when the walked nodes contain an `AXWebArea` with zero descendants,
+/// indicating a Chromium/Electron web tree that has not materialized yet.
+pub fn has_empty_web_area(nodes: &[AXNode]) -> bool {
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.role == "AXWebArea" {
+            let has_child = nodes
+                .get(idx + 1)
+                .is_some_and(|next| next.depth > node.depth);
+            if !has_child {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Run one bounded [`super::enablement::wake_chromium_web_content`] attempt for
+/// `window_id` belonging to `pid`. Returns `true` when a wake/flush was sent.
+pub fn wake_window_chromium_web_content(pid: i32, window_id: u32) -> bool {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let windows = super::bindings::copy_ax_windows(app);
+        let mut target: Option<AXUIElementRef> = None;
+        for win in windows {
+            if target.is_none() && super::bindings::ax_get_window_id(win) == Some(window_id) {
+                target = Some(win);
+            } else {
+                CFRelease(win as CFTypeRef);
+            }
+        }
+        let woke = match target {
+            Some(win) => {
+                let res = super::enablement::wake_chromium_web_content(pid, app, win);
+                CFRelease(win as CFTypeRef);
+                res
+            }
+            None => false,
+        };
+        CFRelease(app as CFTypeRef);
+        woke
+    }
+}
+
 /// Compute an O(N log N) LIS structural diff (`ax::diff`) between two
 /// [`TreeWalkResult`] snapshots, returning `None` when changes exceed `budget`.
 pub fn diff_walk_results(

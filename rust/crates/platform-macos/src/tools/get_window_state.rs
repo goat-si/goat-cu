@@ -182,6 +182,20 @@ fn def() -> &'static ToolDef {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Per-call override for the returned screenshot's long edge in pixels. An explicit value wins over the session/global setting; 0 returns native resolution. Omit to preserve configured behavior."
+                },
+                "diff_from_snapshot_id": {
+                    "type": "string",
+                    "description": "Optional earlier snapshot_id for stateful structural tree diffing over post-redaction lines. Returns additive diff and diff_base_snapshot_id when eligible, or falls back to the full tree with diff_fallback_reason."
+                },
+                "compact_tree": {
+                    "type": "boolean",
+                    "description": "Default false. When true, applies deterministic compact AX pruning to drop decorative leaves and empty layout wrappers while preserving indexed elements and completeness metadata."
+                },
+                "settle_before_read_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500,
+                    "description": "Optional bounded AXObserver quiet-window settle duration in milliseconds before walking the accessibility tree (capped at 500 ms). Default 0."
                 }
             },
             "additionalProperties": false
@@ -525,6 +539,54 @@ impl Tool for GetWindowStateTool {
             Err(refusal) => return refusal,
         };
         let query = args.opt_str("query");
+        let root_element_token = args.opt_str("root_element_token");
+        let diff_from_snapshot_id = match args.get("diff_from_snapshot_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            Some(_) => {
+                let detail = "diff_from_snapshot_id must be a string";
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    serde_json::json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
+        let compact_tree = match args.get("compact_tree") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => {
+                let detail = "compact_tree must be a boolean";
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    serde_json::json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
+        let settle_before_read_ms =
+            match parse_settle_before_read_ms(args.get("settle_before_read_ms")) {
+                Ok(ms) => ms,
+                Err(detail) => {
+                    return ToolResult::error(format!("get_window_state: {detail}"))
+                        .with_structured(serde_json::json!({
+                            "code": "invalid_arguments",
+                            "tool": "get_window_state",
+                            "detail": detail,
+                        }));
+                }
+            };
         let screenshot_out_file = args.opt_str("screenshot_out_file").map(|s| {
             // Expand ~ prefix.
             if let Some(relative) = s.strip_prefix("~/") {
@@ -688,6 +750,14 @@ impl Tool for GetWindowStateTool {
                 let shared_deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 let target_key = (pid, u64::from(window_id));
+                let chromium_target = chromium_browser_window(pid) || crate::apps::bundles_electron(pid);
+                if settle_before_read_ms > 0 {
+                    let _ = crate::ax::settle::settle_target_ax(
+                        pid,
+                        settle_before_read_ms,
+                        chromium_target,
+                    );
+                }
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
                 if !HUNG_TARGET_BREAKER.preflight(target_key, &mut budget) {
@@ -722,6 +792,34 @@ impl Tool for GetWindowStateTool {
                         })
                     })
                 });
+                if should_retry_chromium_web_wake(&tree, chromium_target)
+                    && crate::ax::tree::wake_window_chromium_web_content(pid, window_id)
+                {
+                    let remaining_ms = shared_deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .clamp(100, u128::from(timeout_ms)) as u64;
+                    let retry_budget =
+                        cua_driver_core::walk_budget::WalkBudget::new(remaining_ms, max_elements);
+                    tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
+                        crate::ax::dense_rows::with_dense_rows_windowed(window_dense_rows, || {
+                            crate::ax::tree::with_exhaustive_assertion(assert_exhaustive, || {
+                                crate::ax::tree::with_exhaustive_nodes(verify_read, || {
+                                    crate::ax::tree::walk_tree_budgeted(
+                                        pid,
+                                        Some(window_id),
+                                        q.as_deref(),
+                                        max_depth,
+                                        retry_budget,
+                                    )
+                                })
+                            })
+                        })
+                    });
+                }
+                if compact_tree {
+                    let _ = crate::ax::tree::apply_compact_tree(&mut tree, q.as_deref());
+                }
                 HUNG_TARGET_BREAKER.record_outcome(target_key, &tree.walk);
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 let selection = selection_observation_for_nodes(pid, &tree.nodes, shared_deadline);
@@ -1422,12 +1520,107 @@ impl Tool for GetWindowStateTool {
                 &mut content,
                 &mut structured,
             );
+            if want_tree {
+                if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
+                    let snapshot_complete = scope_matched
+                        && !tree.truncated
+                        && !tree.nodes_skipped
+                        && !tree.depth_truncated;
+                    let scope_key = cua_driver_core::tree_diff::BaselineScopeKey {
+                        session_id: session_id.clone(),
+                        pid: i64::from(pid),
+                        window_id: u64::from(window_id),
+                        root_element_token: root_element_token.clone(),
+                        query: query.clone(),
+                        compact_tree,
+                        generation: 0,
+                    };
+                    apply_stateful_tree_diff(
+                        cua_driver_core::tree_diff::global(),
+                        diff_from_snapshot_id.as_deref(),
+                        &cua_driver_core::element_token::format_snapshot_id(sid),
+                        scope_key,
+                        &tree.tree_markdown,
+                        snapshot_complete,
+                        &mut content,
+                        &mut structured,
+                    );
+                }
+            }
         }
         ToolResult {
             content,
             is_error: None,
             structured_content: Some(structured),
             ..Default::default()
+        }
+    }
+}
+
+/// Parse and bound `settle_before_read_ms` (`0..=500 ms`).
+fn parse_settle_before_read_ms(value: Option<&Value>) -> Result<u64, String> {
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(num)) => match num.as_u64() {
+            Some(ms) => Ok(ms.min(crate::ax::settle::MAX_SETTLE_BEFORE_READ_MS)),
+            None => Err("settle_before_read_ms must be a non-negative integer (0-500)".to_owned()),
+        },
+        Some(_) => Err("settle_before_read_ms must be a non-negative integer (0-500)".to_owned()),
+    }
+}
+
+/// Whether an initial AX walk on a Chromium/Electron window warrants one
+/// bounded `wake_chromium_web_content` retry.
+fn should_retry_chromium_web_wake(
+    tree: &crate::ax::tree::TreeWalkResult,
+    chromium_target: bool,
+) -> bool {
+    chromium_target
+        && !tree.truncated
+        && tree.window_scope.as_ref().is_none_or(|s| s.is_matched())
+        && (tree.nodes.is_empty() || crate::ax::tree::has_empty_web_area(&tree.nodes))
+}
+
+/// Apply stateful post-redaction tree diffing (or record a full baseline) onto
+/// `structured` and `content`.
+#[allow(clippy::too_many_arguments)]
+fn apply_stateful_tree_diff(
+    store: &cua_driver_core::tree_diff::SnapshotBaselineStore,
+    diff_from_snapshot_id: Option<&str>,
+    snapshot_id: &str,
+    scope: cua_driver_core::tree_diff::BaselineScopeKey,
+    post_redaction_markdown: &str,
+    snapshot_complete: bool,
+    content: &mut [Content],
+    structured: &mut Value,
+) {
+    use cua_driver_core::tree_diff::TreeDiffOutcome;
+    let Some(base_id) = diff_from_snapshot_id else {
+        store.record_full_snapshot(snapshot_id, scope, post_redaction_markdown, snapshot_complete);
+        return;
+    };
+    match store.diff_and_advance(
+        base_id,
+        snapshot_id,
+        scope,
+        post_redaction_markdown,
+        snapshot_complete,
+    ) {
+        TreeDiffOutcome::Diff(payload) => {
+            structured["diff_base_snapshot_id"] = serde_json::json!(payload.base_snapshot_id);
+            structured["diff"] = serde_json::to_value(&payload).unwrap_or(Value::Null);
+            if let Some(Content::Text { text, .. }) = content.first_mut() {
+                if let Some((header, _)) = text.split_once("\n\n") {
+                    *text = format!("{header}\n\n{}", payload.rendered);
+                }
+            }
+        }
+        TreeDiffOutcome::Fallback {
+            base_snapshot_id,
+            reason,
+        } => {
+            structured["diff_base_snapshot_id"] = serde_json::json!(base_snapshot_id);
+            structured["diff_fallback_reason"] = serde_json::json!(reason.as_str());
         }
     }
 }
@@ -4553,5 +4746,273 @@ mod canonical_output_tests {
             cua_driver_contract::validate_success_output("get_window_state", redacted_out).unwrap(),
             "get_window_state output with additive redaction summary must satisfy contract schema"
         );
+    }
+
+    #[test]
+    fn additive_tree_diff_compact_and_settle_inputs_are_advertised() {
+        let props = &def().input_schema["properties"];
+        assert_eq!(props["diff_from_snapshot_id"]["type"], "string");
+        assert_eq!(props["compact_tree"]["type"], "boolean");
+        assert_eq!(props["settle_before_read_ms"]["type"], "integer");
+        assert_eq!(props["settle_before_read_ms"]["minimum"], 0);
+        assert_eq!(props["settle_before_read_ms"]["maximum"], 500);
+        assert_eq!(parse_settle_before_read_ms(None), Ok(0));
+        assert_eq!(
+            parse_settle_before_read_ms(Some(&serde_json::json!(900))),
+            Ok(500)
+        );
+        assert!(parse_settle_before_read_ms(Some(&serde_json::json!(-1))).is_err());
+        assert_eq!(
+            crate::ax::settle::settle_target_ax(0, 0, false),
+            crate::ax::settle::SettleOutcome::Quiet {
+                elapsed_ms: 0,
+                events_seen: 0
+            }
+        );
+    }
+
+    #[test]
+    fn compact_tree_preserves_indexed_nodes_and_incomplete_reasons() {
+        let mut budget = cua_driver_core::walk_budget::WalkBudget::new(1000, 100);
+        budget.record_skip(cua_driver_contract::IncompleteReason {
+            kind: cua_driver_contract::IncompleteReasonKind::PolicyOmission,
+            detail: cua_driver_contract::IncompleteReasonDetail::Offscreen,
+        });
+        let make = |role: &str, depth: usize, index: Option<usize>, title: Option<&str>| {
+            crate::ax::tree::AXNode {
+                owned_row_label: None,
+                canonical: crate::ax::vocabulary::CanonicalEvidence::default(),
+                element_index: index,
+                role: role.to_owned(),
+                title: title.map(str::to_owned),
+                value: None,
+                description: None,
+                placeholder: None,
+                subrole: None,
+                identifier: None,
+                help: None,
+                actions: index.map(|_| vec!["AXPress".to_owned()]).unwrap_or_default(),
+                custom_actions: Vec::new(),
+                element_ptr: 0,
+                depth,
+                parent_element_index: None,
+                frame: Some([0.0, 0.0, 80.0, 24.0]),
+                value_state: None,
+                value_description: None,
+                min_value: None,
+                max_value: None,
+                enabled: Some(true),
+                selected: None,
+                url: None,
+                in_web_content: false,
+            }
+        };
+        let mut tree = crate::ax::tree::TreeWalkResult {
+            tree_markdown: String::new(),
+            nodes: vec![
+                make("AXGroup", 0, None, None),
+                make("AXImage", 1, None, None),
+                make("AXButton", 1, Some(1), Some("Submit")),
+            ],
+            truncated: false,
+            nodes_skipped: true,
+            depth_truncated: false,
+            walk: budget.outcome(),
+            window_scope: Some(crate::ax::window_scope::WindowScope::Matched),
+            ax_enumeration: None,
+            offscreen_rows: Vec::new(),
+        };
+        let stats = crate::ax::tree::apply_compact_tree(&mut tree, None);
+        assert!(stats.total_removed() >= 2);
+        assert_eq!(tree.nodes.len(), 1);
+        assert_eq!(tree.nodes[0].element_index, Some(1));
+        assert!(tree.nodes_skipped);
+        let out = tree_output_fields(
+            10,
+            100,
+            1,
+            1,
+            false,
+            tree.tree_markdown.clone(),
+            Vec::new(),
+            false,
+            Some(&tree),
+            None,
+            100,
+            None,
+        );
+        assert!(
+            out["observation_incomplete_reasons"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "compact_tree must preserve observation_incomplete_reasons: {out:?}"
+        );
+        assert!(tree.tree_markdown.contains("[1] AXButton \"Submit\""));
+    }
+
+    #[test]
+    fn stateful_tree_diff_outputs_satisfy_get_window_state_contract() {
+        let store = cua_driver_core::tree_diff::SnapshotBaselineStore::with_capacity(8);
+        let scope = cua_driver_core::tree_diff::BaselineScopeKey {
+            session_id: Some("sess-a".to_owned()),
+            pid: 100,
+            window_id: 10,
+            root_element_token: None,
+            query: None,
+            compact_tree: false,
+            generation: 0,
+        };
+        let build_md = |label: &str| {
+            let mut rows = vec!["- [1] AXWindow \"Editor\"".to_owned()];
+            for i in 2..=18 {
+                if i == 9 {
+                    rows.push(format!("  - [{i}] AXButton \"{label}\""));
+                } else {
+                    rows.push(format!(
+                        "  - [{i}] AXButton \"Toolbar Action Button Number {i}\""
+                    ));
+                }
+            }
+            rows.join("\n")
+        };
+        let md1 = build_md("Save Draft");
+        let md2 = build_md("Saved");
+        let mut content1 = vec![Content::text(format!("window_id=10 pid=100\n\n{md1}"))];
+        let mut out1 = tree_output_fields(
+            10,
+            100,
+            0,
+            0,
+            true,
+            md1.clone(),
+            Vec::new(),
+            false,
+            None,
+            Some(1),
+            100,
+            None,
+        );
+        apply_stateful_tree_diff(
+            &store,
+            None,
+            "s1",
+            scope.clone(),
+            &md1,
+            true,
+            &mut content1,
+            &mut out1,
+        );
+        assert!(out1.get("diff").is_none());
+
+        let mut content2 = vec![Content::text(format!("window_id=10 pid=100\n\n{md2}"))];
+        let mut out2 = tree_output_fields(
+            10,
+            100,
+            0,
+            0,
+            true,
+            md2.clone(),
+            Vec::new(),
+            false,
+            None,
+            Some(2),
+            100,
+            None,
+        );
+        apply_stateful_tree_diff(
+            &store,
+            Some("s1"),
+            "s2",
+            scope.clone(),
+            &md2,
+            true,
+            &mut content2,
+            &mut out2,
+        );
+        assert_eq!(out2["diff_base_snapshot_id"], "s1");
+        assert!(out2["diff"].is_object());
+        assert!(out2.get("diff_fallback_reason").is_none());
+        assert!(
+            cua_driver_contract::validate_success_output("get_window_state", out2).unwrap(),
+            "get_window_state output with additive diff must satisfy contract schema"
+        );
+
+        // Consumed s1 triggers fallback with diff_fallback_reason.
+        let mut content3 = vec![Content::text(format!("window_id=10 pid=100\n\n{md2}"))];
+        let mut out3 = tree_output_fields(
+            10,
+            100,
+            0,
+            0,
+            true,
+            md2.clone(),
+            Vec::new(),
+            false,
+            None,
+            Some(3),
+            100,
+            None,
+        );
+        apply_stateful_tree_diff(
+            &store,
+            Some("s1"),
+            "s3",
+            scope,
+            &md2,
+            true,
+            &mut content3,
+            &mut out3,
+        );
+        assert_eq!(out3["diff_base_snapshot_id"], "s1");
+        assert_eq!(out3["diff_fallback_reason"], "unknown_base");
+        assert!(out3.get("diff").is_none());
+        assert!(
+            cua_driver_contract::validate_success_output("get_window_state", out3).unwrap(),
+            "get_window_state output with diff_fallback_reason must satisfy contract schema"
+        );
+    }
+
+    #[test]
+    fn chromium_web_wake_retry_triggers_only_on_empty_chromium_web_area() {
+        let empty_web_node = crate::ax::tree::AXNode {
+            owned_row_label: None,
+            canonical: crate::ax::vocabulary::CanonicalEvidence::default(),
+            element_index: None,
+            role: "AXWebArea".to_owned(),
+            title: None,
+            value: None,
+            description: None,
+            placeholder: None,
+            subrole: None,
+            identifier: None,
+            help: None,
+            actions: Vec::new(),
+            custom_actions: Vec::new(),
+            element_ptr: 0,
+            depth: 1,
+            parent_element_index: None,
+            frame: None,
+            value_state: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            enabled: Some(true),
+            selected: None,
+            url: None,
+            in_web_content: true,
+        };
+        let tree = crate::ax::tree::TreeWalkResult {
+            tree_markdown: String::new(),
+            nodes: vec![empty_web_node],
+            truncated: false,
+            nodes_skipped: false,
+            depth_truncated: false,
+            walk: cua_driver_core::walk_budget::WalkBudget::new(1000, 100).outcome(),
+            window_scope: Some(crate::ax::window_scope::WindowScope::Matched),
+            ax_enumeration: None,
+            offscreen_rows: Vec::new(),
+        };
+        assert!(should_retry_chromium_web_wake(&tree, true));
+        assert!(!should_retry_chromium_web_wake(&tree, false));
     }
 }

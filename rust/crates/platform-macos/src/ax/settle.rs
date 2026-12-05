@@ -40,6 +40,39 @@ pub const SETTLE_POLL_WEB_LIKE: Duration = Duration::from_millis(250);
 pub const SETTLE_QUIET_WINDOW: Duration = Duration::from_millis(250);
 /// Hard upper bound so a perpetually animating app cannot stall callers.
 pub const SETTLE_HARD_LIMIT: Duration = Duration::from_millis(5_000);
+/// Hard cap for caller-requested `settle_before_read_ms` on `get_window_state`.
+pub const MAX_SETTLE_BEFORE_READ_MS: u64 = 500;
+
+/// Build a bounded [`SettleConfig`] for a pre-read settle request (`0..=500 ms`).
+pub fn settle_config_for_budget(max_ms: u64, web_like: bool) -> SettleConfig {
+    let capped = max_ms.min(MAX_SETTLE_BEFORE_READ_MS);
+    let hard_limit = Duration::from_millis(capped);
+    let quiet_window = Duration::from_millis(capped.min(250));
+    let poll_interval = if web_like {
+        Duration::from_millis(capped.clamp(5, 100))
+    } else {
+        Duration::from_millis(capped.clamp(5, 50))
+    };
+    SettleConfig {
+        quiet_window,
+        hard_limit,
+        poll_interval,
+    }
+}
+
+/// Wait up to `max_ms` (capped at [`MAX_SETTLE_BEFORE_READ_MS`]) for `pid`'s
+/// accessibility tree to quiet before reading. Returns immediately without
+/// invoking CoreFoundation when `max_ms == 0`.
+pub fn settle_target_ax(pid: i32, max_ms: u64, web_like: bool) -> SettleOutcome {
+    if max_ms == 0 {
+        return SettleOutcome::Quiet {
+            elapsed_ms: 0,
+            events_seen: 0,
+        };
+    }
+    let config = settle_config_for_budget(max_ms, web_like);
+    wait_for_ax_settle(pid, config)
+}
 
 /// Ten UI stabilization notifications watched by `AXObserver`.
 ///
