@@ -25,7 +25,7 @@ use super::cdp_ws::CdpConnection;
 use super::engine::{BrowserEngine, ValidatedTab};
 use super::input::{
     confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point,
-    trusted_ref_point_in_place,
+    trusted_ref_point_in_place, InterceptLookup,
 };
 use super::platform::BrowserVisualActionKind;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
@@ -565,27 +565,70 @@ impl BrowserPointerTool {
         let cdp_session = origin_ref
             .map(|reference| reference.cdp_session.as_str())
             .unwrap_or(validated.cdp_session.as_str());
-        let origin = match (&request.origin, origin_ref) {
-            (Location::Coordinates(x, y), None) => (*x, *y),
+        let (origin, mut origin_hit_backend) = match (&request.origin, origin_ref) {
+            (Location::Coordinates(x, y), None) => ((*x, *y), None),
             (Location::Ref(_), Some(reference)) => {
-                trusted_ref_point(conn, &reference.cdp_session, reference.backend_node_id).await?
+                let lookup = InterceptLookup {
+                    store: &self.engine.store,
+                    session,
+                    target_id: &validated.record.target_id,
+                    tab_id: &validated.tab.tab_id,
+                    frame: &reference.frame,
+                };
+                let resolved = trusted_ref_point(
+                    conn,
+                    &reference.cdp_session,
+                    reference.backend_node_id,
+                    Some(&lookup),
+                )
+                .await?;
+                (resolved.point, Some(resolved.hit_backend_node_id))
             }
             _ => unreachable!("origin resolution matches request"),
         };
-        let destination = match (&request.destination, destination_ref) {
-            (Some(Location::Coordinates(x, y)), None) => Some((*x, *y)),
-            (Some(Location::Ref(_)), Some(reference)) => Some(
-                trusted_ref_point(conn, &reference.cdp_session, reference.backend_node_id).await?,
-            ),
-            (None, None) => None,
+        let (destination, dest_hit_backend) = match (&request.destination, destination_ref) {
+            (Some(Location::Coordinates(x, y)), None) => (Some((*x, *y)), None),
+            (Some(Location::Ref(_)), Some(reference)) => {
+                let lookup = InterceptLookup {
+                    store: &self.engine.store,
+                    session,
+                    target_id: &validated.record.target_id,
+                    tab_id: &validated.tab.tab_id,
+                    frame: &reference.frame,
+                };
+                let resolved = trusted_ref_point(
+                    conn,
+                    &reference.cdp_session,
+                    reference.backend_node_id,
+                    Some(&lookup),
+                )
+                .await?;
+                (Some(resolved.point), Some(resolved.hit_backend_node_id))
+            }
+            (None, None) => (None, None),
             _ => unreachable!("destination resolution matches request"),
         };
         // Scrolling the destination ref into view can move the origin, so
         // prove the origin again where it now is, without scrolling.
         let origin = match (origin_ref, destination_ref) {
             (Some(reference), Some(_)) => {
-                trusted_ref_point_in_place(conn, &reference.cdp_session, reference.backend_node_id)
-                    .await?
+                let lookup = InterceptLookup {
+                    store: &self.engine.store,
+                    session,
+                    target_id: &validated.record.target_id,
+                    tab_id: &validated.tab.tab_id,
+                    frame: &reference.frame,
+                };
+                let target_backend = origin_hit_backend.unwrap_or(reference.backend_node_id);
+                let resolved = trusted_ref_point_in_place(
+                    conn,
+                    &reference.cdp_session,
+                    target_backend,
+                    Some(&lookup),
+                )
+                .await?;
+                origin_hit_backend = Some(resolved.hit_backend_node_id);
+                resolved.point
             }
             _ => origin,
         };
@@ -616,15 +659,35 @@ impl BrowserPointerTool {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
         let rechecks = [
-            origin_ref.map(|reference| (reference, origin)),
-            destination_ref.zip(destination),
+            origin_ref.map(|reference| {
+                (
+                    reference,
+                    origin_hit_backend.unwrap_or(reference.backend_node_id),
+                    origin,
+                )
+            }),
+            destination_ref.zip(destination).map(|(reference, point)| {
+                (
+                    reference,
+                    dest_hit_backend.unwrap_or(reference.backend_node_id),
+                    point,
+                )
+            }),
         ];
-        for (reference, point) in rechecks.into_iter().flatten() {
+        for (reference, hit_backend, point) in rechecks.into_iter().flatten() {
+            let lookup = InterceptLookup {
+                store: &self.engine.store,
+                session,
+                target_id: &validated.record.target_id,
+                tab_id: &validated.tab.tab_id,
+                frame: &reference.frame,
+            };
             if let Err(refusal) = confirm_ref_point(
                 conn,
                 &reference.cdp_session,
-                reference.backend_node_id,
+                hit_backend,
                 point,
+                Some(&lookup),
             )
             .await
             {

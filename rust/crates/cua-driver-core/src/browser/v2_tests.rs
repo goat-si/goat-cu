@@ -7,6 +7,7 @@
 //! revalidation, navigation invalidation, and unproven-capability
 //! omission/refusal.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -117,6 +118,8 @@ pub(super) struct FixtureState {
     layout_scroll_y: f64,
     /// A node rendered over every point, answered by `DOM.getNodeForLocation`.
     covering_node: Option<i64>,
+    /// Cover only a single document-coordinate point `((x, y), covering_backend)`.
+    cover_only_point: Option<((i64, i64), i64)>,
     /// Entering focus emulation runs a page focus handler that draws this
     /// node over every point.
     focus_emulation_covers: Option<i64>,
@@ -126,6 +129,18 @@ pub(super) struct FixtureState {
     covering_node_is_descendant: bool,
     /// Scrolling this backend into view moves every main-frame box by `dy`.
     scroll_into_view_shifts: Option<(i64, f64)>,
+    /// Centered re-scroll shifts `box_shift_y` by this amount and optionally clears `covering_node`.
+    center_scroll_shift_y: Option<f64>,
+    center_scroll_uncovers: bool,
+    /// Backends that report a 0x0 content quad from `DOM.getBoxModel`.
+    zero_area_backends: Vec<i64>,
+    /// Retarget `(input_backend, label_backend)` for `cua_resolve_associated_label`.
+    associated_label_for: Option<(i64, i64)>,
+    /// Extra box geometries keyed by backendNodeId (e.g. associated `<label>`).
+    extra_boxes: HashMap<i64, [f64; 8]>,
+    /// Drift added to `y` on every `DOM.getBoxModel` call to simulate moving layout.
+    drift_per_box_sample: f64,
+    box_sample_count: usize,
     /// Accumulated main-frame box shift from such scrolls.
     box_shift_y: f64,
     viewport_page_x: f64,
@@ -273,10 +288,18 @@ impl Default for FixtureState {
             viewport_css_height: 600.0,
             layout_scroll_y: 0.0,
             covering_node: None,
+            cover_only_point: None,
             focus_emulation_covers: None,
             focus_emulation_restore_fails: false,
             covering_node_is_descendant: false,
             scroll_into_view_shifts: None,
+            center_scroll_shift_y: None,
+            center_scroll_uncovers: false,
+            zero_area_backends: Vec::new(),
+            associated_label_for: None,
+            extra_boxes: HashMap::new(),
+            drift_per_box_sample: 0.0,
+            box_sample_count: 0,
             box_shift_y: 0.0,
             viewport_page_x: 0.0,
             viewport_page_y: 0.0,
@@ -798,6 +821,20 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     "node": large_semantic_document(&st.semantic_html_style)["root"]["children"][0].clone()
                 }))
             }
+            "DOM.describeNode"
+                if call.params["objectId"]
+                    .as_str()
+                    .and_then(|obj| obj.strip_prefix("obj-"))
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .is_some() =>
+            {
+                let id = call.params["objectId"]
+                    .as_str()
+                    .and_then(|obj| obj.strip_prefix("obj-"))
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .unwrap();
+                MockReply::ok(json!({ "node": { "backendNodeId": id } }))
+            }
             "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
             "Accessibility.getFullAXTree" if is_tab => {
                 let frame_id = call.params["frameId"].as_str().unwrap_or("F_MAIN");
@@ -866,6 +903,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             // Like Chromium, hit-test in document coordinates and answer an
             // empty point with an error.
             "DOM.getNodeForLocation" => {
+                let raw_x = call.params["x"].as_i64().unwrap_or(i64::MIN);
+                let raw_y = call.params["y"].as_i64().unwrap_or(i64::MIN);
+                if let Some(((cx, cy), cover_id)) = st.cover_only_point {
+                    if raw_x == cx && raw_y == cy {
+                        return MockReply::ok(json!({ "backendNodeId": cover_id }));
+                    }
+                }
                 let x = call.params["x"].as_f64().unwrap_or(f64::NAN);
                 let y = call.params["y"].as_f64().unwrap_or(f64::NAN)
                     - if is_oopif {
@@ -873,10 +917,19 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     } else {
                         st.layout_scroll_y + st.box_shift_y
                     };
+                let extra_under = st.extra_boxes.iter().find_map(|(&backend, q)| {
+                    let min_x = q[0].min(q[2]).min(q[4]).min(q[6]);
+                    let max_x = q[0].max(q[2]).max(q[4]).max(q[6]);
+                    let min_y = q[1].min(q[3]).min(q[5]).min(q[7]);
+                    let max_y = q[1].max(q[3]).max(q[5]).max(q[7]);
+                    (x >= min_x && x < max_x && y >= min_y && y < max_y).then_some(backend)
+                });
                 let known: &[i64] = if is_oopif { &[100] } else { &[10, 20, 21, 30] };
-                let under = known.iter().copied().find(|backend| {
-                    let origin = (*backend * 10) as f64;
-                    x >= origin && x < origin + 20.0 && y >= origin && y < origin + 10.0
+                let under = extra_under.or_else(|| {
+                    known.iter().copied().find(|backend| {
+                        let origin = (*backend * 10) as f64;
+                        x >= origin && x < origin + 20.0 && y >= origin && y < origin + 10.0
+                    })
                 });
                 match (st.covering_node, under) {
                     (Some(cover), _) => MockReply::ok(json!({ "backendNodeId": cover })),
@@ -1014,13 +1067,34 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             }
             "DOM.getBoxModel" => {
                 let backend = call.params["backendNodeId"].as_i64().unwrap_or(0);
+                let sample_idx = st.box_sample_count;
+                st.box_sample_count += 1;
+                let drift = (sample_idx as f64) * st.drift_per_box_sample;
+                if st.zero_area_backends.contains(&backend) {
+                    return MockReply::ok(json!({
+                        "model": { "content": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+                    }));
+                }
+                if let Some(&q) = st.extra_boxes.get(&backend) {
+                    let shift = if is_oopif { 0.0 } else { st.box_shift_y } + drift;
+                    return MockReply::ok(json!({
+                        "model": {
+                            "content": [
+                                q[0], q[1] + shift,
+                                q[2], q[3] + shift,
+                                q[4], q[5] + shift,
+                                q[6], q[7] + shift
+                            ]
+                        }
+                    }));
+                }
                 let known = if is_oopif {
                     backend == 100
                 } else {
                     [10, 20, 21, 30].contains(&backend)
                 };
                 if known {
-                    let shift = if is_oopif { 0.0 } else { st.box_shift_y };
+                    let shift = if is_oopif { 0.0 } else { st.box_shift_y } + drift;
                     let (x, y) = ((backend * 10) as f64, (backend * 10) as f64 + shift);
                     MockReply::ok(json!({
                         "model": {
@@ -1118,6 +1192,40 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     .is_some_and(|declaration| declaration.contains("cua_trusted_ref_hit")) =>
             {
                 MockReply::ok(json!({ "result": { "value": st.covering_node_is_descendant } }))
+            }
+            "Runtime.callFunctionOn"
+                if call.params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("cua_center_scroll")) =>
+            {
+                if let Some(dy) = st.center_scroll_shift_y {
+                    st.box_shift_y += dy;
+                }
+                if st.center_scroll_uncovers {
+                    st.covering_node = None;
+                }
+                let scrolled = st.center_scroll_shift_y.is_some() || st.center_scroll_uncovers;
+                MockReply::ok(json!({ "result": { "value": scrolled } }))
+            }
+            "Runtime.callFunctionOn"
+                if call.params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("cua_resolve_associated_label")) =>
+            {
+                let obj_id = call.params["objectId"].as_str().unwrap_or("");
+                if let Some((input_id, label_id)) = st.associated_label_for {
+                    if obj_id == format!("obj-{input_id}") {
+                        return MockReply::ok(json!({
+                            "result": {
+                                "type": "object",
+                                "objectId": format!("obj-{label_id}")
+                            }
+                        }));
+                    }
+                }
+                MockReply::ok(json!({
+                    "result": { "type": "object", "subtype": "null", "value": Value::Null }
+                }))
             }
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
@@ -4590,7 +4698,7 @@ async fn foreground_delivery_mode_accepts_window_activation_for_trusted_click() 
     assert_eq!(s["route"], "trusted");
     assert_eq!(s["delivery_mode"], "foreground");
     let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
+    assert_eq!(mouse.len(), 3, "move, press, and release: {mouse:?}");
     let public = public_action_result(&foreground);
     assert_eq!(public["delivery"]["mode"], "foreground", "{public}");
 
@@ -4726,8 +4834,11 @@ async fn trusted_ref_click_hit_tests_a_scrolled_page_in_document_coordinates() {
             (json!(110), json!(605))
         );
     }
-    // The event goes to the hit-tested viewport point.
-    assert_eq!(mouse_points(&f), vec![(110.0, 105.0), (110.0, 105.0)]);
+    // The event goes to the hit-tested viewport point (move, press, release).
+    assert_eq!(
+        mouse_points(&f),
+        vec![(110.0, 105.0), (110.0, 105.0), (110.0, 105.0)]
+    );
     assert_eq!(
         (s["x"].clone(), s["y"].clone()),
         (json!(110.0), json!(105.0))
@@ -4767,7 +4878,7 @@ async fn trusted_ref_click_accepts_a_hit_on_a_descendant_of_the_ref() {
         .expect("a non-identical hit is checked for ancestry");
     assert_eq!(ancestry.1["objectId"], "obj-10");
     assert_eq!(ancestry.1["arguments"][0]["objectId"], "obj-999");
-    assert_eq!(mouse_points(&f).len(), 2);
+    assert_eq!(mouse_points(&f).len(), 3);
 }
 
 #[tokio::test]
@@ -4925,7 +5036,10 @@ async fn trusted_coordinate_click_is_not_hit_tested() {
         structured(&result)
     );
     assert!(recorded_calls(&f, "DOM.getNodeForLocation").is_empty());
-    assert_eq!(mouse_points(&f), vec![(40.0, 50.0), (40.0, 50.0)]);
+    assert_eq!(
+        mouse_points(&f),
+        vec![(40.0, 50.0), (40.0, 50.0), (40.0, 50.0)]
+    );
 }
 
 #[tokio::test]
@@ -6207,7 +6321,11 @@ async fn trusted_click_returns_when_a_dialog_opens_on(opener: &'static str) {
         .collect();
     assert_eq!(
         mouse,
-        [json!("mousePressed"), json!("mouseReleased")],
+        [
+            json!("mouseMoved"),
+            json!("mousePressed"),
+            json!("mouseReleased")
+        ],
         "the press must always be released ({opener})"
     );
     let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
@@ -6403,7 +6521,7 @@ async fn trusted_ref_click_confirms_a_target_state_change() {
     assert_eq!(public["evidence"][0]["kind"], "value_readback", "{public}");
     assert!(public["escalation"].is_null(), "{public}");
     let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
-    assert_eq!(mouse.len(), 2, "press and release: {mouse:?}");
+    assert_eq!(mouse.len(), 3, "move, press, and release: {mouse:?}");
 }
 
 #[tokio::test]
@@ -6501,7 +6619,7 @@ async fn trusted_ref_click_whose_node_does_not_resolve_is_unverifiable_without_e
     let public = public_action_result(&result);
     assert_eq!(public["effect"], "unverifiable", "{public}");
     assert!(public["evidence"].is_null(), "{public}");
-    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
+    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 3);
 }
 
 #[tokio::test]
@@ -6527,7 +6645,7 @@ async fn trusted_click_failed_after_send_never_recommends_another_route() {
     );
     let content = format!("{:?}", result.content);
     assert!(!content.contains("re-run"), "{content}");
-    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 2);
+    assert_eq!(recorded_calls(&f, "Input.dispatchMouseEvent").len(), 3);
 }
 
 fn enter_event(params: &Value, phase: &str) {
@@ -7201,5 +7319,174 @@ async fn url_sanitization_runs_after_origin_scope_and_redacts_reported_urls() {
     assert_eq!(
         ss["page"]["url"],
         "https://fixture.test/cb?code=[REDACTED]&page=2#access_token=[REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn trusted_click_dispatches_mouse_moved_before_press_and_release() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    assert_eq!(structured(&result)["status"], "ok");
+    let mouse = recorded_calls(&f, "Input.dispatchMouseEvent");
+    assert_eq!(mouse.len(), 3, "{mouse:?}");
+    assert_eq!(mouse[0].1["type"], "mouseMoved");
+    assert_eq!(mouse[0].1["button"], "none");
+    assert_eq!(mouse[0].1["clickCount"], 0);
+    assert_eq!(mouse[1].1["type"], "mousePressed");
+    assert_eq!(mouse[2].1["type"], "mouseReleased");
+}
+
+#[tokio::test]
+async fn trusted_ref_click_falls_back_to_quadrant_when_clipped_center_is_covered() {
+    // main-btn (backend 10) spans [100..120, 100..110], center=(110, 105).
+    // Cover only the center so probing falls back to the first inset quadrant (105, 102).
+    let f = fixture_with(|st| {
+        st.cover_only_point = Some(((110, 105), 999));
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    let s = structured(&result);
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!((s["x"].clone(), s["y"].clone()), (json!(105.0), json!(102.0)));
+    assert_eq!(
+        mouse_points(&f),
+        vec![(105.0, 102.0), (105.0, 102.0), (105.0, 102.0)]
+    );
+}
+
+#[tokio::test]
+async fn trusted_ref_click_re_scrolls_once_when_covered_near_viewport_edge() {
+    // main-btn center y=105 is inside the top 20% edge of a 600px viewport (<= 120).
+    let f = fixture_with(|st| {
+        st.covering_node = Some(999);
+        st.center_scroll_shift_y = Some(195.0);
+        st.center_scroll_uncovers = true;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    let s = structured(&result);
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!(s["y"], json!(300.0), "{s}");
+    let center_scrolls = recorded_calls(&f, "Runtime.callFunctionOn")
+        .into_iter()
+        .filter(|(_, p)| {
+            p["functionDeclaration"]
+                .as_str()
+                .is_some_and(|d| d.contains("cua_center_scroll"))
+        })
+        .count();
+    assert_eq!(center_scrolls, 1, "must run centered scrollIntoView exactly once");
+}
+
+#[tokio::test]
+async fn trusted_ref_click_retargets_zero_area_checkbox_to_label_and_reads_back_input() {
+    // main-btn (backend 10) reports 0x0 box; unambiguous visible label (backend 77) sits at [200..260, 200..220].
+    let f = fixture_with(|st| {
+        st.zero_area_backends.push(10);
+        st.associated_label_for = Some((10, 77));
+        st.extra_boxes
+            .insert(77, [200.0, 200.0, 260.0, 200.0, 260.0, 220.0, 200.0, 220.0]);
+        st.trusted_click_changes_readback = true;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    let s = structured(&result);
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!((s["x"].clone(), s["y"].clone()), (json!(230.0), json!(210.0)));
+    let public = public_action_result(&result);
+    assert_eq!(public["effect"], "confirmed", "{public}");
+    // State readback must stay anchored on the original input (obj-10), not the label (obj-77).
+    let readbacks: Vec<_> = recorded_calls(&f, "Runtime.callFunctionOn")
+        .into_iter()
+        .filter(|(_, p)| {
+            p["functionDeclaration"]
+                .as_str()
+                .is_some_and(|d| d.contains("ariaPressed"))
+        })
+        .collect();
+    assert!(!readbacks.is_empty());
+    assert!(
+        readbacks.iter().all(|(_, p)| p["objectId"] == "obj-10"),
+        "state readback must stay on original input: {readbacks:?}"
+    );
+}
+
+#[tokio::test]
+async fn trusted_ref_click_refuses_unstable_moving_element() {
+    let f = fixture_with(|st| {
+        st.drift_per_box_sample = 5.0;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    assert_trusted_refusal_sent_nothing(&f, &result, "unstable");
+}
+
+#[tokio::test]
+async fn trusted_ref_click_covered_reports_sanitized_intercepted_by_metadata() {
+    // Cover main-btn (backend 10) with Shadow Input (backend 20), which is in the same-frame snapshot.
+    let f = fixture_with(|st| {
+        st.covering_node = Some(20);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let main_ref = ref_of(&snap, "main", "main-btn");
+    let expected_cover_ref = ref_of(&snap, "main", "Shadow Input");
+
+    let result = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
+        }))
+        .await;
+    assert_trusted_refusal_sent_nothing(&f, &result, "covered");
+    let intercepted = &structured(&result)["refusal"]["detail"]["intercepted_by"];
+    assert_eq!(intercepted["ref"], expected_cover_ref, "{intercepted}");
+    assert_eq!(intercepted["role"], "input", "{intercepted}");
+    assert!(
+        intercepted["name"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Shadow Input"),
+        "{intercepted}"
     );
 }

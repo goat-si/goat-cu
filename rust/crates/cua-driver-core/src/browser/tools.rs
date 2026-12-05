@@ -30,7 +30,9 @@ use super::engine::{
     BrowserEngine, BrowserTabScreenshot, CaptureTabScreenshotError, TabScreenshotRequest,
     ViewportClip, DIALOG_SUBSCRIPTION_TIMEOUT,
 };
-use super::input::{confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point};
+use super::input::{
+    confirm_ref_point, ref_point, refuse_in_focus_emulation, trusted_ref_point, InterceptLookup,
+};
 use super::motion_policy::BrowserMotionPolicy;
 use super::platform::{
     BrowserVisualActionKind, PrepareAction, PrepareProfile, PrepareProfileMode, PrepareRequest,
@@ -2017,7 +2019,7 @@ impl BrowserClickTool {
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
-        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
+        let (backend_node_id, ref_frame, frame_kind, cdp_session) = match &ext_ref {
             Some(r) => {
                 let entry = self
                     .engine
@@ -2039,13 +2041,15 @@ impl BrowserClickTool {
                         &entry.frame,
                     )
                     .await?;
+                let kind = entry.frame.kind.as_str();
                 (
                     Some(entry.backend_node_id),
-                    Some(entry.frame.kind.as_str()),
+                    Some(entry.frame),
+                    Some(kind),
                     frame_session,
                 )
             }
-            None => (None, None, validated.cdp_session.clone()),
+            None => (None, None, None, validated.cdp_session.clone()),
         };
 
         let conn = &validated.conn;
@@ -2201,11 +2205,24 @@ impl BrowserClickTool {
             };
         }
 
+        let intercept_lookup = ref_frame.as_ref().map(|frame| InterceptLookup {
+            store: &self.engine.store,
+            session: &session,
+            target_id: &target_id,
+            tab_id: &tab_id,
+            frame,
+        });
+
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
-        // A ref's point must hit-test to the ref, or the event lands elsewhere.
-        let (x, y) = match (backend_node_id, coords) {
-            (Some(backend), _) => trusted_ref_point(conn, cdp, backend).await?,
-            (None, Some(pt)) => pt,
+        // A ref's point must hit-test to the ref (or its unambiguous associated
+        // label for a 0x0 checkbox/radio), or the event lands elsewhere.
+        let ((x, y), confirm_backend_node_id) = match (backend_node_id, coords) {
+            (Some(backend), _) => {
+                let resolved =
+                    trusted_ref_point(conn, cdp, backend, intercept_lookup.as_ref()).await?;
+                (resolved.point, Some(resolved.hit_backend_node_id))
+            }
+            (None, Some(pt)) => (pt, None),
             (None, None) => unreachable!("validated above"),
         };
 
@@ -2264,35 +2281,59 @@ impl BrowserClickTool {
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        if let Some(backend) = backend_node_id {
-            if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
+        if let Some(backend) = confirm_backend_node_id {
+            if let Err(refusal) =
+                confirm_ref_point(conn, cdp, backend, (x, y), intercept_lookup.as_ref()).await
+            {
                 return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
             }
         }
 
         let mut delivery_error = None;
         let mut opened = None;
-        for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
-            let press = conn.call(
-                Some(cdp),
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": event_type,
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": click_count,
-                }),
-            );
-            match call_until_dialog(conn, cdp_target_id, press).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    delivery_error = Some(error);
-                    break;
+        let move_event = conn.call(
+            Some(cdp),
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "clickCount": 0,
+            }),
+        );
+        match call_until_dialog(conn, cdp_target_id, move_event).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                delivery_error = Some(error);
+            }
+            Err(open) => {
+                opened = Some(open);
+            }
+        }
+        if delivery_error.is_none() && opened.is_none() {
+            for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
+                let press = conn.call(
+                    Some(cdp),
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": event_type,
+                        "x": x,
+                        "y": y,
+                        "button": "left",
+                        "clickCount": click_count,
+                    }),
+                );
+                match call_until_dialog(conn, cdp_target_id, press).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        delivery_error = Some(error);
+                        break;
+                    }
+                    // Still send the release after a mousedown dialog, so the
+                    // page is not left with the button held.
+                    Err(open) => opened = Some(open),
                 }
-                // Still send the release after a mousedown dialog, so the
-                // page is not left with the button held.
-                Err(open) => opened = Some(open),
             }
         }
         let opened = opened.or_else(|| conn.dialog_state(cdp_target_id));
