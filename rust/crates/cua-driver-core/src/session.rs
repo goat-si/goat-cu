@@ -1846,6 +1846,7 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
     // Part of the tracked cleanup, so a revival waiting on it cannot have
     // its new capture policy cleared by this end.
     crate::capture_scope::clear_session(session_id);
+    crate::tree_diff::global().invalidate_all();
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     let mut lifecycle = loop {
@@ -1993,6 +1994,7 @@ pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
         before - lifecycle.episodes.len()
     };
     crate::capture_scope::clear_sessions_with_prefix(prefix);
+    crate::tree_diff::global().invalidate_all();
     forgotten
 }
 

@@ -45,6 +45,63 @@ fn affinity_refusal_reason(affinity: u32) -> Option<&'static str> {
     }
 }
 
+/// Raw tightly-packed BGRA8 window capture buffer before PNG encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedWindowBgra {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pure window capture eligibility decision covering minimized state and
+/// `GetWindowDisplayAffinity` (`WDA_MONITOR`, `WDA_EXCLUDEFROMCAPTURE`, or
+/// unknown non-zero values).
+#[cfg(any(target_os = "windows", test))]
+pub fn window_capture_eligibility_reason(minimized: bool, affinity: u32) -> Option<&'static str> {
+    if minimized {
+        return Some("window_minimized");
+    }
+    affinity_refusal_reason(affinity)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn check_window_capture_eligibility(window_id: u64) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsIconic, IsWindow};
+    let hwnd = HWND(window_id as *mut _);
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err(anyhow::Error::new(
+            crate::input_refusal::InputRefused::new(
+                crate::input_refusal::CAPTURE_EXCLUDED,
+                "window_minimized",
+                "Cannot capture a minimized window: it has no rendered content. Restore it with bring_to_front first.",
+            )
+            .with("window_id", window_id),
+        ));
+    }
+    let mut affinity = 0;
+    let reason = match unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } {
+        Ok(()) => window_capture_eligibility_reason(false, affinity),
+        Err(error) => {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Err(error.into());
+            }
+            tracing::warn!(target: "cua-driver", "GetWindowDisplayAffinity failed for hwnd 0x{window_id:x}: {error}; capturing without the affinity check");
+            None
+        }
+    };
+    if let Some(reason) = reason {
+        return Err(anyhow::Error::new(
+            crate::input_refusal::InputRefused::new(
+                crate::input_refusal::CAPTURE_EXCLUDED,
+                reason,
+                "This window protects its contents from capture, so a screenshot would be black. Use the accessibility tree instead.",
+            )
+            .with("window_id", window_id),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn check_capture_affinity(window_id: u64) -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsWindow};
@@ -73,7 +130,7 @@ pub(crate) fn check_capture_affinity(window_id: u64) -> Result<()> {
 
 #[cfg(test)]
 mod affinity_tests {
-    use super::affinity_refusal_reason;
+    use super::{affinity_refusal_reason, window_capture_eligibility_reason};
     #[test]
     fn affinity_values_fail_closed() {
         assert_eq!(affinity_refusal_reason(0), None);
@@ -88,6 +145,19 @@ mod affinity_tests {
                 Some("display_affinity_unknown")
             );
         }
+        assert_eq!(window_capture_eligibility_reason(false, 0), None);
+        assert_eq!(
+            window_capture_eligibility_reason(true, 0),
+            Some("window_minimized")
+        );
+        assert_eq!(
+            window_capture_eligibility_reason(false, 0x11),
+            Some("display_affinity_exclude_from_capture")
+        );
+        assert_eq!(
+            window_capture_eligibility_reason(false, 1),
+            Some("display_affinity_monitor")
+        );
     }
 
     #[test]
@@ -445,12 +515,32 @@ pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, boo
     screenshot_window_mapped(hwnd).map(|(png, occluded, _)| (png, occluded))
 }
 
+/// Capture a window by HWND, returning raw BGRA8 pixels directly without PNG
+/// encoding (used by zero-encode OCR and screenshot+OCR paths).
 #[cfg(target_os = "windows")]
-pub(crate) fn screenshot_window_with_geometry(
+pub(crate) fn screenshot_window_bgra(hwnd: u64) -> Result<CapturedWindowBgra> {
+    let (captured, occluded, _) = screenshot_window_bgra_mapped(hwnd)?;
+    if occluded {
+        bail!(
+            "cannot capture occluded window 0x{hwnd:x}: screen-region fallback \
+               contains covering-window pixels. Call bring_to_front with this \
+               window_id and take a fresh snapshot, or use get_desktop_state."
+        );
+    }
+    Ok(captured)
+}
+
+/// Capture a window by HWND as raw BGRA8 pixels together with its live frame
+/// geometry, avoiding redundant PNG encode/decode when OCR also runs.
+#[cfg(target_os = "windows")]
+pub(crate) fn screenshot_window_bgra_with_geometry(
     hwnd: u64,
-) -> Result<(Vec<u8>, Option<cua_driver_core::window_basis::LiveFrame>)> {
-    let (png, _, geometry) = screenshot_window_mapped(hwnd)?;
-    Ok((png, geometry.map(|g| geometry_frame(g, None))))
+) -> Result<(
+    CapturedWindowBgra,
+    Option<cua_driver_core::window_basis::LiveFrame>,
+)> {
+    let (captured, _, geometry) = screenshot_window_bgra_mapped(hwnd)?;
+    Ok((captured, geometry.map(|g| geometry_frame(g, None))))
 }
 
 #[cfg(target_os = "windows")]
@@ -517,8 +607,10 @@ pub(crate) fn screenshot_window_click_target(
 }
 
 #[cfg(target_os = "windows")]
-fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
-    check_capture_affinity(hwnd)?;
+fn screenshot_window_bgra_mapped(
+    hwnd: u64,
+) -> Result<(CapturedWindowBgra, bool, Option<FrameGeometry>)> {
+    check_window_capture_eligibility(hwnd)?;
     // Issue #5783: `WS_EX_LAYERED` windows (the Wails floating ball is one)
     // are not drawn through the ordinary GDI window surface. Calling
     // PrintWindow on them drives the compositor into a path that kills the
@@ -538,16 +630,31 @@ fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeo
             "skipping PrintWindow for WS_EX_LAYERED window 0x{hwnd:x}"
         ))
     } else {
-        unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) }
+        unsafe { screenshot_window_bgra_with_occlusion_unsafe(hwnd) }
     };
     resolve_window_capture_fallback(primary, || {
         let (pixels, width, height, geometry) = screenshot_window_via_wgc_checked(hwnd)?;
         Ok((
-            cua_driver_core::image_utils::encode_bgra_to_png(&pixels, width, height)?,
+            CapturedWindowBgra {
+                bgra: pixels,
+                width,
+                height,
+            },
             false,
             Some(geometry),
         ))
     })
+}
+
+#[cfg(target_os = "windows")]
+fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
+    let (captured, occluded, geometry) = screenshot_window_bgra_mapped(hwnd)?;
+    let png = cua_driver_core::image_utils::encode_bgra_to_png(
+        &captured.bgra,
+        captured.width,
+        captured.height,
+    )?;
+    Ok((png, occluded, geometry))
 }
 
 /// Capture a window by HWND, returning (base64_png, width, height).
@@ -775,9 +882,9 @@ unsafe fn window_is_shown(window: HWND) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
+unsafe fn screenshot_window_bgra_with_occlusion_unsafe(
     hwnd: u64,
-) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
+) -> Result<(CapturedWindowBgra, bool, Option<FrameGeometry>)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 
@@ -815,7 +922,11 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // while the screen keeps updating. Capture the real display image first.
     if let Some((pixels, w, h, geometry)) = screenshot_via_dxgi_duplication(hwnd) {
         return Ok((
-            cua_driver_core::image_utils::encode_bgra_to_png(&pixels, w as u32, h as u32)?,
+            CapturedWindowBgra {
+                bgra: pixels,
+                width: w as u32,
+                height: h as u32,
+            },
             false,
             Some(geometry),
         ));
@@ -833,7 +944,11 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
         match screenshot_window_via_wgc_checked(hwnd_raw) {
             Ok((pixels, w, h, geometry)) => {
                 return Ok((
-                    cua_driver_core::image_utils::encode_bgra_to_png(&pixels, w, h)?,
+                    CapturedWindowBgra {
+                        bgra: pixels,
+                        width: w,
+                        height: h,
+                    },
                     false, // WGC reads target's own pixels — never occluded by definition
                     Some(geometry),
                 ));
@@ -993,7 +1108,11 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
         match screenshot_window_via_wgc_checked(hwnd_raw) {
             Ok((alt_pixels, w, h, geometry)) => {
                 return Ok((
-                    cua_driver_core::image_utils::encode_bgra_to_png(&alt_pixels, w, h)?,
+                    CapturedWindowBgra {
+                        bgra: alt_pixels,
+                        width: w,
+                        height: h,
+                    },
                     false,
                     Some(geometry),
                 ));
@@ -1008,16 +1127,15 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
         }
     }
 
-    // BGRA → PNG via the shared `image_utils::encode_bgra_to_png`
-    // helper (extracted from this file 2026-05; was a hand-rolled
-    // uncompressed-PNG path that produced ~5x larger output. The
-    // `image` crate's encoder is already a workspace dep so the
-    // smaller output is free).
     // PrintWindow itself reads from the target's own DC, so the bitmap
     // we return here is the target's pixels even when occluded — no
     // occluded warning needed on this path.
     Ok((
-        cua_driver_core::image_utils::encode_bgra_to_png(&pixels, w as u32, h as u32)?,
+        CapturedWindowBgra {
+            bgra: pixels,
+            width: w as u32,
+            height: h as u32,
+        },
         false,
         (!mostly_black).then_some(cropped_geometry),
     ))

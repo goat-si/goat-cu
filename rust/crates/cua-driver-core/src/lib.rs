@@ -184,6 +184,7 @@ pub mod tool_activity;
 pub mod tool_args;
 pub mod tool_schema;
 pub mod tree_boundary;
+pub mod tree_diff;
 pub mod type_pacing;
 pub mod ui_tree_revision;
 pub mod unsupported_platform;

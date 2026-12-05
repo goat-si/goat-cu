@@ -426,7 +426,8 @@ impl Tool for GetWindowStateTool {
                 "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge limit for the returned screenshot, in pixels (aspect ratio preserved). Explicit values override configured behavior; 0 returns native resolution. Omit to preserve the configured default."},
-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."}
+                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."},
+                "include_ocr":{"type":"boolean","description":"Optional Windows.Media.Ocr text grounding over the window surface. Set true to run OCR and return additive `ocr_matches` in screenshot pixel coordinates; set false to disable automatic fallback. Omitted runs OCR automatically only when `query` is set, UIA returns 0 matches on a sparse tree (<= 3 elements), and the window is visible, non-minimized, and not protected."}
             },"additionalProperties":false})),
             // Swift annotation: idempotent: false (each call is a fresh snapshot).
             read_only: true, destructive: false, idempotent: false, open_world: false,
@@ -543,6 +544,7 @@ impl Tool for GetWindowStateTool {
             Err(refusal) => return refusal,
         };
         let query = args.opt_str("query");
+        let include_ocr = args.get("include_ocr").and_then(|v| v.as_bool());
         let session_id = args.opt_str("_session_id");
         let screenshot_out_file = args.opt_str("screenshot_out_file");
         // `display_only` is the public form of the internal observation-only
@@ -609,13 +611,12 @@ impl Tool for GetWindowStateTool {
                 } else {
                     crate::uia::snapshot::SnapshotKind::Uia
                 };
+                let was_minimized = iconic_before || crate::input::window_is_iconic(hwnd);
                 let payload = crate::uia::snapshot::UiaSnapshot::from_nodes(&mut tree.nodes, kind)
-                    .with_read_while_minimized(
-                        iconic_before || crate::input::window_is_iconic(hwnd),
-                    );
+                    .with_read_while_minimized(was_minimized);
                 let capture =
                     crate::process_instance::instance_capture(pid, identity_before, identity_after);
-                (tree, payload, budget.outcome(), capture)
+                (tree, payload, budget.outcome(), capture, was_minimized)
             });
             let started = std::time::Instant::now();
             let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
@@ -646,6 +647,7 @@ impl Tool for GetWindowStateTool {
                         payload,
                         walk,
                         crate::process_instance::walk_timed_out_capture(),
+                        crate::input::window_is_iconic(hwnd),
                     ))
                 }
             }
@@ -671,8 +673,9 @@ impl Tool for GetWindowStateTool {
             let mut shot_capture = None;
             let (screenshot, screenshot_err) = if do_shot {
                 let identity_before = crate::process_instance::probe(pid, hwnd);
+                let ocr_fp_before = crate::ocr::window_fingerprint(hwnd);
                 let pre = crate::capture::read_live_frame(hwnd).ok();
-                let capture = crate::capture::screenshot_window_with_geometry(hwnd);
+                let capture = crate::capture::screenshot_window_bgra_with_geometry(hwnd);
                 let post = crate::capture::read_live_frame(hwnd).ok();
                 let identity_after = crate::process_instance::probe(pid, hwnd);
                 shot_capture = Some(crate::process_instance::instance_capture(
@@ -686,8 +689,12 @@ impl Tool for GetWindowStateTool {
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
                 match capture {
-                    Ok((raw, geometry)) => {
-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                    Ok((bgra, geometry)) => {
+                        let native_w = bgra.width;
+                        let native_h = bgra.height;
+                        let raw = cua_driver_core::image_utils::encode_bgra_to_png(
+                            &bgra.bgra, native_w, native_h,
+                        )?;
                         let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
                         basis_result = Some(cua_driver_core::basis_capture::build_capture_basis(
@@ -706,13 +713,33 @@ impl Tool for GetWindowStateTool {
                         if let Some(ref path) = out_file {
                             std::fs::write(path, &png)?;
                             (
-                                Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
+                                Some((
+                                    None,
+                                    Some(path.clone()),
+                                    w,
+                                    h,
+                                    native_w,
+                                    native_h,
+                                    png,
+                                    bgra,
+                                    ocr_fp_before,
+                                )),
                                 None,
                             )
                         } else {
                             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
                             (
-                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
+                                Some((
+                                    Some(B64.encode(&png)),
+                                    None,
+                                    w,
+                                    h,
+                                    native_w,
+                                    native_h,
+                                    png,
+                                    bgra,
+                                    ocr_fp_before,
+                                )),
                                 None,
                             )
                         }
@@ -765,17 +792,27 @@ impl Tool for GetWindowStateTool {
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
                 let screenshot_scale = screenshot_opt
                     .as_ref()
-                    .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
+                    .map(|(_, _, w, _, native_w, _, _, _, _)| *native_w as f64 / *w as f64);
+                let delivered_screenshot_dims = screenshot_opt
+                    .as_ref()
+                    .map(|(_, _, w, h, _, _, _, _, _)| (*w, *h));
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
+                let mut uia_total_elements = 0usize;
+                let mut uia_matched_elements = 0usize;
+                let mut window_has_secure_field = false;
+                let mut window_was_minimized = false;
 
-                if let Some((tr, payload, walk, instance_capture)) = tree_opt {
+                if let Some((tr, payload, walk, instance_capture, was_minimized)) = tree_opt {
+                    window_was_minimized = was_minimized;
+                    window_has_secure_field = tr.nodes.iter().any(|n| n.is_password == Some(true));
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
                         .iter()
                         .filter(|n| n.element_index.is_some())
                         .count();
+                    uia_total_elements = count;
                     let mut header = format!("window_id={hwnd} pid={pid} elements={count}\n");
                     if let Some(note) = walk.note() {
                         header.push_str(&note);
@@ -850,7 +887,7 @@ impl Tool for GetWindowStateTool {
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
                     let elements = match screenshot_opt.as_ref() {
-                        Some((_, _, w, _, native_w, _, _)) if *native_w > 0 => {
+                        Some((_, _, w, _, native_w, _, _, _, _)) if *native_w > 0 => {
                             let (ox, oy) = bitmap_to_screen(hwnd, 0, 0);
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
@@ -860,6 +897,7 @@ impl Tool for GetWindowStateTool {
                         }
                         _ => elements,
                     };
+                    uia_matched_elements = elements.len();
                     structured["total_element_count"] = json!(count);
                     structured["returned_element_count"] = json!(elements.len());
                     structured["elements"] = json!(elements);
@@ -1004,7 +1042,11 @@ impl Tool for GetWindowStateTool {
                         structured["basis_unavailable_reason"] = json!(reason);
                     }
                 }
-                if let Some((b64_opt, file_path, w, h, native_w, native_h, png)) = screenshot_opt {
+                let mut ocr_bgra_opt = None;
+                if let Some((b64_opt, file_path, w, h, native_w, native_h, png, bgra, ocr_fp)) =
+                    screenshot_opt
+                {
+                    ocr_bgra_opt = ocr_fp.map(|fp| (bgra, fp));
                     let capture_id = if !observation_only {
                         if let Some(bridge) = &state.capture_bridge {
                             let geometry = match crate::capture_admission::CaptureGeometry::new(
@@ -1122,6 +1164,49 @@ impl Tool for GetWindowStateTool {
                     .with_structured(structured);
                 }
 
+                if !display_only
+                    && crate::ocr::should_run_window_ocr(
+                        include_ocr,
+                        query.as_deref(),
+                        uia_total_elements,
+                        uia_matched_elements,
+                        window_was_minimized,
+                    )
+                {
+                    let ocr_outcome = if window_has_secure_field {
+                        crate::ocr::OcrWindowOutcome::Refused {
+                            code: "secure_field_present",
+                            reason: "OCR refused because the window contains a password/secure field"
+                                .to_owned(),
+                        }
+                    } else {
+                        let ocr_query = query.clone();
+                        let ocr_bgra = ocr_bgra_opt.take();
+                        let ocr_task = tokio::task::spawn_blocking(move || {
+                            crate::ocr::recognize_window_ocr(
+                                hwnd,
+                                ocr_query.as_deref(),
+                                ocr_bgra.as_ref().map(|(bgra, fp)| (bgra, fp.clone())),
+                            )
+                        });
+                        match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, ocr_task).await {
+                            Ok(Ok(outcome)) => outcome,
+                            Ok(Err(e)) => crate::ocr::OcrWindowOutcome::Unavailable(format!(
+                                "OCR task panicked: {e}"
+                            )),
+                            Err(_) => crate::ocr::OcrWindowOutcome::Unavailable(format!(
+                                "OCR did not finish within {}s",
+                                UIA_SCREENSHOT_TIMEOUT.as_secs()
+                            )),
+                        }
+                    };
+                    crate::ocr::apply_ocr_outcome_to_structured(
+                        &mut structured,
+                        ocr_outcome,
+                        delivered_screenshot_dims,
+                    );
+                }
+
                 if display_only {
                     cua_driver_core::window_state_view::mark_display_only(&mut structured);
                 }
@@ -1193,6 +1278,10 @@ mod display_only_tests {
         };
         assert_eq!(
             tool.def().input_schema["properties"]["display_only"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            tool.def().input_schema["properties"]["include_ocr"]["type"],
             "boolean"
         );
     }
