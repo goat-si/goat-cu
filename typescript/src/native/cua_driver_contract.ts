@@ -726,6 +726,54 @@ const FfiConverterTypeActionRoute = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * What the driver observed of the target application's own end-of-edit after
+ * a value-setting action.
+ */
+export enum ActionCommit {
+    /**
+     * The edit session was observed to end with the written value in place.
+     */
+    Committed,
+    /**
+     * The commit gesture could not be dispatched, or the application replaced
+     * the written value at its end-of-edit.
+     */
+    NotCommitted,
+    /**
+     * The value survived the gesture, but the only evidence is an
+     * accessibility read-back. A control whose value is a binding target
+     * echoes that read-back whether or not the application took the value.
+     */
+    Unproven
+}
+
+const FfiConverterTypeActionCommit = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = ActionCommit;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return ActionCommit.Committed;
+                case 2: return ActionCommit.NotCommitted;
+                case 3: return ActionCommit.Unproven;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case ActionCommit.Committed: return ordinalConverter.write(1, into);
+                case ActionCommit.NotCommitted: return ordinalConverter.write(2, into);
+                case ActionCommit.Unproven: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 export type ActionSelectedTextRange = {
     location: bigint,
     length: bigint,
@@ -1040,6 +1088,10 @@ export type ActionResult = {
      */
     error?: ActionError,
     /**
+     * End-of-edit verdict, currently published by macOS text actions.
+     */
+    committed?: ActionCommit,
+    /**
      * What to do next, in one short sentence. Present when the effect is
      * `unverifiable` or `suspected_noop`, so an unconfirmed action points at
      * the next step instead of leaving the agent to guess. Also carries a
@@ -1101,6 +1153,7 @@ export type ActionResult = {
  */
 export const ActionResult = (() => {
     const defaults = () => ({
+        committed: undefined,
     });
     const create = (() => {
         return uniffiCreateRecord<ActionResult, ReturnType<typeof defaults>>(defaults);
@@ -1127,6 +1180,7 @@ const FfiConverterTypeActionResult = (() => {
                 warning: FfiConverterOptionalString.read(from),
                 focusRestoration: FfiConverterOptionalTypeActionFocusRestoration.read(from),
                 error: FfiConverterOptionalTypeActionError.read(from),
+                committed: FfiConverterOptionalTypeActionCommit.read(from),
                 hint: FfiConverterOptionalString.read(from),
                 nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
                 fastPath: FfiConverterOptionalString.read(from),
@@ -1153,6 +1207,7 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalString.write(value.warning, into);
             FfiConverterOptionalTypeActionFocusRestoration.write(value.focusRestoration, into);
             FfiConverterOptionalTypeActionError.write(value.error, into);
+            FfiConverterOptionalTypeActionCommit.write(value.committed, into);
             FfiConverterOptionalString.write(value.hint, into);
             FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
             FfiConverterOptionalString.write(value.fastPath, into);
@@ -1178,6 +1233,7 @@ const FfiConverterTypeActionResult = (() => {
              FfiConverterOptionalString.allocationSize(value.warning) +
              FfiConverterOptionalTypeActionFocusRestoration.allocationSize(value.focusRestoration) +
              FfiConverterOptionalTypeActionError.allocationSize(value.error) +
+             FfiConverterOptionalTypeActionCommit.allocationSize(value.committed) +
              FfiConverterOptionalString.allocationSize(value.hint) +
              FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
              FfiConverterOptionalString.allocationSize(value.fastPath) +
@@ -4508,7 +4564,15 @@ export type WindowInfo = {
     minimized?: boolean,
     currentSpaceId?: bigint,
     onCurrentSpace?: boolean,
-    spaceIds?: Array<bigint>
+    spaceIds?: Array<bigint>,
+    /**
+     * What the window is when it is not an ordinary application window.
+     * `"window_sharing_indicator"` marks the indicator macOS attaches to an
+     * app while something captures it: it is listed so callers can see the
+     * capture, but it is not one of the app's windows. Omitted for ordinary
+     * windows.
+     */
+    kind?: string
 }
 
 /**
@@ -4516,6 +4580,7 @@ export type WindowInfo = {
  */
 export const WindowInfo = (() => {
     const defaults = () => ({
+        kind: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowInfo, ReturnType<typeof defaults>>(defaults);
@@ -4543,7 +4608,8 @@ const FfiConverterTypeWindowInfo = (() => {
                 minimized: FfiConverterOptionalBoolean.read(from),
                 currentSpaceId: FfiConverterOptionalUInt64.read(from),
                 onCurrentSpace: FfiConverterOptionalBoolean.read(from),
-                spaceIds: FfiConverterOptionalSequenceUInt64.read(from)
+                spaceIds: FfiConverterOptionalSequenceUInt64.read(from),
+                kind: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -4559,6 +4625,7 @@ const FfiConverterTypeWindowInfo = (() => {
             FfiConverterOptionalUInt64.write(value.currentSpaceId, into);
             FfiConverterOptionalBoolean.write(value.onCurrentSpace, into);
             FfiConverterOptionalSequenceUInt64.write(value.spaceIds, into);
+            FfiConverterOptionalString.write(value.kind, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt64.allocationSize(value.windowId) +
@@ -4572,7 +4639,8 @@ const FfiConverterTypeWindowInfo = (() => {
              FfiConverterOptionalBoolean.allocationSize(value.minimized) +
              FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId) +
              FfiConverterOptionalBoolean.allocationSize(value.onCurrentSpace) +
-             FfiConverterOptionalSequenceUInt64.allocationSize(value.spaceIds);
+             FfiConverterOptionalSequenceUInt64.allocationSize(value.spaceIds) +
+             FfiConverterOptionalString.allocationSize(value.kind);
 
         }
     };
@@ -6176,7 +6244,13 @@ export type ScrollInput = {
      */
     session?: string,
     by?: ScrollBy,
-    amount?: bigint
+    amount?: bigint,
+    /**
+     * `background` keeps the user's pointer and focus; `foreground` may use the real pointer.
+     * A desktop target scrolls with the real pointer, so it refuses `background` with
+     * `background_unavailable`; pass `foreground` there, as for a desktop click.
+     */
+    deliveryMode?: InputDeliveryMode
 }
 
 /**
@@ -6184,6 +6258,7 @@ export type ScrollInput = {
  */
 export const ScrollInput = (() => {
     const defaults = () => ({
+        deliveryMode: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<ScrollInput, ReturnType<typeof defaults>>(defaults);
@@ -6207,7 +6282,8 @@ const FfiConverterTypeScrollInput = (() => {
                 scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from),
                 by: FfiConverterOptionalTypeScrollBy.read(from),
-                amount: FfiConverterOptionalUInt64.read(from)
+                amount: FfiConverterOptionalUInt64.read(from),
+                deliveryMode: FfiConverterOptionalTypeInputDeliveryMode.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -6219,6 +6295,7 @@ const FfiConverterTypeScrollInput = (() => {
             FfiConverterOptionalString.write(value.session, into);
             FfiConverterOptionalTypeScrollBy.write(value.by, into);
             FfiConverterOptionalUInt64.write(value.amount, into);
+            FfiConverterOptionalTypeInputDeliveryMode.write(value.deliveryMode, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterFloat64.allocationSize(value.x) +
@@ -6228,7 +6305,8 @@ const FfiConverterTypeScrollInput = (() => {
              FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalTypeScrollBy.allocationSize(value.by) +
-             FfiConverterOptionalUInt64.allocationSize(value.amount);
+             FfiConverterOptionalUInt64.allocationSize(value.amount) +
+             FfiConverterOptionalTypeInputDeliveryMode.allocationSize(value.deliveryMode);
 
         }
     };
@@ -8454,6 +8532,9 @@ const FfiConverterOptionalTypeActionFocusRestoration = new FfiConverterOptional(
 // FfiConverter for ActionError | undefined
 const FfiConverterOptionalTypeActionError = new FfiConverterOptional(FfiConverterTypeActionError);
 
+// FfiConverter for ActionCommit | undefined
+const FfiConverterOptionalTypeActionCommit = new FfiConverterOptional(FfiConverterTypeActionCommit);
+
 // FfiConverter for ActionNextCall | undefined
 const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 
@@ -8674,6 +8755,7 @@ function uniffiEnsureInitialized() {
 export default Object.freeze({
   initialize: uniffiEnsureInitialized,
   converters: {
+    FfiConverterTypeActionCommit,
     FfiConverterTypeActionDelivery,
     FfiConverterTypeActionDeliveryMode,
     FfiConverterTypeActionEffect,

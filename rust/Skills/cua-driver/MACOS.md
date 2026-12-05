@@ -99,8 +99,14 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   activation intent and raises its window to be key. Even when
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
-  `browser_navigate`; otherwise use `launch_app({bundle_id, urls})`
-  to create a separately addressable window. Do not emulate navigation
+  `browser_navigate`; otherwise, in Chrome, open a window of your own
+  with `launch_app` and `creates_new_application_instance: true`,
+  `additional_arguments: ["--new-window", url]` (plus
+  `--profile-directory=<profile>` for a specific profile), then diff
+  `list_windows` before and after to find its window ID. Use the pid and
+  window ID from that diff, not the ones `launch_app` returns. With Chrome
+  already running, `launch_app({bundle_id, urls})` opens a tab in the
+  user's frontmost window, not a separate one. Do not emulate navigation
   by writing the omnibox and pressing Return in a background window.
 - **Tab-switching shortcuts in browsers (`⌘1..⌘9`, `⌘]`, `⌘[`,
   `⌘⇧[`, `⌘⇧]`) are visibly disruptive even when delivered to a
@@ -108,7 +114,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   the window re-renders the new tab's content, and the user sees their
   tabs flipping. The typed browser route can inspect and mutate a returned
   `tab_id` without driving this native shortcut. For unsupported browsers,
-  prefer separately addressable windows over visible tab switching.
+  prefer a window of your own over visible tab switching; the
+  `--new-window` route above is for Chrome only.
 
 Reading frontmost state is fine (`osascript -e 'tell application
 "System Events" to get name of first application process whose
@@ -123,10 +130,13 @@ app's focused and main window must identify the requested window before menu
 lookup and again before dispatch. When another window of the app is key, the
 requested window is first made key inside the app with a focus record (no
 activation, no raise, the user's window keeps key); a context that still does
-not read back as the requested window is refused with `window_not_key`. A
-requested window ID alone does not bind the app-wide menu, and the tool never
-runs the command against another document. If macOS keeps the item disabled
-for a background app it refuses with `background_unavailable`, effect
+not read back as the requested window is refused with `window_not_key`, and the
+refusal names the app's key window, when it can be read, as `key_window_id`.
+Retry an app-wide command (View, Window, Help) in the background bound to that
+window; use the foreground only for a command about the requested window's own
+document. A requested window ID alone does not bind the app-wide menu, and the
+tool never runs the command against another document. If macOS keeps the item
+disabled for a background app it refuses with `background_unavailable`, effect
 `refused`: nothing was sent. Use the window's own control by element instead
 (its close button for Close Window), or, if the user allows it,
 `bring_to_front` first.

@@ -1154,6 +1154,42 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     crate::routes::routes().capture_display()
 }
 
+/// How much of the screen a desktop capture shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayCoverage {
+    /// What the screen shows.
+    #[default]
+    Screen,
+    /// The X11 top-level windows only: the X server refused to read its root
+    /// window (rootless Xwayland), and no compositor route captured the
+    /// screen, as on WSLg's Weston. Native Wayland windows are missing.
+    X11WindowsOnly,
+}
+
+impl DisplayCoverage {
+    /// The `capture_coverage` value a tool reports for a partial capture.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::X11WindowsOnly => "x11_windows_only",
+        }
+    }
+}
+
+thread_local! {
+    /// The coverage of the last X11 root capture on this thread.
+    static X11_ROOT_COVERAGE: std::cell::Cell<DisplayCoverage> =
+        const { std::cell::Cell::new(DisplayCoverage::Screen) };
+}
+
+/// [`screenshot_display_bytes`] and how much of the screen it shows.
+pub fn screenshot_display_bytes_with_coverage() -> Result<(Vec<u8>, DisplayCoverage)> {
+    // Every display route runs on the calling thread.
+    X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
+    let png = screenshot_display_bytes()?;
+    Ok((png, X11_ROOT_COVERAGE.with(|c| c.get())))
+}
+
 /// The X11 root window: the last display capture route on every desktop.
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     crate::desktop_capture_guard::complete_capture(
@@ -1200,9 +1236,12 @@ fn screenshot_display_bytes_x11_inner() -> Result<Vec<u8>> {
         Ok(rgba) => rgba,
         // An Xwayland-only composite omits native Wayland surfaces, so it
         // cannot be published as an actionable full-desktop screenshot.
-        Err(e) if is_root_unreadable(&e) => return Err(e.context(
-            "rootless Xwayland cannot provide a complete desktop capture; use compositor capture",
-        )),
+        Err(e) if is_root_unreadable(&e) => {
+            X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::X11WindowsOnly));
+            return Err(e.context(
+                "rootless Xwayland cannot provide a complete desktop capture; use compositor capture",
+            ));
+        }
         Err(e) => return Err(e),
     };
     cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
@@ -2491,7 +2530,8 @@ mod tests {
     /// screen, stacked as the server stacks them. Run it under rootless
     /// Xwayland (`Xwayland -rootless` inside a Wayland compositor, where a
     /// root `GetImage` fails with BadMatch, #2932) and under Xvfb (where the
-    /// root is read directly).
+    /// root is read directly). Only the composed frame reports
+    /// [`DisplayCoverage::X11WindowsOnly`].
     #[test]
     #[ignore = "requires a live X11 server (Xvfb or rootless Xwayland)"]
     fn live_desktop_capture_shows_stacked_windows_at_their_screen_position() {
@@ -2569,7 +2609,15 @@ mod tests {
             conn.sync().unwrap();
             return;
         }
+        X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
         let png = screenshot_display_bytes_x11().expect("desktop capture");
+        // A frame composed from the X11 windows says so (#7582).
+        let expected = if x11_root_unreadable().expect("root probe") {
+            DisplayCoverage::X11WindowsOnly
+        } else {
+            DisplayCoverage::Screen
+        };
+        assert_eq!(X11_ROOT_COVERAGE.with(|c| c.get()), expected);
         let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .expect("decode")
             .to_rgb8();

@@ -12,6 +12,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::action_record::EscalationKind;
 use crate::protocol::ToolResult;
 
 /// Closed vocabulary of browser refusal codes. Additive-only: renaming
@@ -128,6 +129,37 @@ impl BrowserRefusalCode {
             Self::BrowserSecretHeld => "browser_secret_held",
             Self::BrowserSecretFillHostOnly => "browser_secret_fill_host_only",
             Self::BrowserSecretFillRefused => "browser_secret_fill_refused",
+        }
+    }
+
+    /// What a caller does next after an action refused with this code.
+    pub fn escalation(self) -> Option<EscalationKind> {
+        match self {
+            Self::BrowserConsentRequired
+            | Self::BrowserConsentRevoked
+            | Self::BrowserOriginOutsideScope
+            | Self::BrowserOriginScopeRequired => Some(EscalationKind::RequestPermission),
+            Self::BrowserRequiresSetup
+            | Self::BrowserRouteUnavailable
+            | Self::BrowserEndpointOwnerMismatch
+            | Self::BrowserReconnectExhausted => Some(EscalationKind::PrepareSession),
+            Self::BrowserBindingAmbiguous
+            | Self::BrowserBindingStale
+            | Self::BrowserWrongTargetRefused
+            | Self::BrowserTabRequired
+            | Self::BrowserTabNotFound
+            | Self::BrowserRefStale
+            | Self::BrowserInputTrustUnavailable
+            | Self::BrowserActionUnavailable => Some(EscalationKind::RefreshPageState),
+            // A delivered prefix is reported as `effect: partial` with its
+            // delivered count; verification decides whether to stop.
+            Self::BrowserInputIncomplete
+            | Self::BackgroundUnavailable
+            | Self::BrowserBatchRefused
+            | Self::BrowserProcessProtected
+            | Self::BrowserSecretHeld
+            | Self::BrowserSecretFillHostOnly
+            | Self::BrowserSecretFillRefused => None,
         }
     }
 }

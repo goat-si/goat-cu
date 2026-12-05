@@ -489,8 +489,8 @@ extern "C" {
 
 /// Like `click_at_xy` but also targets a specific window. Foreground delivery
 /// uses the supplied window-local point with one public pid post. Background
-/// delivery stamps the window-local point on macOS 27+, or the screen point
-/// before, through SkyLight with a public fallback if the symbol is unavailable.
+/// delivery stamps the window-local point through SkyLight, with a public
+/// fallback if the symbol is unavailable.
 // The flattened arguments mirror the native event fields used by existing callers.
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_with_window_local(
@@ -554,6 +554,39 @@ pub fn click_at_xy_with_window_local_checked(
     }
 }
 
+/// A single left click routed like [`click_at_xy_with_window_local`] that asks
+/// `still_target` once more after the cursor primers settle, right before the
+/// target mouse-down. Returns `Ok(false)`, with no button event at the target
+/// point, when it answers no, so a hover change during priming cannot turn the
+/// click onto whatever replaced the target.
+#[allow(clippy::too_many_arguments)]
+pub fn click_at_xy_with_window_local_if(
+    pid: i32,
+    x: f64,
+    y: f64,
+    wx: f64,
+    wy: f64,
+    wid: u32,
+    delivery: WindowClickDelivery,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    match delivery {
+        WindowClickDelivery::Background => {
+            click_at_xy_chromium_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
+        }
+        WindowClickDelivery::Foreground => click_at_xy_inner_if(
+            pid,
+            (x, y),
+            Some((wx, wy)),
+            Some(wid),
+            1,
+            &[],
+            MousePostMode::PublicOnly,
+            still_target,
+        ),
+    }
+}
+
 /// `screen` is the click point in screen coordinates.
 #[allow(clippy::too_many_arguments)]
 fn click_at_xy_inner(
@@ -566,6 +599,56 @@ fn click_at_xy_inner(
     post_mode: MousePostMode,
     before_target: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    click_at_xy_inner_checked(
+        pid,
+        screen,
+        window_local,
+        wid,
+        count,
+        modifiers,
+        post_mode,
+        before_target,
+        &|| true,
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_inner_if(
+    pid: i32,
+    screen: (f64, f64),
+    window_local: Option<(f64, f64)>,
+    wid: Option<u32>,
+    count: usize,
+    modifiers: &[&str],
+    post_mode: MousePostMode,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    click_at_xy_inner_checked(
+        pid,
+        screen,
+        window_local,
+        wid,
+        count,
+        modifiers,
+        post_mode,
+        &mut no_target_check,
+        still_target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_inner_checked(
+    pid: i32,
+    screen: (f64, f64),
+    window_local: Option<(f64, f64)>,
+    wid: Option<u32>,
+    count: usize,
+    modifiers: &[&str],
+    post_mode: MousePostMode,
+    before_target: &mut dyn FnMut() -> anyhow::Result<()>,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -621,6 +704,9 @@ fn click_at_xy_inner(
             }
             .into());
         }
+        if !still_target() {
+            return Ok(false);
+        }
 
         for (pair_index, (down, up)) in pairs.into_iter().enumerate() {
             let click_state = (pair_index + 1) as i64;
@@ -657,7 +743,7 @@ fn click_at_xy_inner(
                 std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -720,8 +806,8 @@ fn prepare_background_pixel_click_with_settle(pid: i32, wid: u32, settle: bool) 
 ///  - f40 = target pid   (Chromium synthetic-event filter)
 ///  - f51 / f91 / f92 = CGWindowID (window routing)
 ///  - f58 = constant click-group ID across all events (gesture coalescing)
-///  - `CGEventSetWindowLocation` per-event (window-local point on macOS 27+,
-///    screen point before; see `window_location_is_window_local`)
+///  - `CGEventSetWindowLocation` per-event: the window-local point, as
+///    WindowServer stamps a real click; the off-screen primer keeps (-1, -1)
 ///
 /// Uses the SkyLight route required by Chromium-compatible targets, with the
 /// public API only as a fallback when the private symbol is unavailable.
@@ -745,17 +831,13 @@ struct ChromiumClickRouteStep {
     delay_after_ms: u64,
 }
 
-/// Whether WindowServer hands the `CGEventSetWindowLocation` stamp of a
-/// pid-routed click to the target as its window-local point. macOS 27 does:
-/// a screen-point stamp arrives as `locationInWindow == (screen_x, height -
-/// screen_y)`, so the click lands shifted by the window's origin (AppKit,
-/// Chromium and GPUI windows alike). Earlier releases derived the local point
-/// from the screen stamp themselves.
+/// Whether the background drag stamps the window-local point as its
+/// `CGEventSetWindowLocation` (macOS 27+) rather than the screen point. On
+/// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
+/// height - screen_y)`, so the drag lands shifted by the window's origin.
 ///
 /// A version that cannot be read stamps the window-local point: that is the
-/// current-release behavior, and a screen-point stamp misses by the window
-/// origin there (a background click on Finder's Applications row opened
-/// AirDrop).
+/// current-release behavior.
 fn window_location_is_window_local() -> bool {
     static WINDOW_LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINDOW_LOCAL.get_or_init(|| {
@@ -775,27 +857,30 @@ const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
 /// was never bisected on Chrome, Electron and GPUI.
 const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 
+impl ChromiumClickRouteStep {
+    /// The first button event at the target point; everything before it is the
+    /// cursor primer and the off-screen activation primer.
+    fn is_first_target_down(&self) -> bool {
+        self.kind == ChromiumClickEventKind::Down && self.phase == 3 && self.click_state == 1
+    }
+}
+
 fn chromium_click_route_plan(
     screen_x: f64,
     screen_y: f64,
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
-    window_local: bool,
 ) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
-    let stamped_target = if window_local {
-        (win_local_x, win_local_y)
-    } else {
-        screen_target
-    };
+    let local_target = (win_local_x, win_local_y);
     let off_screen = (-1.0, -1.0);
     let mut steps = vec![
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Move,
             event_location: screen_target,
-            skylight_window_location: stamped_target,
-            public_window_location: stamped_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
             click_state: 0,
             phase: 2,
             button_number: 0,
@@ -832,8 +917,8 @@ fn chromium_click_route_plan(
         steps.push(ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Down,
             event_location: screen_target,
-            skylight_window_location: stamped_target,
-            public_window_location: stamped_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
             click_state,
             phase: 3,
             button_number: 0,
@@ -843,8 +928,8 @@ fn chromium_click_route_plan(
         steps.push(ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
             event_location: screen_target,
-            skylight_window_location: stamped_target,
-            public_window_location: stamped_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
             click_state,
             phase: 3,
             button_number: 0,
@@ -861,16 +946,9 @@ fn background_pixel_tool_route_plan(
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
-    window_local: bool,
 ) -> Vec<ChromiumClickRouteStep> {
-    let mut plan = chromium_click_route_plan(
-        screen_x,
-        screen_y,
-        win_local_x,
-        win_local_y,
-        count,
-        window_local,
-    );
+    let mut plan =
+        chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
     let pairs = count.clamp(1, 3);
     let mut finished = 0;
     for step in &mut plan {
@@ -886,9 +964,9 @@ fn background_pixel_tool_route_plan(
 }
 
 /// Post the route plan for the Chromium-compatible background left-click
-/// recipe. `CGEvent::new_mouse_event` starts with the screen-space location.
-/// `CGEventSetWindowLocation` carries the window-local point on macOS 27+ and
-/// the screen point before, for both SkyLight and the public PID fallback.
+/// recipe. `CGEvent::new_mouse_event` starts with the screen-space location,
+/// and `CGEventSetWindowLocation` gets the window-local point on both the
+/// SkyLight and the public PID route, the values a real click carries.
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_chromium(
     pid: i32,
@@ -911,6 +989,31 @@ pub fn click_at_xy_chromium(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_chromium_if(
+    pid: i32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    wid: u32,
+    count: usize,
+    modifiers: &[&str],
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    click_at_xy_chromium_plan(
+        pid,
+        (screen_x, screen_y),
+        (win_local_x, win_local_y),
+        wid,
+        count,
+        modifiers,
+        &mut no_target_check,
+        still_target,
+        false,
+    )
+}
+
 fn click_at_xy_chromium_checked(
     pid: i32,
     screen: (f64, f64),
@@ -928,8 +1031,10 @@ fn click_at_xy_chromium_checked(
         count,
         modifiers,
         before_target,
+        &|| true,
         false,
     )
+    .map(drop)
 }
 
 /// The click tool's window-addressed background left-click route.
@@ -951,8 +1056,10 @@ pub fn click_background_pixel_fast(
         count,
         modifiers,
         before_target,
+        &|| true,
         true,
     )
+    .map(drop)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,8 +1071,9 @@ fn click_at_xy_chromium_plan(
     count: usize,
     modifiers: &[&str],
     before_target: &mut dyn FnMut() -> anyhow::Result<()>,
+    still_target: &dyn Fn() -> bool,
     fast: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     click_at_xy_chromium_with(
@@ -976,6 +1084,7 @@ fn click_at_xy_chromium_plan(
         count,
         modifiers,
         before_target,
+        still_target,
         fast,
         &mut std::thread::sleep,
         |event_type, location| {
@@ -993,7 +1102,8 @@ fn click_at_xy_chromium_plan(
 /// [`click_at_xy_chromium`] with the event factory passed in. Every event of
 /// the route plan is created and stamped before the first is posted, so a
 /// factory failure hands nothing to the transport (posting itself cannot
-/// fail). `before_target` runs right before the first target down.
+/// fail). `before_target` and `still_target` run right before the first
+/// target down.
 #[allow(clippy::too_many_arguments)]
 fn click_at_xy_chromium_with(
     pid: i32,
@@ -1003,31 +1113,17 @@ fn click_at_xy_chromium_with(
     count: usize,
     modifiers: &[&str],
     before_target: &mut dyn FnMut() -> anyhow::Result<()>,
+    still_target: &dyn Fn() -> bool,
     fast: bool,
     sleep: &mut dyn FnMut(std::time::Duration),
     mut make_event: impl FnMut(CGEventType, (f64, f64)) -> Result<CGEvent, ()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let window_local = window_location_is_window_local();
     let route_plan = if fast {
-        background_pixel_tool_route_plan(
-            screen_x,
-            screen_y,
-            win_local_x,
-            win_local_y,
-            count,
-            window_local,
-        )
+        background_pixel_tool_route_plan(screen_x, screen_y, win_local_x, win_local_y, count)
     } else {
-        chromium_click_route_plan(
-            screen_x,
-            screen_y,
-            win_local_x,
-            win_local_y,
-            count,
-            window_local,
-        )
+        chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count)
     };
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
@@ -1086,7 +1182,7 @@ fn click_at_xy_chromium_with(
 
     let mut target_checked = false;
     for (sent, (event, step)) in events.into_iter().enumerate() {
-        if step.phase == 3 && !target_checked {
+        if step.is_first_target_down() && !target_checked {
             target_checked = true;
             if let Err(source) = before_target() {
                 return Err(TargetCheckFailed {
@@ -1094,6 +1190,9 @@ fn click_at_xy_chromium_with(
                     source,
                 }
                 .into());
+            }
+            if !still_target() {
+                return Ok(false);
             }
         }
         dispatch_mouse_event(
@@ -1106,7 +1205,7 @@ fn click_at_xy_chromium_with(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Window drag with an observer called for every native pointer position.
@@ -2860,8 +2959,27 @@ mod tests {
         );
     }
 
+    /// The recheck in `click_at_xy_chromium_if` runs once, after both primers
+    /// and before any button event at the target point.
     #[test]
-    fn capture_bound_background_route_preserves_nonzero_origin_hit() {
+    fn background_route_rechecks_the_target_once_before_its_first_down() {
+        for count in [1, 2] {
+            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count);
+            let first: Vec<usize> = plan
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.is_first_target_down())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(first, vec![3], "count {count}");
+            assert!(plan[..3].iter().all(|step| {
+                step.kind == ChromiumClickEventKind::Move || step.event_location == (-1.0, -1.0)
+            }));
+        }
+    }
+
+    #[test]
+    fn background_route_stamps_the_window_local_point_a_real_click_carries() {
         let frame = crate::tools::px_frame::WindowPxFrame {
             bounds: crate::windows::WindowBounds {
                 x: 170.0,
@@ -2878,7 +2996,7 @@ mod tests {
         assert_eq!((screen_x, screen_y), (564.0, 504.0));
         assert_eq!((local_x, local_y), capture_local);
 
-        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1, true);
+        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1);
         assert_eq!(
             plan,
             vec![
@@ -2940,14 +3058,6 @@ mod tests {
             ]
         );
 
-        let screen_to_canvas = (-frame.bounds.x, -frame.bounds.y);
-        let unconverted_journal_point = (
-            capture_local.0 + screen_to_canvas.0,
-            capture_local.1 + screen_to_canvas.1,
-        );
-        assert_eq!(unconverted_journal_point, (224.0, 116.0));
-        assert!(!(292.0..=496.0).contains(&unconverted_journal_point.0));
-
         let delivered = plan
             .iter()
             .find(|step| step.kind == ChromiumClickEventKind::Down && step.phase == 3)
@@ -2965,10 +3075,10 @@ mod tests {
 
     #[test]
     fn macos_27_route_stamps_the_window_local_point() {
-        // macOS 27 reads the stamp as the window-local point: a screen-point
+        // The route stamps the window-local point directly: a screen-point
         // stamp at (564, 504) for a window at (170, 194) would hit (564, 504)
         // inside the window instead of (394, 310).
-        let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, 2, true);
+        let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, 2);
         let targets: Vec<_> = plan
             .iter()
             .filter(|step| step.phase != 1 && step.event_location != (-1.0, -1.0))
@@ -2986,20 +3096,6 @@ mod tests {
         assert_eq!(primers.len(), 2);
         for step in primers {
             assert_eq!(step.skylight_window_location, (-1.0, -1.0));
-        }
-    }
-
-    #[test]
-    fn pre_27_route_stamps_the_screen_point() {
-        let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, 1, false);
-        let targets: Vec<_> = plan
-            .iter()
-            .filter(|step| step.event_location != (-1.0, -1.0))
-            .collect();
-        assert_eq!(targets.len(), 3, "move + one down/up pair");
-        for step in targets {
-            assert_eq!(step.skylight_window_location, (564.0, 504.0));
-            assert_eq!(step.public_window_location, (564.0, 504.0));
         }
     }
 
@@ -3233,7 +3329,7 @@ mod tests {
     #[test]
     fn background_route_plan_has_one_target_pair_per_requested_click() {
         for count in 1..=3 {
-            let plan = chromium_click_route_plan(100.0, 100.0, 10.0, 10.0, count, true);
+            let plan = chromium_click_route_plan(100.0, 100.0, 10.0, 10.0, count);
             let targets: Vec<(ChromiumClickEventKind, i64)> = plan
                 .iter()
                 .filter(|step| step.phase == 3)
@@ -3258,7 +3354,7 @@ mod tests {
     #[test]
     fn background_pixel_tool_route_only_delays_between_target_pairs() {
         for count in 1..=3 {
-            let plan = background_pixel_tool_route_plan(100.0, 100.0, 10.0, 10.0, count, true);
+            let plan = background_pixel_tool_route_plan(100.0, 100.0, 10.0, 10.0, count);
             let delays: Vec<u64> = plan
                 .iter()
                 .filter_map(|step| (step.delay_after_ms != 0).then_some(step.delay_after_ms))
@@ -3341,6 +3437,7 @@ mod tests {
                 count,
                 &[],
                 &mut no_target_check,
+                &|| true,
                 true,
                 &mut |duration| sleeps.push(duration),
                 |kind, location| {
@@ -3363,7 +3460,7 @@ mod tests {
     #[test]
     fn a_background_click_whose_event_creation_fails_hands_nothing_over() {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
-        let events = chromium_click_route_plan(100.0, 100.0, 10.0, 10.0, 2, true).len();
+        let events = chromium_click_route_plan(100.0, 100.0, 10.0, 10.0, 2).len();
         for failing in 0..events {
             let capture = Capture::start(true);
             let mut made = 0;
@@ -3375,6 +3472,7 @@ mod tests {
                 2,
                 &[],
                 &mut no_target_check,
+                &|| true,
                 false,
                 &mut std::thread::sleep,
                 |event_type, location| {

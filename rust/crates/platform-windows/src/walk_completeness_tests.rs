@@ -20,7 +20,7 @@ fn walk_synthetic_tree(
     depth: usize,
     state: &mut WalkState<'_>,
 ) {
-    if !state.enter(depth) {
+    if !state.enter(depth, depth) {
         return;
     }
     for child in &children[node] {
@@ -398,7 +398,7 @@ fn omissions_and_budget_stops_report_their_exact_union() {
         }
         let mut state = WalkState::new(&mut budget, 0);
         state.mark(Omission::ChildrenUnreadable);
-        assert!(!state.enter(0));
+        assert!(!state.enter(0, 0));
         assert!(!state.finish());
         let mut output = serde_json::json!({});
         budget.outcome().apply(&mut output);
@@ -419,7 +419,7 @@ fn omissions_and_budget_stops_report_their_exact_union() {
     }
     let mut budget = WalkBudget::nodes_only(10);
     let mut state = WalkState::new(&mut budget, 0);
-    assert!(!state.enter(1));
+    assert!(!state.enter(1, 1));
     assert!(!state.finish());
     let mut output = serde_json::json!({});
     budget.outcome().apply(&mut output);

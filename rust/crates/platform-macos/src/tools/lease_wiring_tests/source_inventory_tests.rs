@@ -78,7 +78,11 @@ fn check_reviewed_glob_targets(root: &Path) {
         // Re-audited after UTF-16 surrogate-safe range clamping in
         // copy_visible_character_range_string: pure string decoding helper only,
         // no worker launcher or mutating dispatch entry point added.
-        (root.join("ax/bindings.rs"), 13472916632455729979_u64),
+        // Re-audited for upstream v0.73.1 sync: adds gated raise_focused_window_of_pid_if
+        // (same run_ax_mutation path as existing raise_focused_window_of_pid),
+        // synchronous set_range_attr primitive, and deadline-bounded AX window lookup
+        // helpers; no new worker launcher exported.
+        (root.join("ax/bindings.rs"), 3206373862950758016_u64),
         (
             root.join("../../cua-driver-contract/src/vocabulary.rs"),
             7383688377390068226_u64,
