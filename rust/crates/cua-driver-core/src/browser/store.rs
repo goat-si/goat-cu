@@ -27,7 +27,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
-use super::semantic::SemanticDocument;
+use super::semantic::{SemanticBaseline, SemanticDocument};
 use super::types::{
     BindingQuality, EndpointAccessClass, EndpointTransport, ProcessFingerprint, Rect,
 };
@@ -86,7 +86,7 @@ impl BrowserVisibility {
 /// Which frame kind a ref was minted in. Exposed on the wire as a
 /// stable string via [`FrameKind::as_str`]; everything else about the
 /// frame stays internal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameKind {
     /// The tab's main frame (including composed shadow DOM inside it).
     Main,
@@ -240,6 +240,8 @@ pub struct TabRecord {
     pub active: Option<bool>,
     pub generation: u64,
     pub snapshots: HashMap<u64, SnapshotRecord>,
+    /// At most one compact post-redaction semantic_v2 baseline for `diff: true`.
+    pub(crate) semantic_baseline: Option<SemanticBaseline>,
 }
 
 /// One bound browser target: the full evidence set captured at bind
@@ -515,11 +517,12 @@ impl BrowserStore {
             })
     }
 
-    /// Drop every snapshot of one tab (navigation invalidates refs).
+    /// Drop every snapshot of one tab (navigation invalidates refs and diff baseline).
     pub fn invalidate_tab_snapshots(&self, session: &str, target_id: &str, tab_id: &str) {
         self.update_target(session, target_id, |rec| {
             if let Some(tab) = rec.tabs.get_mut(tab_id) {
                 tab.snapshots.clear();
+                tab.semantic_baseline = None;
             }
         });
     }
@@ -638,6 +641,7 @@ mod tests {
                             continuations: HashMap::new(),
                         },
                     )]),
+                    semantic_baseline: None,
                 },
             );
         });

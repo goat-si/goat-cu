@@ -7797,3 +7797,84 @@ async fn browser_key_enforces_allowlist_forbids_closing_chords_and_maps_blink_co
         .await;
     assert_eq!(structured(&ok_fg)["status"], "ok");
 }
+
+#[tokio::test]
+async fn semantic_diff_validates_args_produces_incremental_diff_and_clears_on_navigation() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let state_tool = GetBrowserStateTool::new(f.engine.clone());
+
+    // Invalid combinations rejected.
+    let bad_v1 = state_tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "dom_refs_v1", "diff": true
+        }))
+        .await;
+    assert_eq!(bad_v1.is_error, Some(true));
+
+    let bad_no_snap = state_tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "include_snapshot": false, "include_screenshot": true, "diff": true
+        }))
+        .await;
+    assert_eq!(bad_no_snap.is_error, Some(true));
+
+    // First diff: true falls back cleanly with no_baseline and records baseline.
+    let first = state_tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "semantic_v2", "diff": true
+        }))
+        .await;
+    let s1 = structured(&first);
+    assert_eq!(s1["status"], "ok", "{s1}");
+    assert_eq!(s1["snapshot"]["mode"], "full", "{s1}");
+    assert_eq!(s1["snapshot"]["fallback_reason"], "no_baseline", "{s1}");
+    let first_snap_id = s1["snapshot"]["id"].as_str().unwrap().to_owned();
+    let old_ref = s1["refs"][0]["ref"].as_str().unwrap().to_owned();
+
+    // Second diff: true against identical document emits compact diff mode.
+    let second = state_tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "semantic_v2", "diff": true
+        }))
+        .await;
+    let s2 = structured(&second);
+    assert_eq!(s2["status"], "ok", "{s2}");
+    assert_eq!(s2["snapshot"]["mode"], "diff", "{s2}");
+    assert_eq!(s2["snapshot"]["base_snapshot_id"], first_snap_id, "{s2}");
+    assert_eq!(s2["snapshot"]["fallback_reason"], Value::Null, "{s2}");
+    assert_eq!(s2["diff"]["added"], json!([]));
+    assert_eq!(s2["diff"]["changed"], json!([]));
+    assert_eq!(s2["diff"]["removed"], json!([]));
+
+    // Old refs from the previous snapshot are never revived.
+    let stale_click = BrowserClickTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": old_ref, "session": SESSION
+        }))
+        .await;
+    assert_eq!(structured(&stale_click)["refusal"]["code"], "browser_ref_stale");
+
+    // Navigation clears the stored baseline so next diff: true reports no_baseline again.
+    let nav = BrowserNavigateTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "url": "https://fixture.test/next",
+            "session": SESSION
+        }))
+        .await;
+    assert_eq!(structured(&nav)["status"], "ok");
+
+    let after_nav = state_tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "snapshot_format": "semantic_v2", "diff": true
+        }))
+        .await;
+    let s3 = structured(&after_nav);
+    assert_eq!(s3["snapshot"]["mode"], "full", "{s3}");
+    assert_eq!(s3["snapshot"]["fallback_reason"], "no_baseline", "{s3}");
+}

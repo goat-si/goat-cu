@@ -57,9 +57,9 @@ use super::redaction::{
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
-    build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
-    OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
-    SEMANTIC_COMPUTED_STYLES,
+    build_dom_index, build_layout_index, build_semantic_baseline, compose_accessibility_tree,
+    compute_semantic_diff, parse_viewport, OmissionCounts, SemanticDiffOutcome, SemanticDocument,
+    SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET, SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
     format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
@@ -569,6 +569,7 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub omissions: OmissionCounts,
     pub continuation: Option<String>,
     pub oopif: OopifStatus,
+    pub diff: Option<SemanticDiffOutcome>,
 }
 
 pub(crate) struct BrowserTabScreenshot {
@@ -1818,6 +1819,7 @@ impl BrowserEngine {
                     active: selected_cdp_target_id.map(|selected| selected == c.cdp_target_id),
                     generation: grant.as_ref().map_or(0, |grant| grant.generation),
                     snapshots: HashMap::new(),
+                    semantic_baseline: None,
                 },
             );
         }
@@ -3253,6 +3255,7 @@ impl BrowserEngine {
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
                 oopif,
+                diff: None,
             },
             stored_refs,
         )
@@ -3267,6 +3270,7 @@ impl BrowserEngine {
         scope_ref: Option<&str>,
         query: Option<&str>,
         continuation: Option<&str>,
+        diff_requested: bool,
         require_document_identity: bool,
     ) -> Result<SemanticSnapshotOutcome, BrowserRefusal> {
         if let Some(token) = continuation {
@@ -3540,7 +3544,7 @@ impl BrowserEngine {
         };
         let reported_url = sanitize_url(&url);
         let reported_title = sanitize_and_scrub_text(&title);
-        let (outcome, refs) = self.semantic_outcome(
+        let (mut outcome, refs) = self.semantic_outcome(
             snapshot_id,
             reported_url.clone(),
             reported_title.clone(),
@@ -3550,6 +3554,43 @@ impl BrowserEngine {
             oopif,
             0,
         );
+        let listed_for_baseline: Vec<(String, &SemanticNode)> = outcome
+            .refs
+            .iter()
+            .chain(outcome.content_refs.iter())
+            .map(|item| (item.external.clone(), &item.node))
+            .collect();
+        let current_baseline = build_semantic_baseline(
+            snapshot_id,
+            record.generation,
+            semantic_root_identity.clone(),
+            query.map(str::to_owned),
+            semantic_scope.clone(),
+            &listed_for_baseline,
+        );
+        if diff_requested {
+            let full_size_bytes = outcome.outline.len()
+                + outcome
+                    .refs
+                    .iter()
+                    .chain(outcome.content_refs.iter())
+                    .map(|item| {
+                        item.external.len()
+                            + item.node.role.len()
+                            + item.node.name.as_deref().map_or(0, str::len)
+                            + item.node.value.as_deref().map_or(0, str::len)
+                            + 64
+                    })
+                    .sum::<usize>();
+            let diff_result = compute_semantic_diff(
+                tab.semantic_baseline.as_ref(),
+                &current_baseline,
+                outcome.complete,
+                full_size_bytes,
+            );
+            outcome.diff = Some(diff_result);
+        }
+        let next_baseline = outcome.complete.then_some(current_baseline);
         let continuation_token = outcome.continuation.clone();
         self.store
             .update_target(session, target_id, |stored_target| {
@@ -3570,6 +3611,9 @@ impl BrowserEngine {
                         );
                     }
                     stored_tab.snapshots.clear();
+                    if let Some(baseline) = next_baseline {
+                        stored_tab.semantic_baseline = Some(baseline);
+                    }
                     stored_tab.snapshots.insert(
                         snapshot_id,
                         SnapshotRecord {

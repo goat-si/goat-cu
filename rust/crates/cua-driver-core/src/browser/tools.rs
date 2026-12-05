@@ -695,6 +695,11 @@ impl GetBrowserStateTool {
                         "type": "string",
                         "description": "Opaque continuation minted by an earlier semantic_v2 response."
                     },
+                    "diff": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in incremental semantic_v2 snapshot diff against this tab's previous complete semantic_v2 baseline. Invalid with dom_refs_v1, continuation, or include_snapshot: false."
+                    },
                     "include_screenshot": {
                         "type": "boolean",
                         "default": false,
@@ -807,14 +812,25 @@ impl GetBrowserStateTool {
                     "snapshot_format must be \"dom_refs_v1\" or \"semantic_v2\", got {snapshot_format:?}"
                 ));
         }
+        let diff_requested = match args.get("diff") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => {
+                return ToolResult::error("Field diff has wrong type: expected boolean");
+            }
+        };
         if snapshot_format == "dom_refs_v1"
             && (args.opt_str("scope_ref").is_some()
                 || args.opt_str("query").is_some()
-                || args.opt_str("continuation").is_some())
+                || args.opt_str("continuation").is_some()
+                || diff_requested)
         {
             return ToolResult::error(
-                "scope_ref, query, and continuation require snapshot_format=\"semantic_v2\"",
+                "scope_ref, query, continuation, and diff require snapshot_format=\"semantic_v2\"",
             );
+        }
+        if diff_requested && args.opt_str("continuation").is_some() {
+            return ToolResult::error("diff: true cannot be combined with continuation");
         }
         if snapshot_format == "semantic_v2" {
             let snapshot = match self
@@ -826,66 +842,118 @@ impl GetBrowserStateTool {
                     args.opt_str("scope_ref").as_deref(),
                     args.opt_str("query").as_deref(),
                     args.opt_str("continuation").as_deref(),
+                    diff_requested,
                     require_document_identity,
                 )
                 .await
             {
                 Ok(outcome) => {
-                    let refs = outcome
-                        .refs
-                        .iter()
-                        .map(semantic_ref_value)
-                        .collect::<Vec<_>>();
-                    let content_refs = outcome
-                        .content_refs
-                        .iter()
-                        .map(semantic_ref_value)
-                        .collect::<Vec<_>>();
-                    ToolResult::text(format!(
-                            "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
-                            outcome.snapshot_id,
-                            outcome.url,
-                            refs.len(),
-                            content_refs.len()
-                        ))
-                        .with_structured(json!({
-                            "status": "ok",
-                            "mode": "snapshot",
-                            "target_id": target_id,
-                            "tab_id": tab_id,
-                            "snapshot": {
-                                "id": format!("p{}", outcome.snapshot_id),
-                                "format": "semantic_v2",
-                                "complete": outcome.complete,
-                                "scope": outcome.scope,
-                                "selected_nodes": outcome.selected_nodes,
-                                "total_nodes": outcome.total_nodes,
-                                "node_budget": super::semantic::DEFAULT_SEMANTIC_NODE_BUDGET,
-                                "omitted": {
-                                    "css_hidden": outcome.omissions.css_hidden,
-                                    "offscreen": outcome.omissions.offscreen,
-                                    "page_occluded": outcome.omissions.page_occluded,
-                                    "no_layout": outcome.omissions.no_layout,
-                                    "unknown": outcome.omissions.unknown,
-                                    "budget": outcome.omissions.budget,
-                                    "unprovable_frame": outcome.omissions.unprovable_frame,
-                                    "not_rendered": outcome.omissions.not_rendered,
+                    let mut snapshot_meta = json!({
+                        "id": format!("p{}", outcome.snapshot_id),
+                        "format": "semantic_v2",
+                        "complete": outcome.complete,
+                        "scope": outcome.scope,
+                        "selected_nodes": outcome.selected_nodes,
+                        "total_nodes": outcome.total_nodes,
+                        "node_budget": super::semantic::DEFAULT_SEMANTIC_NODE_BUDGET,
+                        "omitted": {
+                            "css_hidden": outcome.omissions.css_hidden,
+                            "offscreen": outcome.omissions.offscreen,
+                            "page_occluded": outcome.omissions.page_occluded,
+                            "no_layout": outcome.omissions.no_layout,
+                            "unknown": outcome.omissions.unknown,
+                            "budget": outcome.omissions.budget,
+                            "unprovable_frame": outcome.omissions.unprovable_frame,
+                            "not_rendered": outcome.omissions.not_rendered,
+                        },
+                        "continuation": outcome.continuation,
+                        "hint": (outcome.omissions.not_rendered > 0).then_some("Chrome has not rendered this background tab, so this tree is partial. Bring the tab to the front in the browser, then re-run get_browser_state; observation never activates tabs."),
+                    });
+                    match &outcome.diff {
+                        Some(super::semantic::SemanticDiffOutcome::Diff {
+                            base_snapshot_id,
+                            payload,
+                        }) => {
+                            snapshot_meta["mode"] = json!("diff");
+                            snapshot_meta["base_snapshot_id"] =
+                                json!(format!("p{base_snapshot_id}"));
+                            snapshot_meta["fallback_reason"] = Value::Null;
+                            ToolResult::text(format!(
+                                "semantic diff p{} (from p{}) of {}: +{} ~{} -{}",
+                                outcome.snapshot_id,
+                                base_snapshot_id,
+                                outcome.url,
+                                payload.added.len(),
+                                payload.changed.len(),
+                                payload.removed.len(),
+                            ))
+                            .with_structured(json!({
+                                "status": "ok",
+                                "mode": "snapshot",
+                                "target_id": target_id,
+                                "tab_id": tab_id,
+                                "snapshot": snapshot_meta,
+                                "page": {
+                                    "url": outcome.url,
+                                    "title": outcome.title,
                                 },
-                                "continuation": outcome.continuation,
-                                "hint": (outcome.omissions.not_rendered > 0).then_some("Chrome has not rendered this background tab, so this tree is partial. Bring the tab to the front in the browser, then re-run get_browser_state; observation never activates tabs."),
-                            },
-                            "page": {
-                                "url": outcome.url,
-                                "title": outcome.title,
-                            },
-                            "outline": outcome.outline,
-                            "refs": refs,
-                            "content_refs": content_refs,
-                            "oopif": {
-                                "status": outcome.oopif.as_str(),
-                                "frames": outcome.oopif.frames(),
-                            },
-                        }))
+                                "diff": payload.to_json(),
+                                "oopif": {
+                                    "status": outcome.oopif.as_str(),
+                                    "frames": outcome.oopif.frames(),
+                                },
+                            }))
+                        }
+                        other => {
+                            if let Some(super::semantic::SemanticDiffOutcome::Fallback {
+                                base_snapshot_id,
+                                reason,
+                            }) = other
+                            {
+                                snapshot_meta["mode"] = json!("full");
+                                snapshot_meta["base_snapshot_id"] = match base_snapshot_id {
+                                    Some(id) => json!(format!("p{id}")),
+                                    None => Value::Null,
+                                };
+                                snapshot_meta["fallback_reason"] = json!(reason.as_str());
+                            }
+                            let refs = outcome
+                                .refs
+                                .iter()
+                                .map(semantic_ref_value)
+                                .collect::<Vec<_>>();
+                            let content_refs = outcome
+                                .content_refs
+                                .iter()
+                                .map(semantic_ref_value)
+                                .collect::<Vec<_>>();
+                            ToolResult::text(format!(
+                                "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
+                                outcome.snapshot_id,
+                                outcome.url,
+                                refs.len(),
+                                content_refs.len()
+                            ))
+                            .with_structured(json!({
+                                "status": "ok",
+                                "mode": "snapshot",
+                                "target_id": target_id,
+                                "tab_id": tab_id,
+                                "snapshot": snapshot_meta,
+                                "page": {
+                                    "url": outcome.url,
+                                    "title": outcome.title,
+                                },
+                                "outline": outcome.outline,
+                                "refs": refs,
+                                "content_refs": content_refs,
+                                "oopif": {
+                                    "status": outcome.oopif.as_str(),
+                                    "frames": outcome.oopif.frames(),
+                                },
+                            }))
+                        }
+                    }
                 }
                 Err(refusal) => return refusal.to_tool_result(),
             };
@@ -1043,12 +1111,12 @@ impl Tool for GetBrowserStateTool {
                         "include_snapshot: false requires include_screenshot: true",
                     );
                 }
-                if ["snapshot_format", "scope_ref", "query", "continuation"]
+                if ["snapshot_format", "scope_ref", "query", "continuation", "diff"]
                     .iter()
                     .any(|field| present(&args, field))
                 {
                     return invalid_browser_state_arguments(
-                        "snapshot_format, scope_ref, query, and continuation cannot be combined \
+                        "snapshot_format, scope_ref, query, continuation, and diff cannot be combined \
                          with include_snapshot: false",
                     );
                 }
@@ -5560,6 +5628,7 @@ mod tests {
                 "browser_motion_policy",
                 "browser_click",
                 "browser_type",
+                "browser_key",
                 "browser_select",
                 "browser_dialog",
                 "browser_set_input_files",
@@ -5809,6 +5878,7 @@ mod tests {
             ("scope_ref", json!("p1:1")),
             ("query", json!("Reply")),
             ("continuation", json!("next")),
+            ("diff", json!(true)),
         ] {
             let mut args = json!({
                 "target_id": "bt-fixture",
@@ -5820,8 +5890,8 @@ mod tests {
             args[field] = value;
             assert_eq!(
                 invalid_arguments_detail(args).await,
-                "snapshot_format, scope_ref, query, and continuation cannot be combined with \
-                 include_snapshot: false",
+                "snapshot_format, scope_ref, query, continuation, and diff cannot be combined \
+                 with include_snapshot: false",
                 "{field}"
             );
         }
@@ -6476,6 +6546,7 @@ mod tests {
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
+                semantic_baseline: None,
             },
         );
         let target_id = e.store.mint_target(
@@ -6537,6 +6608,7 @@ mod tests {
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
+                semantic_baseline: None,
             },
         );
         // Bound fingerprint has start_time 999; MockPlatform now reports 1.
