@@ -12,7 +12,14 @@
 //! fallbacks, so moving a caller here changes no resolved path.
 
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
+
+/// Stable error token returned when no private per-user lease root is available.
+pub const LEASE_ROOT_UNAVAILABLE_CODE: &str = "lease_root_unavailable";
 
 /// Namespace of the released product.
 pub const RELEASE_NAMESPACE: &str = "cua-driver";
@@ -240,5 +247,409 @@ fn pipe_lock(socket: &str, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
     {
         let _ = env;
         PathBuf::from(format!("{socket}.lock"))
+    }
+}
+
+/// Resolve and validate the private per-user runtime directory used for
+/// cross-process desktop lease locks.
+///
+/// - macOS: resolves `_CS_DARWIN_USER_CACHE_DIR` via `confstr` (ignoring
+///   mutable `TMPDIR`), verifies `st_uid == geteuid()`, `O_NOFOLLOW`, and
+///   mode `0700`, and fails closed (`lease_root_unavailable`) on any error.
+/// - Linux: resolves `$XDG_RUNTIME_DIR` or `/run/user/<euid>` with the same
+///   ownership/mode/symlink invariants. On logind hosts (`/run/systemd/seats`
+///   present), fails closed if absent; otherwise allows a `0700` private
+///   fallback under the user's cache directory. Never falls back to `/tmp`.
+#[cfg(unix)]
+pub fn resolve_private_lease_root() -> io::Result<PathBuf> {
+    let euid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "macos")]
+    {
+        resolve_macos_lease_root_with(darwin_user_cache_dir, euid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let run_user = PathBuf::from(format!("/run/user/{euid}"));
+        let has_logind_seats = Path::new("/run/systemd/seats").exists();
+        let fallback_base = linux_private_fallback_base(&process_env);
+        resolve_linux_lease_root_with(
+            xdg_runtime.as_deref(),
+            &run_user,
+            has_logind_seats,
+            fallback_base.as_deref(),
+            euid,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = euid;
+        Err(lease_root_unavailable(
+            "private per-user lease root is unsupported on this Unix platform",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn lease_root_unavailable(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{LEASE_ROOT_UNAVAILABLE_CODE}: {reason}"),
+    )
+}
+
+#[cfg(unix)]
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes.pop();
+    }
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(unix)]
+fn is_world_tmp_path(path: &Path) -> bool {
+    let clean = strip_trailing_slashes(path);
+    clean == Path::new("/tmp")
+        || clean == Path::new("/private/tmp")
+        || clean == Path::new("/var/tmp")
+        || clean == Path::new("/private/var/tmp")
+}
+
+/// Validate that `dir` exists, is not a symlink (`O_NOFOLLOW`), is a real
+/// directory, is owned by `expected_uid`, and grants zero group/other bits
+/// (`mode & 0o077 == 0`).
+#[cfg(unix)]
+pub fn validate_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let clean = strip_trailing_slashes(dir);
+    if !clean.is_absolute() {
+        return Err(lease_root_unavailable("lease root path must be absolute"));
+    }
+    if is_world_tmp_path(&clean) {
+        return Err(lease_root_unavailable(
+            "world-writable temporary directory cannot serve as a lease root",
+        ));
+    }
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&clean)
+        .map_err(|error| {
+            lease_root_unavailable(format!(
+                "open private directory {}: {error}",
+                clean.display()
+            ))
+        })?;
+    let fd_meta = opened.metadata().map_err(|error| {
+        lease_root_unavailable(format!("stat private directory fd: {error}"))
+    })?;
+    let path_meta = std::fs::symlink_metadata(&clean).map_err(|error| {
+        lease_root_unavailable(format!(
+            "lstat private directory {}: {error}",
+            clean.display()
+        ))
+    })?;
+    if !fd_meta.is_dir()
+        || !path_meta.file_type().is_dir()
+        || fd_meta.uid() != expected_uid
+        || path_meta.uid() != expected_uid
+        || (fd_meta.mode() & 0o077) != 0
+        || (path_meta.mode() & 0o077) != 0
+        || fd_meta.dev() != path_meta.dev()
+        || fd_meta.ino() != path_meta.ino()
+    {
+        return Err(lease_root_unavailable(format!(
+            "unsafe private directory {} (expected uid {expected_uid}, mode 0700)",
+            clean.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_subdir(root: &Path, child: &str, expected_uid: u32) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let clean_root = strip_trailing_slashes(root);
+    validate_private_dir_for_uid(&clean_root, expected_uid)?;
+    let subdir = clean_root.join(child);
+    match std::fs::DirBuilder::new().mode(0o700).create(&subdir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(lease_root_unavailable(format!(
+                "create private lease directory {}: {error}",
+                subdir.display()
+            )));
+        }
+    }
+    validate_private_dir_for_uid(&subdir, expected_uid)?;
+    Ok(subdir)
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_user_cache_dir() -> io::Result<PathBuf> {
+    use std::ffi::CStr;
+    const MAX_CONFSTR_BUFFER: usize = 65_536;
+
+    // SAFETY: with a null buffer and zero length `confstr` only reports the
+    // required buffer size including the terminating NUL byte.
+    let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > MAX_CONFSTR_BUFFER {
+        return Err(lease_root_unavailable(
+            "confstr(_CS_DARWIN_USER_CACHE_DIR) unavailable",
+        ));
+    }
+    let mut buf = vec![0 as libc::c_char; needed];
+    // SAFETY: `buf` has length `needed`.
+    let written =
+        unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, buf.as_mut_ptr(), needed) };
+    if written == 0 || written > needed {
+        return Err(lease_root_unavailable(
+            "confstr(_CS_DARWIN_USER_CACHE_DIR) read failed",
+        ));
+    }
+    // SAFETY: `confstr` NUL-terminates within `needed` bytes.
+    let raw = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .map_err(|_| lease_root_unavailable("darwin user cache dir is not valid UTF-8"))?;
+    let clean = strip_trailing_slashes(Path::new(raw));
+    if !clean.is_absolute() {
+        return Err(lease_root_unavailable(
+            "darwin user cache dir is not absolute",
+        ));
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn resolve_macos_lease_root_with(
+    lookup: impl FnOnce() -> io::Result<PathBuf>,
+    expected_uid: u32,
+) -> io::Result<PathBuf> {
+    let root = lookup().map_err(|error| {
+        if error.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE) {
+            error
+        } else {
+            lease_root_unavailable(error)
+        }
+    })?;
+    ensure_private_subdir(&root, RELEASE_NAMESPACE, expected_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_private_fallback_base(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(cache_home) = env("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(cache_home);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    env("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join(".cache"))
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn resolve_linux_lease_root_with(
+    xdg_runtime_dir: Option<&Path>,
+    run_user_dir: &Path,
+    has_logind_seats: bool,
+    fallback_base: Option<&Path>,
+    expected_uid: u32,
+) -> io::Result<PathBuf> {
+    if let Some(runtime_dir) = xdg_runtime_dir {
+        return ensure_private_subdir(runtime_dir, RELEASE_NAMESPACE, expected_uid);
+    }
+
+    match std::fs::symlink_metadata(run_user_dir) {
+        Ok(_) => return ensure_private_subdir(run_user_dir, RELEASE_NAMESPACE, expected_uid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(lease_root_unavailable(format!(
+                "inspect {}: {error}",
+                run_user_dir.display()
+            )));
+        }
+    }
+
+    if has_logind_seats {
+        return Err(lease_root_unavailable(format!(
+            "XDG_RUNTIME_DIR unset and {} absent on logind host",
+            run_user_dir.display()
+        )));
+    }
+
+    let Some(base) = fallback_base else {
+        return Err(lease_root_unavailable(
+            "no private fallback directory available without XDG_RUNTIME_DIR",
+        ));
+    };
+    let clean_base = strip_trailing_slashes(base);
+    if !clean_base.is_absolute() || is_world_tmp_path(&clean_base) {
+        return Err(lease_root_unavailable(
+            "unsafe private fallback base directory",
+        ));
+    }
+    std::fs::create_dir_all(&clean_base).map_err(|error| {
+        lease_root_unavailable(format!(
+            "create fallback cache base {}: {error}",
+            clean_base.display()
+        ))
+    })?;
+    let runtime_root = clean_base.join(format!("{RELEASE_NAMESPACE}-runtime-{expected_uid}"));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&runtime_root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(lease_root_unavailable(format!(
+                    "create private fallback root {}: {error}",
+                    runtime_root.display()
+                )));
+            }
+        }
+    }
+    ensure_private_subdir(&runtime_root, RELEASE_NAMESPACE, expected_uid)
+}
+
+#[cfg(all(test, unix))]
+mod lease_root_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn make_private_dir(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlink_world_writable_and_foreign_uid_dirs() {
+        let euid = unsafe { libc::geteuid() };
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 0777 directory fails closed.
+        let wide = tmp.path().join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = validate_private_dir_for_uid(&wide, euid).unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+
+        // Symlink to a valid 0700 directory fails closed (O_NOFOLLOW).
+        let target = tmp.path().join("real");
+        make_private_dir(&target);
+        let link = tmp.path().join("link");
+        symlink(&target, &link).unwrap();
+        let err = validate_private_dir_for_uid(&link, euid).unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+
+        // Foreign UID fails closed.
+        let foreign_uid = euid.wrapping_add(1);
+        let err = validate_private_dir_for_uid(&target, foreign_uid).unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+
+        // /tmp itself is always rejected.
+        let err = validate_private_dir_for_uid(Path::new("/tmp"), euid).unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+    }
+
+    #[test]
+    fn macos_resolver_fails_closed_on_lookup_error_never_falls_back_to_tmp() {
+        let euid = unsafe { libc::geteuid() };
+        let err = resolve_macos_lease_root_with(
+            || Err(io::Error::other("confstr lookup failed")),
+            euid,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lease_root_ignores_tmpdir_override() {
+        let baseline = resolve_private_lease_root().expect("confstr lease root");
+        assert!(
+            !baseline.starts_with("/tmp") && !baseline.starts_with("/private/tmp"),
+            "lease root must not live in /tmp: {}",
+            baseline.display()
+        );
+        let prior = std::env::var_os("TMPDIR");
+        std::env::set_var("TMPDIR", "/tmp/cua-tmpdir-override-test");
+        let after = resolve_private_lease_root().expect("confstr lease root under TMPDIR override");
+        match prior {
+            Some(value) => std::env::set_var("TMPDIR", value),
+            None => std::env::remove_var("TMPDIR"),
+        }
+        assert_eq!(baseline, after);
+    }
+
+    #[test]
+    fn linux_logind_host_fails_closed_without_runtime_dir_and_allows_private_fallback_only_without_logind() {
+        let euid = unsafe { libc::geteuid() };
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_run_user = tmp.path().join("missing-run-user");
+        let fallback_base = tmp.path().join("cache-base");
+
+        // Logind host (/run/systemd/seats present) with no XDG_RUNTIME_DIR or /run/user/<euid>: fail closed.
+        let err = resolve_linux_lease_root_with(
+            None,
+            &missing_run_user,
+            true,
+            Some(&fallback_base),
+            euid,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+
+        // Non-logind host (/run/systemd/seats absent): creates 0700 private fallback under cache base.
+        let resolved = resolve_linux_lease_root_with(
+            None,
+            &missing_run_user,
+            false,
+            Some(&fallback_base),
+            euid,
+        )
+        .expect("non-logind private fallback");
+        assert!(resolved.starts_with(&fallback_base));
+        validate_private_dir_for_uid(&resolved, euid).unwrap();
+
+        // Explicit XDG_RUNTIME_DIR with 0777 fails closed even on non-logind hosts.
+        let wide_xdg = tmp.path().join("wide-xdg");
+        std::fs::create_dir(&wide_xdg).unwrap();
+        std::fs::set_permissions(&wide_xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = resolve_linux_lease_root_with(
+            Some(&wide_xdg),
+            &missing_run_user,
+            false,
+            Some(&fallback_base),
+            euid,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(LEASE_ROOT_UNAVAILABLE_CODE), "{err}");
+
+        // Valid 0700 XDG_RUNTIME_DIR succeeds.
+        let good_xdg = tmp.path().join("good-xdg");
+        make_private_dir(&good_xdg);
+        let resolved = resolve_linux_lease_root_with(
+            Some(&good_xdg),
+            &missing_run_user,
+            true,
+            None,
+            euid,
+        )
+        .expect("valid XDG_RUNTIME_DIR");
+        assert_eq!(resolved, good_xdg.join(RELEASE_NAMESPACE));
+        validate_private_dir_for_uid(&resolved, euid).unwrap();
     }
 }

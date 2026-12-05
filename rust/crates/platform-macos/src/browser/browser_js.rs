@@ -250,27 +250,51 @@ fn escape_js_for_applescript(js: &str) -> String {
     lines.join(" & (ASCII character 10) & ")
 }
 
-/// Write script to a temp file and run osascript with a 15s timeout.
+/// Run an AppleScript via `/usr/bin/osascript -` over an anonymous stdin stream
+/// with a 15s timeout, creating zero temporary files in `/tmp`.
 pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
-    let uuid = format!("{:x}", rand_u64());
-    let path = format!("/tmp/{uuid}.applescript");
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
 
-    tokio::fs::write(&path, script)
-        .await
-        .with_context(|| format!("Writing temp applescript to {path}"))?;
+    let (writer_std, reader_std) =
+        StdUnixStream::pair().context("creating stdin stream for osascript")?;
+    writer_std
+        .set_nonblocking(true)
+        .context("configuring osascript stdin stream")?;
+    let mut writer = tokio::net::UnixStream::from_std(writer_std)
+        .context("registering osascript stdin stream")?;
+    let reader_fd: OwnedFd = reader_std.into();
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new("/usr/bin/osascript")
-            .arg(&path)
-            .output(),
-    )
+    let mut command = tokio::process::Command::new("/usr/bin/osascript");
+    command
+        .arg("-")
+        .stdin(Stdio::from(reader_fd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let script_bytes = script.as_bytes();
+    let (write_res, output_res) = tokio::time::timeout(Duration::from_secs(15), async {
+        let write_fut = async move {
+            let result = writer.write_all(script_bytes).await;
+            let _ = writer.shutdown().await;
+            drop(writer);
+            result
+        };
+        let output_fut = command.output();
+        tokio::join!(write_fut, output_fut)
+    })
     .await
-    .context("osascript timed out after 15s")?
-    .context("osascript failed to spawn")?;
+    .context("osascript timed out after 15s")?;
 
-    // Clean up.
-    let _ = tokio::fs::remove_file(&path).await;
+    let out = output_res.context("osascript failed to spawn")?;
+    if let Err(error) = write_res {
+        if error.kind() != std::io::ErrorKind::BrokenPipe && out.status.success() {
+            return Err(error).context("writing AppleScript to osascript stdin");
+        }
+    }
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.contains("turned off") || stderr.contains("AppleScript is turned off") {
@@ -289,18 +313,6 @@ pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .trim_end_matches('\n')
         .to_owned())
-}
-
-fn rand_u64() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    // Mix in thread id for uniqueness.
-    let tid = std::thread::current().id();
-    t.subsec_nanos() as u64
-        ^ t.as_secs().wrapping_mul(6364136223846793005)
-        ^ format!("{tid:?}").len() as u64
 }
 
 #[cfg(test)]
@@ -408,5 +420,30 @@ mod tests {
                 height: 829.0,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn run_osascript_streams_via_stdin_without_creating_tmp_files() {
+        let before: std::collections::BTreeSet<String> = std::fs::read_dir("/tmp")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".applescript"))
+            .collect();
+
+        let output = run_osascript("return \"stdin-ok\"").await.unwrap();
+        assert_eq!(output, "stdin-ok");
+
+        let after: std::collections::BTreeSet<String> = std::fs::read_dir("/tmp")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".applescript"))
+            .collect();
+
+        assert_eq!(
+            before, after,
+            "run_osascript must not create .applescript files in /tmp"
+        );
     }
 }
