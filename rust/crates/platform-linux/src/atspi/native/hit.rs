@@ -154,7 +154,9 @@ pub fn chain_at_point(
         HitCoords::Window => CoordType::Window,
     };
     runtime().block_on(async move {
-        let conn = shared_connection().await?;
+        let _bus = shared_connection().await?;
+        let bus_gen = _bus.generation;
+        let conn: &AccessibilityConnection = &_bus;
         // Cache the app's top-level frame references (their bus names are
         // real peer names; the application proxy's own destination may be a
         // peer-to-peer placeholder that cannot be re-addressed).
@@ -169,7 +171,12 @@ pub fn chain_at_point(
             None => {
                 let app = match tokio::time::timeout(APP_BUDGET, app_for_pid(conn, pid)).await {
                     Ok(Ok(Some(app))) => app,
-                    Ok(Err(e)) => return Err(e),
+                    Ok(Err(e)) => {
+                        if super::is_bus_transport_error(&e) {
+                            super::invalidate_if_generation(bus_gen);
+                        }
+                        return Err(e);
+                    }
                     _ => return Ok(None),
                 };
                 let Some(Ok(children)) = call(app.get_children()).await else {

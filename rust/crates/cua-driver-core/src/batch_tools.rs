@@ -145,6 +145,98 @@ const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
 /// How long a stale element target may take to be found again by its label.
 const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Platform-owned RAII holder for a batch-scoped key-window lease.
+///
+/// Platform adapters (such as macOS background key-window scopes) park a lease
+/// inside the active [`BatchKeyLeaseSession`] between consecutive same-target
+/// key steps (`press_key`, `type_text`, `hotkey`). Any non-key step, target
+/// change, step error, timeout, abort, batch completion, or `Drop`
+/// unconditionally drains and restores the prior key window.
+pub trait BatchKeyLeaseHolder: std::any::Any + Send {
+    fn drain(&mut self);
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// Shared batch-scoped key-lease slot propagated into every `run_steps` worker.
+#[derive(Default)]
+pub struct BatchKeyLeaseSession {
+    holder: Mutex<Option<Box<dyn BatchKeyLeaseHolder>>>,
+}
+
+impl BatchKeyLeaseSession {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn take_holder(&self) -> Option<Box<dyn BatchKeyLeaseHolder>> {
+        self.holder
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    pub fn put_holder(&self, holder: Box<dyn BatchKeyLeaseHolder>) {
+        let previous = self
+            .holder
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(holder);
+        if let Some(mut previous) = previous {
+            previous.drain();
+        }
+    }
+
+    /// Unconditionally drain and drop any held key-window lease.
+    pub fn drain(&self) {
+        if let Some(mut holder) = self.take_holder() {
+            holder.drain();
+        }
+    }
+}
+
+impl Drop for BatchKeyLeaseSession {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
+tokio::task_local! {
+    static BATCH_KEY_LEASE: Arc<BatchKeyLeaseSession>;
+}
+
+/// Scope `session` onto the current async task so platform key tools can share
+/// a batch-scoped key-window lease across consecutive same-target key steps.
+pub async fn with_batch_key_lease<F: std::future::Future>(
+    session: Arc<BatchKeyLeaseSession>,
+    future: F,
+) -> F::Output {
+    BATCH_KEY_LEASE.scope(session, future).await
+}
+
+/// Active batch key-lease session when running inside `run_steps`, or `None`
+/// for direct tool calls.
+pub fn current_batch_key_lease() -> Option<Arc<BatchKeyLeaseSession>> {
+    BATCH_KEY_LEASE.try_with(Arc::clone).ok()
+}
+
+/// Drain any held key-window lease on the current batch session, if any.
+pub fn drain_current_batch_key_lease() {
+    if let Some(session) = current_batch_key_lease() {
+        session.drain();
+    }
+}
+
+fn is_batch_key_step(step: &Step) -> bool {
+    step.wait_for.is_none()
+        && step.expect.is_empty()
+        && step.action.as_ref().is_some_and(|action| {
+            matches!(
+                action.tool,
+                "press_key" | "type_text" | "type_text_chars" | "hotkey"
+            )
+        })
+}
+
 pub struct RunStepsTool {
     registry: ReplayRegistrySlot,
 }
@@ -1018,14 +1110,26 @@ impl Plan {
         // even without `observe`, so the caller can act without another read.
         let mut recovery: Option<Recovery> = None;
         let mut timed_out = false;
+        let key_lease = BatchKeyLeaseSession::new();
+        struct BatchKeyLeaseDrainGuard(Arc<BatchKeyLeaseSession>);
+        impl Drop for BatchKeyLeaseDrainGuard {
+            fn drop(&mut self) {
+                self.0.drain();
+            }
+        }
+        let _key_lease_guard = BatchKeyLeaseDrainGuard(key_lease.clone());
 
         for (index, step) in self.steps.into_iter().enumerate() {
+            if !is_batch_key_step(&step) {
+                key_lease.drain();
+            }
             if index > 0 && !self.delay.is_zero() {
                 self.pause.pause(index, self.delay).await;
             }
             let step_started = Instant::now();
             let (mut outcome, completion, timeout_snapshot) =
                 if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
+                    key_lease.drain();
                     (
                         failure(
                             index,
@@ -1063,6 +1167,7 @@ impl Plan {
                         action_dispatched.clone(),
                         dispatch_context.clone(),
                         self.scope.clone(),
+                        key_lease.clone(),
                         pacing,
                         index,
                         step,
@@ -1086,6 +1191,7 @@ impl Plan {
                         }
                         StepExecution::Timeout { outcome, snapshot }
                         | StepExecution::JoinFailed { outcome, snapshot } => {
+                            key_lease.drain();
                             (outcome, None, Some(snapshot))
                         }
                     }
@@ -1152,11 +1258,15 @@ impl Plan {
             }
             lines.push(outcome.line);
             reports.push(outcome.report);
-            if !outcome.ok {
+            if !outcome.ok || timed_out {
+                key_lease.drain();
                 failed_step = Some(index);
                 break;
             }
         }
+        // Unconditionally drain any held batch key-window lease before
+        // observation, recovery, or returning to the caller.
+        key_lease.drain();
 
         let executed = reports.len();
         let mut structured = json!({
@@ -1470,6 +1580,7 @@ async fn execute_step(
     action_dispatched: Arc<AtomicBool>,
     dispatch_context: Option<crate::tool::CapturedDispatchContext>,
     scope: Option<Arc<crate::batch_scope::BatchScope>>,
+    key_lease: Arc<BatchKeyLeaseSession>,
     pacing: crate::step_pacing::StepPacing,
     index: usize,
     step: Step,
@@ -1499,6 +1610,7 @@ async fn execute_step(
             worker_gate,
         ),
     );
+    let work = with_batch_key_lease(key_lease, work);
     let work = crate::batch_scope::enter(scope, work);
     let work = async move {
         let completion = if let Some(context) = dispatch_context {
@@ -3935,5 +4047,101 @@ mod timeout_tests {
         assert_eq!(calls.len(), 1);
         assert!(!calls[0].0, "nested calls must clear native pixel evidence");
         assert_eq!(calls[0].1, crate::agent_cursor::InputOrigin::Human);
+    }
+
+    #[tokio::test]
+    async fn run_steps_propagates_batch_key_lease_and_drains_on_non_key_step_or_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHolder {
+            drains: Arc<AtomicUsize>,
+            drained: bool,
+        }
+        impl BatchKeyLeaseHolder for CountingHolder {
+            fn drain(&mut self) {
+                if !self.drained {
+                    self.drained = true;
+                    self.drains.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+        impl Drop for CountingHolder {
+            fn drop(&mut self) {
+                self.drain();
+            }
+        }
+
+        struct LeaseTool {
+            def: ToolDef,
+            drains: Arc<AtomicUsize>,
+            seen_parked: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Tool for LeaseTool {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                let session = current_batch_key_lease().expect("batch key lease active");
+                if let Some(holder) = session.take_holder() {
+                    self.seen_parked.fetch_add(1, Ordering::SeqCst);
+                    session.put_holder(holder);
+                } else {
+                    session.put_holder(Box::new(CountingHolder {
+                        drains: self.drains.clone(),
+                        drained: false,
+                    }));
+                }
+                ToolResult::text("ok")
+            }
+        }
+
+        let drains = Arc::new(AtomicUsize::new(0));
+        let seen_parked = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(LeaseTool {
+            def: tool_def("press_key"),
+            drains: drains.clone(),
+            seen_parked: seen_parked.clone(),
+        }));
+        registry.register(Box::new(LeaseTool {
+            def: tool_def("type_text"),
+            drains: drains.clone(),
+            seen_parked: seen_parked.clone(),
+        }));
+        register_probe(&mut registry, "click", || ToolResult::text("clicked"));
+        let registry = Arc::new(registry);
+        registry.init_self_weak();
+
+        // Consecutive key steps share the parked holder; a non-key `click` drains it;
+        // a trailing key step's holder is drained on batch completion.
+        let plan = Plan::parse(
+            &registry,
+            &json!({
+                "steps": [
+                    {"tool": "press_key", "args": {"pid": 1, "window_id": 2, "key": "a"}},
+                    {"tool": "type_text", "args": {"pid": 1, "window_id": 2, "text": "b"}},
+                    {"tool": "click", "args": {"pid": 1, "window_id": 2, "x": 10, "y": 10}},
+                    {"tool": "press_key", "args": {"pid": 1, "window_id": 2, "key": "c"}}
+                ]
+            }),
+        )
+        .unwrap_or_else(|e| panic!("plan parse: {}", e.message));
+
+        let result = plan.run(registry, None).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            seen_parked.load(Ordering::SeqCst),
+            1,
+            "second consecutive key step must observe parked holder from step 1"
+        );
+        assert_eq!(
+            drains.load(Ordering::SeqCst),
+            2,
+            "click step drains first holder; batch completion drains trailing holder"
+        );
     }
 }

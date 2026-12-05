@@ -58,6 +58,9 @@ tokio::task_local! {
     /// / [`walk_tree_bounded_with_timeout`]; absent for legacy callers.
     static OP_DEADLINE: tokio::time::Instant;
     static TEXT_DISPATCH: Arc<TextWriteDispatch>;
+    /// Generation of the shared AT-SPI connection acquired by the current async
+    /// task, so transport/EOF/name-lost errors invalidate only that generation.
+    static ACTIVE_BUS_GEN: std::cell::Cell<Option<u64>>;
 }
 
 #[derive(Default)]
@@ -320,7 +323,21 @@ fn bounded_for<T>(
     runtime().block_on(async move {
         let deadline = tokio::time::Instant::now() + budget;
         let backstop = deadline + Duration::from_millis(500);
-        match tokio::time::timeout_at(backstop, OP_DEADLINE.scope(deadline, work)).await {
+        match tokio::time::timeout_at(
+            backstop,
+            ACTIVE_BUS_GEN.scope(
+                std::cell::Cell::new(None),
+                OP_DEADLINE.scope(deadline, async move {
+                    let result = work.await;
+                    if let Err(ref error) = result {
+                        maybe_invalidate_current_task_bus_error(error);
+                    }
+                    result
+                }),
+            ),
+        )
+        .await
+        {
             Ok(r) => r,
             Err(_) => on_timeout(),
         }
@@ -368,44 +385,268 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
-    tokio::sync::OnceCell::const_new();
+/// Cooldown applied between AT-SPI bus reconnect attempts after a transport
+/// invalidation or failed connection so a dead bus cannot spin tight loops.
+const RECONNECT_COOLDOWN: Duration = Duration::from_millis(250);
 
-/// Keep one AT-SPI connection and registry registration alive for the daemon
-/// lifetime. WebKitGTK only publishes its WebProcess accessibility subtree
-/// while the registry reports an interested listener.
-async fn shared_connection() -> Result<&'static AccessibilityConnection> {
-    SHARED_CONNECTION
-        .get_or_try_init(|| async {
-            let conn = connect_accessibility_bus()
-                .await
-                .map_err(|error| anyhow!("AT-SPI connect failed: {error}"))?;
-            if let Err(error) = conn.add_registry_event::<atspi::ObjectEvents>().await {
-                dlog!("AT-SPI object-event registration failed: {error}");
+struct SharedBusSlot<C> {
+    generation: u64,
+    conn: Option<Arc<C>>,
+    tracker_abort: Option<tokio::task::AbortHandle>,
+    last_failure_at: Option<std::time::Instant>,
+}
+
+impl<C> SharedBusSlot<C> {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            conn: None,
+            tracker_abort: None,
+            last_failure_at: None,
+        }
+    }
+}
+
+/// Generation-tagged handle to the shared AT-SPI connection. Derefs directly to
+/// [`AccessibilityConnection`] while keeping the [`Arc`] alive for the call.
+pub(crate) struct SharedBusHandle<C = AccessibilityConnection> {
+    generation: u64,
+    conn: Arc<C>,
+}
+
+impl<C> std::ops::Deref for SharedBusHandle<C> {
+    type Target = C;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+/// Self-healing, generation-tagged shared AT-SPI connection manager.
+struct SharedBusManager<C> {
+    slot: Mutex<SharedBusSlot<C>>,
+    connect_lock: tokio::sync::Mutex<()>,
+    cooldown: Duration,
+}
+
+impl<C: Send + Sync + 'static> SharedBusManager<C> {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            slot: Mutex::new(SharedBusSlot::new()),
+            connect_lock: tokio::sync::Mutex::new(()),
+            cooldown,
+        }
+    }
+
+    /// Return the active connection, or perform a single-flight reconnect
+    /// (honoring `self.cooldown` after a recent failure/invalidation).
+    async fn get_or_connect<F, Fut, S>(
+        &self,
+        connect: F,
+        spawn_tracker: S,
+    ) -> Result<SharedBusHandle<C>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<C>>,
+        S: FnOnce(Arc<C>, u64) -> Option<tokio::task::AbortHandle>,
+    {
+        if let Some(handle) = self.current() {
+            return Ok(handle);
+        }
+
+        // Single-flight lock so concurrent callers share one reconnect attempt.
+        let _guard = self.connect_lock.lock().await;
+        if let Some(handle) = self.current() {
+            return Ok(handle);
+        }
+
+        let wait = {
+            let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.last_failure_at
+                .and_then(|at| self.cooldown.checked_sub(at.elapsed()))
+        };
+        if let Some(delay) = wait.filter(|d| !d.is_zero()) {
+            let budget = remaining_budget();
+            if budget < delay {
+                return Err(anyhow!(
+                    "AT-SPI reconnect cooldown ({} ms) exceeds remaining operation budget",
+                    delay.as_millis()
+                ));
             }
-            // Subscribe to focus changes so `focused_is_editable` / typing can
-            // find the focused widget in O(1) instead of walking the tree.
-            if let Err(error) = conn
-                .register_event::<atspi::events::object::StateChangedEvent>()
-                .await
-            {
-                dlog!("AT-SPI state-changed subscription failed: {error}");
+            tokio::time::sleep(delay).await;
+            if let Some(handle) = self.current() {
+                return Ok(handle);
             }
-            // Grids (LibreOffice Calc) keep the focus on the table and report
-            // the current cell as its active descendant.
-            if let Err(error) = conn
-                .register_event::<atspi::events::object::ActiveDescendantChangedEvent>()
-                .await
-            {
-                dlog!("AT-SPI active-descendant subscription failed: {error}");
+        }
+
+        match connect().await {
+            Ok(conn) => {
+                let conn = Arc::new(conn);
+                let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                slot.generation = slot.generation.saturating_add(1);
+                let generation = slot.generation;
+                if let Some(stale) = slot.tracker_abort.take() {
+                    stale.abort();
+                }
+                slot.tracker_abort = spawn_tracker(Arc::clone(&conn), generation);
+                slot.conn = Some(Arc::clone(&conn));
+                slot.last_failure_at = None;
+                Ok(SharedBusHandle { generation, conn })
             }
-            Ok(conn)
+            Err(error) => {
+                let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                slot.last_failure_at = Some(std::time::Instant::now());
+                Err(error)
+            }
+        }
+    }
+
+    fn current(&self) -> Option<SharedBusHandle<C>> {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.conn.as_ref().map(|conn| SharedBusHandle {
+            generation: slot.generation,
+            conn: Arc::clone(conn),
         })
-        .await
-        .inspect(|conn| {
-            static TRACKER: OnceLock<()> = OnceLock::new();
-            TRACKER.get_or_init(|| spawn_focus_tracker(conn));
-        })
+    }
+
+    /// Atomically invalidate the shared connection ONLY if the active generation
+    /// still matches `failed_gen`. Aborts the stale focus tracker, drops the
+    /// dead connection, bumps `generation`, and returns `true` so callers clear
+    /// focus caches; stale generations are a no-op.
+    fn invalidate_if_generation(&self, failed_gen: u64, on_invalidate: impl FnOnce()) -> bool {
+        let invalidated = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.generation != failed_gen || (slot.conn.is_none() && slot.tracker_abort.is_none())
+            {
+                false
+            } else {
+                if let Some(abort) = slot.tracker_abort.take() {
+                    abort.abort();
+                }
+                slot.conn = None;
+                slot.generation = slot.generation.saturating_add(1);
+                slot.last_failure_at = Some(std::time::Instant::now());
+                true
+            }
+        };
+        if invalidated {
+            on_invalidate();
+        }
+        invalidated
+    }
+}
+
+fn shared_bus() -> &'static SharedBusManager<AccessibilityConnection> {
+    static BUS: OnceLock<SharedBusManager<AccessibilityConnection>> = OnceLock::new();
+    BUS.get_or_init(|| SharedBusManager::new(RECONNECT_COOLDOWN))
+}
+
+/// Clear all cached focus state when the AT-SPI bus generation is invalidated.
+fn clear_focus_caches() {
+    focus_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    active_descendant_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Atomically abort the stale focus tracker, clear `focus_map()`, drop the dead
+/// connection, and bump `generation` if `failed_gen` is still current.
+pub(crate) fn invalidate_if_generation(failed_gen: u64) -> bool {
+    let invalidated = shared_bus().invalidate_if_generation(failed_gen, clear_focus_caches);
+    if invalidated {
+        dlog!("invalidated dead AT-SPI bus generation {failed_gen}");
+    }
+    invalidated
+}
+
+/// Whether a D-Bus / AT-SPI error indicates a broken bus transport, EOF, or
+/// registry/name-lost disconnect that warrants tearing down and reconnecting
+/// the shared accessibility bus connection.
+pub(crate) fn is_bus_transport_error(error: &anyhow::Error) -> bool {
+    if let Some(zerr) = error.downcast_ref::<atspi::zbus::Error>() {
+        if matches!(zerr, atspi::zbus::Error::InputOutput(_)) {
+            return true;
+        }
+        if let atspi::zbus::Error::FDO(fdo) = zerr {
+            if matches!(
+                fdo.as_ref(),
+                atspi::zbus::fdo::Error::Disconnected(_)
+                    | atspi::zbus::fdo::Error::NameHasNoOwner(_)
+                    | atspi::zbus::fdo::Error::ServiceUnknown(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    [
+        "broken pipe",
+        "unexpected eof",
+        "connection closed",
+        "connection reset",
+        "socket closed",
+        "disconnected",
+        "namehasnoowner",
+        "name has no owner",
+        "name lost",
+        "namelost",
+        "serviceunknown",
+        "service unknown",
+        "i/o error",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+fn maybe_invalidate_current_task_bus_error(error: &anyhow::Error) {
+    if !is_bus_transport_error(error) {
+        return;
+    }
+    if let Ok(Some(gen_id)) = ACTIVE_BUS_GEN.try_with(|cell| cell.get()) {
+        invalidate_if_generation(gen_id);
+    }
+}
+
+/// Keep one self-healing AT-SPI connection and registry registration alive for
+/// the daemon lifetime. WebKitGTK only publishes its WebProcess accessibility
+/// subtree while the registry reports an interested listener.
+async fn shared_connection() -> Result<SharedBusHandle> {
+    let handle = shared_bus()
+        .get_or_connect(
+            || async {
+                let conn = connect_accessibility_bus()
+                    .await
+                    .map_err(|error| anyhow!("AT-SPI connect failed: {error}"))?;
+                if let Err(error) = conn.add_registry_event::<atspi::ObjectEvents>().await {
+                    dlog!("AT-SPI object-event registration failed: {error}");
+                }
+                // Subscribe to focus changes so `focused_is_editable` / typing can
+                // find the focused widget in O(1) instead of walking the tree.
+                if let Err(error) = conn
+                    .register_event::<atspi::events::object::StateChangedEvent>()
+                    .await
+                {
+                    dlog!("AT-SPI state-changed subscription failed: {error}");
+                }
+                // Grids (LibreOffice Calc) keep the focus on the table and report
+                // the current cell as its active descendant.
+                if let Err(error) = conn
+                    .register_event::<atspi::events::object::ActiveDescendantChangedEvent>()
+                    .await
+                {
+                    dlog!("AT-SPI active-descendant subscription failed: {error}");
+                }
+                Ok(conn)
+            },
+            |conn, generation| Some(spawn_focus_tracker(conn, generation)),
+        )
+        .await?;
+    let _ = ACTIVE_BUS_GEN.try_with(|cell| cell.set(Some(handle.generation)));
+    Ok(handle)
 }
 
 /// Join the accessibility bus the session's applications registered on.
@@ -483,38 +724,48 @@ fn note_focus_event(bus: &str, path: &str, enabled: bool) {
     }
 }
 
-/// Consume the shared connection's event stream for the daemon lifetime,
-/// remembering the last focused accessible per application bus.
-fn spawn_focus_tracker(conn: &'static AccessibilityConnection) {
-    runtime().spawn(async move {
-        use futures_util::StreamExt;
-        let stream = conn.event_stream();
-        futures_util::pin_mut!(stream);
-        while let Some(event) = stream.next().await {
-            if let Ok(atspi::Event::Object(atspi::ObjectEvents::ActiveDescendantChanged(active))) =
-                &event
-            {
-                if let Some(bus) = active.item.name_as_str() {
-                    active_descendant_map()
-                        .lock()
-                        .unwrap()
-                        .insert(bus.to_owned(), active.descendant.path_as_str().to_owned());
+/// Consume the shared connection's event stream for the current generation,
+/// remembering the last focused accessible per application bus. When the stream
+/// terminates (bus EOF / disconnect), invalidates this generation so the next
+/// call performs a clean reconnect.
+fn spawn_focus_tracker(
+    conn: Arc<AccessibilityConnection>,
+    generation: u64,
+) -> tokio::task::AbortHandle {
+    runtime()
+        .spawn(async move {
+            use futures_util::StreamExt;
+            let stream = conn.event_stream();
+            futures_util::pin_mut!(stream);
+            while let Some(event) = stream.next().await {
+                if let Ok(atspi::Event::Object(atspi::ObjectEvents::ActiveDescendantChanged(
+                    active,
+                ))) = &event
+                {
+                    if let Some(bus) = active.item.name_as_str() {
+                        active_descendant_map()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(bus.to_owned(), active.descendant.path_as_str().to_owned());
+                    }
+                    continue;
                 }
-                continue;
+                let Ok(atspi::Event::Object(atspi::ObjectEvents::StateChanged(changed))) = event
+                else {
+                    continue;
+                };
+                if changed.state != State::Focused {
+                    continue;
+                }
+                let Some(bus) = changed.item.name_as_str() else {
+                    continue;
+                };
+                note_focus_event(bus, changed.item.path_as_str(), changed.enabled);
             }
-            let Ok(atspi::Event::Object(atspi::ObjectEvents::StateChanged(changed))) = event else {
-                continue;
-            };
-            if changed.state != State::Focused {
-                continue;
-            }
-            let Some(bus) = changed.item.name_as_str() else {
-                continue;
-            };
-            note_focus_event(bus, changed.item.path_as_str(), changed.enabled);
-        }
-        dlog!("AT-SPI focus tracker stream ended");
-    });
+            dlog!("AT-SPI focus tracker stream ended for generation {generation}");
+            invalidate_if_generation(generation);
+        })
+        .abort_handle()
 }
 
 /// The accessible that currently holds keyboard focus inside `pid`'s
@@ -647,6 +898,108 @@ mod listener_startup_tests {
             completed.load(Ordering::SeqCst),
             "timed-out initialization worker was not allowed to finish"
         );
+    }
+
+    #[test]
+    fn shared_bus_manager_invalidates_generation_aborts_tracker_and_reconnects_single_flight() {
+        use super::{is_bus_transport_error, SharedBusManager};
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        rt.block_on(async {
+            let manager = Arc::new(SharedBusManager::<usize>::new(Duration::from_millis(25)));
+            let connects = Arc::new(AtomicUsize::new(0));
+            let tracker_aborted = Arc::new(AtomicBool::new(false));
+
+            // Single-flight concurrent connect: two callers share one connect and one generation.
+            let m1 = manager.clone();
+            let c1 = connects.clone();
+            let t1 = tracker_aborted.clone();
+            let f1 = tokio::spawn(async move {
+                m1.get_or_connect(
+                    || async {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Ok(c1.fetch_add(1, Ordering::SeqCst) + 1)
+                    },
+                    move |_, _| {
+                        let flag = t1.clone();
+                        let handle = tokio::spawn(async move {
+                            struct OnDrop(Arc<AtomicBool>);
+                            impl Drop for OnDrop {
+                                fn drop(&mut self) {
+                                    self.0.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = OnDrop(flag);
+                            std::future::pending::<()>().await;
+                        });
+                        Some(handle.abort_handle())
+                    },
+                )
+                .await
+                .unwrap()
+            });
+            let m2 = manager.clone();
+            let c2 = connects.clone();
+            let f2 = tokio::spawn(async move {
+                m2.get_or_connect(
+                    || async { Ok(c2.fetch_add(1, Ordering::SeqCst) + 1) },
+                    |_, _| None,
+                )
+                .await
+                .unwrap()
+            });
+            let (h1, h2) = tokio::join!(f1, f2);
+            let (h1, h2) = (h1.unwrap(), h2.unwrap());
+            assert_eq!(connects.load(Ordering::SeqCst), 1);
+            assert_eq!(h1.generation, 1);
+            assert_eq!(h2.generation, 1);
+            assert_eq!(*h1, 1);
+
+            // Stale generation invalidation is a no-op.
+            let cleared = Arc::new(AtomicBool::new(false));
+            assert!(!manager.invalidate_if_generation(99, || cleared.store(true, Ordering::SeqCst)));
+            assert!(!cleared.load(Ordering::SeqCst));
+            assert!(!tracker_aborted.load(Ordering::SeqCst));
+
+            // Matching generation invalidation aborts tracker, clears focus cache, drops conn, bumps generation.
+            let invalidated_at = Instant::now();
+            assert!(manager.invalidate_if_generation(1, || cleared.store(true, Ordering::SeqCst)));
+            assert!(cleared.load(Ordering::SeqCst));
+            tokio::task::yield_now().await;
+            assert!(tracker_aborted.load(Ordering::SeqCst));
+            assert!(manager.current().is_none());
+
+            // Second invalidation of already-invalidated gen 1 is a no-op.
+            assert!(!manager.invalidate_if_generation(1, || {}));
+
+            // Next connect respects cooldown and yields a strictly newer generation.
+            let h3 = manager
+                .get_or_connect(
+                    || async { Ok(connects.fetch_add(1, Ordering::SeqCst) + 1) },
+                    |_, _| None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                invalidated_at.elapsed() >= Duration::from_millis(20),
+                "reconnect must honor cooldown"
+            );
+            assert_eq!(connects.load(Ordering::SeqCst), 2);
+            assert_eq!(*h3, 2);
+            assert!(h3.generation > 1);
+        });
+
+        assert!(is_bus_transport_error(&anyhow!("Broken pipe (os error 32)")));
+        assert!(is_bus_transport_error(&anyhow!("unexpected EOF from bus")));
+        assert!(is_bus_transport_error(&anyhow!(
+            "org.freedesktop.DBus.Error.NameHasNoOwner"
+        )));
+        assert!(!is_bus_transport_error(&anyhow!("element not editable")));
     }
 }
 
@@ -1309,7 +1662,14 @@ async fn resolve_app_for_pid<'a>(
         .map_err(|e| anyhow!("DBus proxy unavailable: {e}"))?;
 
     let apps = match call(root.get_children()).await {
-        Some(r) => r.unwrap_or_default(),
+        Some(Ok(children)) => children,
+        Some(Err(error)) => {
+            let err = anyhow!("registry get_children failed: {error}");
+            if is_bus_transport_error(&err) {
+                return Err(err);
+            }
+            Vec::new()
+        }
         None => {
             dlog!("registry get_children timed out");
             return Ok(None);
@@ -4033,19 +4393,57 @@ pub(super) fn walk_tree_bounded_with_timeout(
         // Backstop only: the walk observes `deadline` itself and returns its
         // partial result; this guards the few un-wrapped awaits.
         let backstop = deadline + Duration::from_millis(500);
-        let walk = OP_DEADLINE.scope(deadline, async {
-            let conn = shared_connection().await?;
-            collect_visited_bounded_opts(
-                conn,
-                pid,
-                xid,
-                max_elements,
-                max_depth,
-                false,
-                query.as_ref(),
-            )
-            .await
-        });
+        let _bus = match before_snapshot_deadline(
+            backstop,
+            OP_DEADLINE.scope(deadline, shared_connection()),
+        )
+        .await
+        {
+            Ok(Ok(bus)) => bus,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                dlog!("walk_tree timed out connecting to AT-SPI for pid {pid}");
+                return Ok(Some(WalkedTree {
+                    markdown: String::new(),
+                    rows: Vec::new(),
+                    nodes: Vec::new(),
+                    observations: Vec::new(),
+                    bounds: Vec::new(),
+                    window_scoped: false,
+                    truncation: Some(Truncation {
+                        reason: "timeout",
+                        visited: 0,
+                        pending: 0,
+                    }),
+                    bounds_complete: false,
+                    bounds_suppressed: None,
+                    elapsed: walk_started.elapsed(),
+                }));
+            }
+        };
+        let bus_gen = _bus.generation;
+        let conn: &AccessibilityConnection = &_bus;
+        let walk = ACTIVE_BUS_GEN.scope(
+            std::cell::Cell::new(Some(bus_gen)),
+            OP_DEADLINE.scope(deadline, async {
+                let res = collect_visited_bounded_opts(
+                    conn,
+                    pid,
+                    xid,
+                    max_elements,
+                    max_depth,
+                    false,
+                    query.as_ref(),
+                )
+                .await;
+                if let Err(ref error) = res {
+                    if is_bus_transport_error(error) {
+                        invalidate_if_generation(bus_gen);
+                    }
+                }
+                res
+            }),
+        );
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) if error.to_string() == "app_lookup_timeout" => {
@@ -4212,7 +4610,8 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
     };
     runtime().block_on(async {
         let work = async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let zconn = conn.connection();
             let root = match call(conn.root_accessible_on_registry()).await {
                 Some(Ok(r)) => r,
@@ -4954,7 +5353,8 @@ pub fn type_into_editable_with_dispatch(
         text,
         dispatch,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             // Focused editable known from the event log: write there directly.
             if focused_write_acknowledged(write_into_focused_editable(conn, pid, text).await?)? {
                 return Ok(());
@@ -4982,7 +5382,8 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
         INDEX_RESOLVE_BUDGET,
         text,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = walk_before_write(collect_visited(conn, pid))
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -5038,7 +5439,8 @@ pub fn insert_text_with_dispatch(
         text,
         dispatch,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             if focused_write_acknowledged(write_into_focused_editable(conn, pid, text).await?)? {
                 return Ok(true);
             }
@@ -5210,7 +5612,8 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             // O(1) answer from the focus-event log when available.
             if let Some((acc, _)) = focused_accessible_via_events(conn, pid).await {
                 if let Some(Ok(ifaces)) = call(acc.get_interfaces()).await {
@@ -5235,7 +5638,8 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
     bounded_for(
         Duration::from_millis(400),
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Some((acc, focused_ref)) = focused_accessible_via_events(conn, pid).await else {
                 return Ok(None);
             };
@@ -5715,7 +6119,8 @@ pub fn invoke_menu_path_in(
 ) -> Result<bool> {
     bounded(
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -5880,7 +6285,8 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = collect_visited(conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -6606,7 +7012,8 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await.map_err(token_pre_dispatch)?;
+            let _bus = shared_connection().await.map_err(token_pre_dispatch)?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, role) = live_accessible(conn, object_ref)
                 .await
                 .map_err(token_pre_dispatch)?;
@@ -6685,7 +7092,8 @@ pub fn element_bounds_ref(
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             let proxies = match call(acc.proxies()).await {
                 Some(Ok(proxies)) => proxies,
@@ -6725,7 +7133,8 @@ pub fn element_showing_ref(object_ref: &ObjectRef) -> Result<bool> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             match call(acc.get_state()).await {
                 Some(Ok(state)) => Ok(is_showing_state(&state)),
@@ -6744,7 +7153,8 @@ pub fn element_enabled_ref(object_ref: &ObjectRef) -> Result<Option<bool>> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             match call(acc.get_state()).await {
                 Some(Ok(state)) => Ok(Some(is_enabled_state(&state))),
@@ -6761,7 +7171,8 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             let proxies = acc
                 .proxies()
@@ -6807,7 +7218,8 @@ pub fn type_into_editable_ref_with_dispatch(
         text,
         dispatch,
         async {
-            let conn = shared_connection().await.map_err(token_pre_dispatch)?;
+            let _bus = shared_connection().await.map_err(token_pre_dispatch)?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref)
                 .await
                 .map_err(token_pre_dispatch)?;
@@ -7108,7 +7520,8 @@ pub fn perform_action_at_point_in(
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Some(app) = app_for_pid(conn, pid).await? else {
                 return Ok(None);
             };
@@ -7905,7 +8318,8 @@ pub fn scroll_element(
     let acknowledged = std::cell::Cell::new(0);
     let result = bounded(
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = collect_visited(conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -8087,7 +8501,8 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = collect_visited(conn, pid)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -8163,7 +8578,8 @@ pub fn perform_action_at_point(
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = match collect_visited(conn, pid).await? {
                 Some(v) => v,
                 None => return Ok(None),
@@ -8297,7 +8713,8 @@ pub fn perform_action_at_screen_point(
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Collected {
                 visited,
                 scoped_frame,
@@ -8925,7 +9342,8 @@ pub fn set_value_with_dispatch(
         value,
         dispatch,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let visited = walk_before_write(collect_visited(conn, pid))
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
@@ -8965,7 +9383,8 @@ pub fn set_value_ref_with_dispatch(
         value,
         dispatch,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
@@ -9153,7 +9572,8 @@ pub fn select_option_ref_gated(
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
@@ -9211,7 +9631,8 @@ pub fn activate_option_ref_gated(
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             live_accessible(conn, object_ref).await?;
             let scan = list_options(conn, &raw_ref(object_ref)).await;
             let options = scan.options;
@@ -9397,7 +9818,8 @@ pub fn options_showing_ref(object_ref: &ObjectRef) -> bool {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             for option in list_options(conn, &raw_ref(object_ref)).await.options {
                 if let Some(Ok(acc)) = call(accessible_for(conn, &option.oref)).await {
                     if let Some(Ok(state)) = call(acc.get_state()).await {
@@ -9452,7 +9874,8 @@ pub fn is_password_ref(object_ref: &ObjectRef) -> bool {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, _) = live_accessible(conn, object_ref).await?;
             let (number, name) = tokio::join!(call(acc.get_role()), call(acc.get_role_name()));
             let role_read = match number {
@@ -9478,7 +9901,8 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
@@ -9594,7 +10018,8 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Collected {
                 visited,
                 scoped_frame,
@@ -9681,7 +10106,8 @@ pub fn get_element_bounds_for_window(
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Collected {
                 visited,
                 scoped_frame,
@@ -10488,7 +10914,8 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async move {
-            let conn = shared_connection().await?;
+            let _bus = shared_connection().await?;
+            let conn: &AccessibilityConnection = &_bus;
             let Collected {
                 visited,
                 scoped_frame,

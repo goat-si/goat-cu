@@ -1181,7 +1181,7 @@ impl Tool for PressKeyTool {
                     args.opt_str("_session_id"),
                     from_zoom,
                     _mutation_lease.as_ref(),
-                    super::prior_from_key_scope(_key_scope.as_ref()),
+                    super::prior_from_key_scope(_key_scope.as_deref()),
                     printable,
                 )
                 .await
@@ -1366,7 +1366,7 @@ impl Tool for PressKeyTool {
                             || {
                             if let (Some(wid), None) = (window_id, pre_focus_ptr) {
                                 let cached = key_scope.as_ref().is_some_and(|scope| scope.used_belief());
-                                let sample = latency::section(latency::Stage::KeyFinalSample, || super::key_delivery_guard::final_window_sample(pid, wid, key_scope))?;
+                                let sample = latency::section(latency::Stage::KeyFinalSample, || super::final_window_sample_scoped(pid, wid, key_scope))?;
                                 let mut final_conflict = None;
                                 latency::section(latency::Stage::KeyConflict, || verify_final_key_sample_with(pid, wid, focused_key_route, cached, sample, |sample| { let conflict = match sample {
                                     Some(window) => crate::ax::exact_target::check_window_focus_conflict_with_sample(pid, wid, None, window),
@@ -1381,8 +1381,12 @@ impl Tool for PressKeyTool {
                             late_cell_refusal(pid, window_id, printable, pre_focus_ptr.is_some())?;
                             let posted = super::key_delivery_guard::capture_post_focus(latency::section(latency::Stage::KeyPost, || latency::section(latency::Stage::KeyHold, || crate::input::key_hold::deliver(crate::input::key_hold::KeyRoute::Pid(pid), &key, &m, duration, &control))), pid, window_id, false, &focus_sample_in);
                             if posted.is_ok() {
-                                *posted_in.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(std::time::Instant::now());
+                                let now = std::time::Instant::now();
+                                *posted_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                                if let Some(mut scope) = key_scope.take() {
+                                    scope.note_key_post_at(now);
+                                    let _ = scope.complete_ok();
+                                }
                             }
                             posted
                         },

@@ -779,6 +779,318 @@ impl WindowKeyScope {
     }
 }
 
+/// Maximum wall-clock duration a single [`BatchKeyLeaseGuard`] may keep a
+/// background key window held across consecutive same-target key steps.
+pub const BATCH_KEY_LEASE_MAX_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(2_000);
+
+/// Maximum number of consecutive same-`(pid, window_id)` background key steps
+/// served by one [`BatchKeyLeaseGuard`] before forcing a drain and restore.
+pub const BATCH_KEY_LEASE_MAX_STEPS: usize = 16;
+
+/// RAII holder for a batch-scoped background key-window lease shared across
+/// consecutive same-`(pid, window_id)` key steps (`press_key`, `type_text`,
+/// `hotkey`) inside `run_steps`.
+///
+/// Intermediate steps return [`HandBack::KeptForBatch`]; batch completion,
+/// non-key steps, target changes, errors, aborts, timeouts, step/duration caps,
+/// or `Drop` unconditionally drain and restore the prior key window.
+pub struct BatchKeyLeaseGuard {
+    pid: pid_t,
+    window_id: u32,
+    scope: Option<WindowKeyScope>,
+    started_at: std::time::Instant,
+    steps: usize,
+    max_duration: std::time::Duration,
+    max_steps: usize,
+}
+
+impl BatchKeyLeaseGuard {
+    pub fn new(pid: pid_t, window_id: u32, scope: Option<WindowKeyScope>) -> Self {
+        Self::with_limits(
+            pid,
+            window_id,
+            scope,
+            std::time::Instant::now(),
+            BATCH_KEY_LEASE_MAX_DURATION,
+            BATCH_KEY_LEASE_MAX_STEPS,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        pid: pid_t,
+        window_id: u32,
+        scope: Option<WindowKeyScope>,
+        started_at: std::time::Instant,
+        max_duration: std::time::Duration,
+        max_steps: usize,
+    ) -> Self {
+        Self {
+            pid,
+            window_id,
+            scope,
+            started_at,
+            steps: 0,
+            max_duration,
+            max_steps,
+        }
+    }
+
+    pub fn matches_and_valid(&self, pid: pid_t, window_id: u32, now: std::time::Instant) -> bool {
+        self.scope.is_some()
+            && self.pid == pid
+            && self.window_id == window_id
+            && self.steps < self.max_steps
+            && now.saturating_duration_since(self.started_at) < self.max_duration
+    }
+
+    pub fn take_scope(&mut self) -> Option<WindowKeyScope> {
+        self.scope.take()
+    }
+
+    /// Park `scope` back into this batch guard if step and duration budgets
+    /// remain; otherwise unconditionally clear the batch hold and drain now.
+    pub fn return_scope_for_batch(
+        &mut self,
+        mut scope: WindowKeyScope,
+        now: std::time::Instant,
+    ) -> HandBack {
+        self.steps = self.steps.saturating_add(1);
+        let remaining = self
+            .max_duration
+            .checked_sub(now.saturating_duration_since(self.started_at))
+            .filter(|rem| !rem.is_zero());
+        if self.steps < self.max_steps {
+            if let Some(window) = remaining {
+                let mut policy = scope.drain_policy;
+                policy.keep_for_batch_window = Some(window);
+                scope.set_drain_policy(policy);
+                let outcome = scope.try_keep_for_batch();
+                if outcome == HandBack::KeptForBatch {
+                    self.scope = Some(scope);
+                    return HandBack::KeptForBatch;
+                }
+                return outcome;
+            }
+        }
+        scope.clear_batch_hold();
+        scope.finish()
+    }
+
+    /// Unconditionally drain any held [`WindowKeyScope`] and restore the prior
+    /// key window.
+    pub fn drain_now(&mut self) -> HandBack {
+        if let Some(mut scope) = self.scope.take() {
+            scope.clear_batch_hold();
+            scope.finish()
+        } else {
+            HandBack::NotMoved
+        }
+    }
+}
+
+impl Drop for BatchKeyLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.drain_now();
+    }
+}
+
+impl cua_driver_core::batch_tools::BatchKeyLeaseHolder for BatchKeyLeaseGuard {
+    fn drain(&mut self) {
+        let _ = self.drain_now();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Check out a matching, non-expired [`WindowKeyScope`] from the active batch
+/// session. If the session holds a lease for a different `(pid, window_id)` or
+/// an expired lease, it is drained and restored immediately before returning
+/// `None`.
+pub(crate) fn checkout_batch_key_scope(
+    session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    pid: pid_t,
+    window_id: u32,
+) -> Option<(WindowKeyScope, BatchKeyLeaseGuard)> {
+    let session = session?;
+    let mut holder = session.take_holder()?;
+    let now = std::time::Instant::now();
+    let matches = holder
+        .as_any_mut()
+        .downcast_mut::<BatchKeyLeaseGuard>()
+        .is_some_and(|guard| guard.matches_and_valid(pid, window_id, now));
+    if !matches {
+        holder.drain();
+        return None;
+    }
+    let guard_box = holder.as_any_mut().downcast_mut::<BatchKeyLeaseGuard>()?;
+    let scope = guard_box.take_scope()?;
+    // Move the guard metadata out (with `scope: None` so dropping `holder` is a no-op).
+    let moved = BatchKeyLeaseGuard {
+        pid: guard_box.pid,
+        window_id: guard_box.window_id,
+        scope: None,
+        started_at: guard_box.started_at,
+        steps: guard_box.steps,
+        max_duration: guard_box.max_duration,
+        max_steps: guard_box.max_steps,
+    };
+    Some((scope, moved))
+}
+
+/// Return a [`WindowKeyScope`] to the active batch session on intermediate step
+/// success, or unconditionally drain and restore it on error, abort, final step,
+/// or cap exhaustion.
+pub(crate) fn checkin_or_finish_batch_key_scope(
+    session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    pid: pid_t,
+    window_id: u32,
+    mut scope: WindowKeyScope,
+    mut existing_guard: Option<BatchKeyLeaseGuard>,
+    step_succeeded: bool,
+    keep_for_next_step: bool,
+) -> HandBack {
+    if let (Some(session), true, true) = (session, step_succeeded, keep_for_next_step) {
+        let mut guard =
+            existing_guard.unwrap_or_else(|| BatchKeyLeaseGuard::new(pid, window_id, None));
+        let outcome = guard.return_scope_for_batch(scope, std::time::Instant::now());
+        if outcome == HandBack::KeptForBatch {
+            session.put_holder(Box::new(guard));
+            return HandBack::KeptForBatch;
+        }
+        return outcome;
+    }
+    if let Some(mut guard) = existing_guard.take() {
+        let _ = guard.drain_now();
+    }
+    scope.clear_batch_hold();
+    scope.finish()
+}
+
+/// Scoped background key-window handle used by `press_key`, `type_text`, and
+/// `hotkey`.
+///
+/// Behaves identically to [`WindowKeyScope`] via `Deref`/`DerefMut`. Calling
+/// [`ScopedKeyLease::complete_ok`] on an intermediate `run_steps` key step
+/// parks the underlying scope in the active [`BatchKeyLeaseSession`] returning
+/// [`HandBack::KeptForBatch`]; dropping without [`complete_ok`] (on any error,
+/// refusal, abort, timeout, or panic) unconditionally drains and restores the
+/// prior key window.
+pub struct ScopedKeyLease {
+    pid: pid_t,
+    window_id: u32,
+    scope: Option<WindowKeyScope>,
+    guard: Option<BatchKeyLeaseGuard>,
+    session: Option<std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    keep_for_next_step: bool,
+}
+
+impl ScopedKeyLease {
+    pub(crate) fn new(
+        pid: pid_t,
+        window_id: u32,
+        scope: WindowKeyScope,
+        guard: Option<BatchKeyLeaseGuard>,
+        session: Option<std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+        keep_for_next_step: bool,
+    ) -> Self {
+        Self {
+            pid,
+            window_id,
+            scope: Some(scope),
+            guard,
+            session,
+            keep_for_next_step,
+        }
+    }
+
+    pub fn from_plain(scope: WindowKeyScope) -> Self {
+        let pid = scope.pid;
+        let window_id = scope.target;
+        Self::new(pid, window_id, scope, None, None, false)
+    }
+
+    pub(crate) fn scope_slot_mut(&mut self) -> &mut Option<WindowKeyScope> {
+        &mut self.scope
+    }
+
+    /// Complete a successful step: keep the lease parked for the next batched
+    /// step when eligible, or drain and restore immediately.
+    pub fn complete_ok(mut self) -> HandBack {
+        let Some(scope) = self.scope.take() else {
+            return HandBack::NotMoved;
+        };
+        let guard = self.guard.take();
+        let session = self.session.take();
+        checkin_or_finish_batch_key_scope(
+            session.as_ref(),
+            self.pid,
+            self.window_id,
+            scope,
+            guard,
+            true,
+            self.keep_for_next_step,
+        )
+    }
+
+    /// Unconditionally drain and restore immediately (for errors, aborts, or
+    /// non-batchable completion paths).
+    pub fn finish(mut self) -> HandBack {
+        let Some(scope) = self.scope.take() else {
+            return HandBack::NotMoved;
+        };
+        let guard = self.guard.take();
+        let session = self.session.take();
+        checkin_or_finish_batch_key_scope(
+            session.as_ref(),
+            self.pid,
+            self.window_id,
+            scope,
+            guard,
+            false,
+            false,
+        )
+    }
+}
+
+impl std::ops::Deref for ScopedKeyLease {
+    type Target = WindowKeyScope;
+
+    fn deref(&self) -> &Self::Target {
+        self.scope
+            .as_ref()
+            .expect("ScopedKeyLease dereferenced after finish")
+    }
+}
+
+impl std::ops::DerefMut for ScopedKeyLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.scope
+            .as_mut()
+            .expect("ScopedKeyLease dereferenced after finish")
+    }
+}
+
+impl Drop for ScopedKeyLease {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            let guard = self.guard.take();
+            let session = self.session.take();
+            let _ = checkin_or_finish_batch_key_scope(
+                session.as_ref(),
+                self.pid,
+                self.window_id,
+                scope,
+                guard,
+                false,
+                false,
+            );
+        }
+    }
+}
+
 /// Bounded synchronous AX focus read used as a main-thread drain fence before
 /// spawning hand-back. Sets `AXUIElementSetMessagingTimeout` to `budget` so a
 /// stalled app cannot hang `finish()` / `Drop` for the 6 s default timeout.

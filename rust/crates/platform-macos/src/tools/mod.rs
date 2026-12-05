@@ -1111,11 +1111,18 @@ mod hand_back_order_outer_tests {
 /// [`key_scope`] for an async tool: runs the blocking prime off the runtime and
 /// turns an unconfirmed key window into the structured `window_not_key`
 /// refusal. Foreground requests and pid-only calls hold no scope.
+///
+/// Inside `run_steps`, consecutive same-`(pid, window_id)` background key steps
+/// reuse an active [`crate::input::skylight::BatchKeyLeaseGuard`] within the
+/// 2,000 ms / 16-step cap; calling [`ScopedKeyLease::complete_ok`] keeps the
+/// lease parked across intermediate steps, while any error, abort, timeout,
+/// target change, non-key step, or `Drop` unconditionally drains and restores
+/// the prior key window.
 pub(crate) async fn acquire_key_scope(
     pid: i32,
     window_id: Option<u32>,
     foreground: bool,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::ScopedKeyLease>, cua_driver_core::protocol::ToolResult> {
     acquire_key_scope_with_eligibility(pid, window_id, foreground, false).await
 }
 
@@ -1124,17 +1131,45 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
     window_id: Option<u32>,
     foreground: bool,
     eligible: bool,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::ScopedKeyLease>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
     key_post_preflight(crate::input::skylight::is_available)?;
+    let batch_session = cua_driver_core::batch_tools::current_batch_key_lease();
+    let keep_for_next_step =
+        cua_driver_core::step_pacing::current() == cua_driver_core::step_pacing::StepPacing::Batched;
     // The latency trace's key_belief/scope fields are recorded inside the
     // scope entry, so the blocking prime must carry the trace with it.
     match crate::goat::action_latency::spawn_blocking(move || {
         let _span =
             crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
-        key_scope_or_refusal_with_eligibility(pid, wid, eligible)
+        if let Some((scope, guard)) = crate::input::skylight::checkout_batch_key_scope(
+            batch_session.as_ref(),
+            pid as libc::pid_t,
+            wid,
+        ) {
+            return Ok(Some(crate::input::skylight::ScopedKeyLease::new(
+                pid as libc::pid_t,
+                wid,
+                scope,
+                Some(guard),
+                batch_session,
+                keep_for_next_step,
+            )));
+        }
+        key_scope_or_refusal_with_eligibility(pid, wid, eligible).map(|opt| {
+            opt.map(|scope| {
+                crate::input::skylight::ScopedKeyLease::new(
+                    pid as libc::pid_t,
+                    wid,
+                    scope,
+                    None,
+                    batch_session,
+                    keep_for_next_step,
+                )
+            })
+        })
     })
     .await
     {
@@ -1142,6 +1177,24 @@ pub(crate) async fn acquire_key_scope_with_eligibility(
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
         ))),
+    }
+}
+
+/// Wrapper around [`key_delivery_guard::final_window_sample`] for tools that
+/// hold an optional [`crate::input::skylight::ScopedKeyLease`].
+pub(crate) fn final_window_sample_scoped(
+    pid: i32,
+    wid: u32,
+    scope: &mut Option<crate::input::skylight::ScopedKeyLease>,
+) -> anyhow::Result<Option<u32>> {
+    match scope.as_mut() {
+        Some(lease) => key_delivery_guard::final_window_sample(pid, wid, lease.scope_slot_mut()),
+        None => {
+            let mut slot = None;
+            let sample = key_delivery_guard::final_window_sample(pid, wid, &mut slot)?;
+            *scope = slot.map(crate::input::skylight::ScopedKeyLease::from_plain);
+            Ok(sample)
+        }
     }
 }
 

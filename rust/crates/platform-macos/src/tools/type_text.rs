@@ -749,6 +749,9 @@ impl Tool for TypeTextTool {
         let blocking_policy = keyboard_policy.clone();
         let prompt = PromptInput::from_args(&args);
         let native_guard = element_guard.clone();
+        let batch_key_lease = cua_driver_core::batch_tools::current_batch_key_lease();
+        let keep_for_next_step = cua_driver_core::step_pacing::current()
+            == cua_driver_core::step_pacing::StepPacing::Batched;
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
             prior_front,
@@ -757,7 +760,7 @@ impl Tool for TypeTextTool {
                 latency::spawn_action_blocking(move || {
                     let _native_guard = native_guard;
                     crate::input::keyboard::with_type_budget(type_budget_ms, || {
-                        type_text_blocking(
+                        type_text_blocking_with_batch(
                             pid,
                             &text_clone,
                             element_ptr,
@@ -779,6 +782,8 @@ impl Tool for TypeTextTool {
                                 prompt,
                                 under_lock,
                             },
+                            batch_key_lease,
+                            keep_for_next_step,
                         )
                     })
                 })
@@ -3787,6 +3792,7 @@ fn text_key_scope(
 /// Returns `(detail, path, verified)`. `verified` is `true` only when a
 /// read-back positively confirmed the text; `false` means the agent must
 /// confirm via screenshot (and, for background, can escalate to foreground).
+#[cfg(test)]
 fn type_text_blocking(
     pid: i32,
     text: &str,
@@ -3794,6 +3800,29 @@ fn type_text_blocking(
     delay_ms: u64,
     is_terminal_target: bool,
     route: KeyboardRoute,
+) -> anyhow::Result<TypeTextDelivery> {
+    type_text_blocking_with_batch(
+        pid,
+        text,
+        element_ptr_and_idx,
+        delay_ms,
+        is_terminal_target,
+        route,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn type_text_blocking_with_batch(
+    pid: i32,
+    text: &str,
+    element_ptr_and_idx: Option<(usize, Option<usize>)>,
+    delay_ms: u64,
+    is_terminal_target: bool,
+    route: KeyboardRoute,
+    batch_key_lease: Option<Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    keep_for_next_step: bool,
 ) -> anyhow::Result<TypeTextDelivery> {
     if let Some(wid) = route.window_id.filter(|_| route.under_lock) {
         return type_text_under_lock(pid, wid, text, delay_ms);
@@ -3815,29 +3844,65 @@ fn type_text_blocking(
     // key window, proven by re-reading the app's focused window, BEFORE the
     // focused element is read or any key is posted. Unconfirmed: refuse
     // (CUA-1767: with Find & Replace open the keys went into its Find field).
-    let _scope = if !route.delivery_mode.is_foreground()
-        && matches!(route.keyboard_policy, BackgroundKeyboardPolicy::Allowed)
-    {
-        text_key_scope(pid, route.window_id, route.prior)?
-    } else {
-        None
-    };
+    let mut scope: Option<crate::input::skylight::ScopedKeyLease> =
+        if !route.delivery_mode.is_foreground()
+            && matches!(route.keyboard_policy, BackgroundKeyboardPolicy::Allowed)
+        {
+            if let Some(wid) = route.window_id {
+                if let Some((reused, guard)) = crate::input::skylight::checkout_batch_key_scope(
+                    batch_key_lease.as_ref(),
+                    pid as libc::pid_t,
+                    wid,
+                ) {
+                    Some(crate::input::skylight::ScopedKeyLease::new(
+                        pid as libc::pid_t,
+                        wid,
+                        reused,
+                        Some(guard),
+                        batch_key_lease,
+                        keep_for_next_step,
+                    ))
+                } else {
+                    text_key_scope(pid, route.window_id, route.prior)?.map(|entered| {
+                        crate::input::skylight::ScopedKeyLease::new(
+                            pid as libc::pid_t,
+                            wid,
+                            entered,
+                            None,
+                            batch_key_lease,
+                            keep_for_next_step,
+                        )
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     let route = KeyboardRoute {
-        key_window_confirmed: _scope.is_some(),
-        prior: _scope
+        key_window_confirmed: scope.is_some(),
+        prior: scope
             .as_ref()
             .map(|scope| prior_for_key_entry(route.prior, scope.entry()))
             .unwrap_or(route.prior),
         ..route
     };
-    type_text_in_key_window(
+    let delivery = type_text_in_key_window(
         pid,
         text,
         element_ptr_and_idx,
         delay_ms,
         is_terminal_target,
         route,
-    )
+    );
+    if matches!(delivery, Ok(TypeTextDelivery::Typed(_))) {
+        if let Some(mut lease) = scope.take() {
+            lease.note_key_post_at(std::time::Instant::now());
+            let _ = lease.complete_ok();
+        }
+    }
+    delivery
 }
 
 fn type_text_in_key_window(
