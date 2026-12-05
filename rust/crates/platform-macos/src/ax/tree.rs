@@ -2054,6 +2054,109 @@ fn finalize_walk(
     }
 }
 
+/// Deterministic sibling pagination slice for a dense accessibility container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildPageSlice {
+    pub start: usize,
+    pub end: usize,
+    pub total: usize,
+    pub truncated_children: bool,
+    pub next_child_offset: Option<u32>,
+}
+
+/// Compute a duplicate-free, boundary-clamped child slice `[start..end)` out of
+/// `total_children` starting at `child_offset`.
+pub fn paginate_children_slice(
+    total_children: usize,
+    child_offset: u32,
+    page_size: usize,
+) -> ChildPageSlice {
+    let start = (child_offset as usize).min(total_children);
+    let page = page_size.max(1);
+    let end = start.saturating_add(page).min(total_children);
+    let truncated_children = end < total_children;
+    let next_child_offset = truncated_children.then(|| u32::try_from(end).unwrap_or(u32::MAX));
+    ChildPageSlice {
+        start,
+        end,
+        total: total_children,
+        truncated_children,
+        next_child_offset,
+    }
+}
+
+/// One lightweight paginated child entry returned by `child_offset` drill-down.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PaginatedChildItem {
+    pub child_index: usize,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[f64; 4]>,
+}
+
+/// Result of paginating one container's direct children starting at `child_offset`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerChildrenPage {
+    pub slice: ChildPageSlice,
+    pub items: Vec<PaginatedChildItem>,
+}
+
+/// Read one paginated slice of direct children from a retained container
+/// `AXUIElementRef` without invalidating the parent snapshot.
+///
+/// # Safety
+///
+/// `container` must be a valid, live `AXUIElementRef`.
+pub unsafe fn walk_container_children_page(
+    container: AXUIElementRef,
+    child_offset: u32,
+    page_size: usize,
+) -> ContainerChildrenPage {
+    let children = super::bindings::copy_children(container);
+    let slice = paginate_children_slice(children.len(), child_offset, page_size);
+    let mut items = Vec::with_capacity(slice.end.saturating_sub(slice.start));
+    for (idx, child) in children.into_iter().enumerate() {
+        if idx >= slice.start && idx < slice.end {
+            let role = super::bindings::copy_string_attr(child, "AXRole")
+                .unwrap_or_else(|| "AXUnknown".to_owned());
+            let title = super::bindings::copy_string_attr(child, "AXTitle")
+                .filter(|s| !s.trim().is_empty());
+            let description = super::bindings::copy_string_attr(child, "AXDescription")
+                .filter(|s| !s.trim().is_empty());
+            let subrole = super::bindings::copy_string_attr(child, "AXSubrole");
+            let raw_value = super::bindings::copy_string_attr(child, "AXValue")
+                .filter(|s| !s.trim().is_empty());
+            let meta = cua_driver_core::snapshot_compaction::FieldSecurityMeta {
+                role: &role,
+                subrole: subrole.as_deref(),
+                title: title.as_deref(),
+                description: description.as_deref(),
+                placeholder: None,
+                identifier: None,
+                help: None,
+                is_password_flag: subrole.as_deref() == Some("AXSecureTextField"),
+            };
+            let (value, _) =
+                cua_driver_core::snapshot_compaction::redact_if_secure(&meta, raw_value, None);
+            let label = title.or(description);
+            let frame = super::bindings::element_screen_rect(child);
+            items.push(PaginatedChildItem {
+                child_index: idx,
+                role,
+                label,
+                value,
+                frame,
+            });
+        }
+        CFRelease(child as CFTypeRef);
+    }
+    ContainerChildrenPage { slice, items }
+}
+
 /// Apply the deterministic compact AX pruning passes (`ax::prune`) to a node
 /// list in place, preserving all indexed elements and relative DFS order.
 pub fn compact_walk_nodes(nodes: &mut Vec<AXNode>) -> super::prune::PruneStats {

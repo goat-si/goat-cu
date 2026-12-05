@@ -209,6 +209,15 @@ fn def() -> &'static ToolDef {
                         "y": { "type": "number", "description": "Screen y coordinate (points) for AXRangeForPosition lookup." }
                     },
                     "additionalProperties": false
+                },
+                "child_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional zero-based sibling offset for paginating truncated children of a dense container identified by root_element_token without invalidating the active snapshot."
+                },
+                "snapshot_id": {
+                    "type": "string",
+                    "description": "Optional snapshot_id binding verified during child_offset pagination; stale or mismatched snapshot_ids are refused cleanly."
                 }
             },
             "additionalProperties": false
@@ -483,9 +492,42 @@ impl Tool for GetWindowStateTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let display_only = match cua_driver_core::window_state_view::display_only(&args) {
-            Ok(display_only) => display_only,
-            Err(refusal) => return refusal,
+        let child_offset = match parse_child_offset(args.get("child_offset")) {
+            Ok(offset) => offset,
+            Err(detail) => {
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    serde_json::json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
+        let requested_pagination_snapshot = match args.get("snapshot_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(_) => {
+                let detail = "snapshot_id must be a non-empty string";
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    serde_json::json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
+        let display_only = if child_offset.is_some() {
+            if let Err(refusal) = cua_driver_core::window_state_view::validate_root_args(&args) {
+                return refusal;
+            }
+            false
+        } else {
+            match cua_driver_core::window_state_view::display_only(&args) {
+                Ok(display_only) => display_only,
+                Err(refusal) => return refusal,
+            }
         };
         use cua_driver_core::tool_args::ArgsExt;
         let mut pid = match args.require_i32("pid") {
@@ -497,6 +539,17 @@ impl Tool for GetWindowStateTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Some(offset) = child_offset {
+            return self
+                .invoke_child_offset_page(
+                    &args,
+                    pid,
+                    window_id,
+                    offset,
+                    requested_pagination_snapshot.as_deref(),
+                )
+                .await;
+        }
 
         // Issue #2237: pre-flight the requested window against WindowServer
         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
@@ -1130,6 +1183,20 @@ impl Tool for GetWindowStateTool {
         }
         // A screenshot-only read adds an image but no new element rows, so it
         // refreshes the current snapshot's frame and keeps its tokens valid.
+        // Additionally, when a window read produces an unchanged window-state
+        // signature (same tree hash + bounds + scale), reuse the active
+        // snapshot_id so screenshot reads do not churn tokens unnecessarily.
+        let current_sig = compute_window_read_signature(
+            pid,
+            window_id,
+            tree_result.as_ref().map(|r| r.tree_markdown.as_str()),
+            screenshot_frame.as_ref(),
+        );
+        let unchanged_signature = !observation_only
+            && scope_matched
+            && current_sig
+                .as_ref()
+                .is_some_and(|sig| matches_last_window_signature(session_id.as_deref(), sig));
         let refreshed = match (&prepared_snapshot, screenshot_resize_scale) {
             (None, Some(scale)) if scope_matched && !observation_only => {
                 self.state.snapshots.refresh_screenshot_for_session(
@@ -1140,8 +1207,18 @@ impl Tool for GetWindowStateTool {
                     window_size,
                 )
             }
+            (Some(_), Some(scale)) if unchanged_signature => {
+                self.state.snapshots.refresh_screenshot_for_session(
+                    pid,
+                    u64::from(window_id),
+                    session_id.as_deref(),
+                    scale,
+                    window_size,
+                )
+            }
             _ => None,
         };
+        let snapshot_reused = refreshed.is_some();
         let snapshot_payload = prepared_snapshot.or_else(|| {
             (screenshot_resize_scale.is_some() && refreshed.is_none())
                 .then(|| crate::ax::snapshot::AxSnapshot::from_nodes(&[]))
@@ -1258,7 +1335,15 @@ impl Tool for GetWindowStateTool {
             }
             _ => elements_json,
         };
+        if let Some(sig) = current_sig {
+            if !observation_only && snapshot_id.is_some() {
+                record_window_signature(session_id.as_deref(), sig);
+            }
+        }
         apply_selection_observation(&mut elements_json, &selection_observation);
+        if let Some(tree) = tree_result.as_ref() {
+            annotate_truncated_container_pagination(&mut elements_json, &tree.offscreen_rows);
+        }
         let filtered_element_count = elements_json.len();
         let elements_complete = elements_complete(tree_result.as_ref(), scope_matched, verify_read);
 
@@ -1327,11 +1412,16 @@ impl Tool for GetWindowStateTool {
         }
         if let Some(id) = refreshed {
             let sid = cua_driver_core::element_token::format_snapshot_id(id);
-            content.push(Content::text(format!(
-                "Screenshot only: snapshot {sid} keeps its rows, and its element_tokens \
-                 ({sid}:N) stay valid."
-            )));
-            structured["screenshot_refreshed_snapshot"] = serde_json::json!(true);
+            if !want_tree {
+                content.push(Content::text(format!(
+                    "Screenshot only: snapshot {sid} keeps its rows, and its element_tokens \
+                     ({sid}:N) stay valid."
+                )));
+                structured["screenshot_refreshed_snapshot"] = serde_json::json!(true);
+            }
+            if snapshot_reused {
+                structured["snapshot_reused"] = serde_json::json!(true);
+            }
         }
         // Best-effort-background ladder, rung (2). Both rungs point the agent at
         // the same next move: an empty AX tree means element_index has nothing
@@ -2308,6 +2398,10 @@ fn apply_offscreen_rows(
         return;
     }
     structured["partial_walk"] = serde_json::json!(true);
+    structured["truncated_children"] = serde_json::json!(true);
+    if let Some(first) = runs.first() {
+        structured["next_child_offset"] = serde_json::json!(first.first_position);
+    }
     structured["omitted_offscreen_rows"] = runs
         .iter()
         .map(|run| {
@@ -2319,6 +2413,280 @@ fn apply_offscreen_rows(
             })
         })
         .collect();
+}
+
+/// Annotate dense containers in `elements` whose children were truncated during
+/// the walk with additive `truncated_children: true` and `next_child_offset`.
+fn annotate_truncated_container_pagination(
+    elements: &mut [Value],
+    runs: &[crate::ax::dense_rows::OffscreenRows],
+) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut by_parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for run in runs {
+        let Some(parent_index) = run.parent_index else {
+            continue;
+        };
+        by_parent
+            .entry(parent_index)
+            .and_modify(|existing| *existing = (*existing).min(run.first_position))
+            .or_insert(run.first_position);
+    }
+    for entry in elements.iter_mut() {
+        let Some(idx) = entry
+            .get("element_index")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        if let Some(&next_offset) = by_parent.get(&idx) {
+            entry["truncated_children"] = serde_json::json!(true);
+            entry["next_child_offset"] = serde_json::json!(next_offset);
+        }
+    }
+}
+
+fn parse_child_offset(value: Option<&Value>) -> Result<Option<u32>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| "child_offset must be a non-negative 32-bit integer".to_owned()),
+        Some(_) => Err("child_offset must be a non-negative 32-bit integer".to_owned()),
+    }
+}
+
+fn pagination_refusal(code: &str, message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(serde_json::json!({
+        "code": code,
+        "message": message,
+    }))
+}
+
+/// Validate pagination token + optional `snapshot_id` consistency before
+/// resolving the retained container element from snapshot `S`.
+fn validate_pagination_token_and_snapshot(
+    root_element_token: Option<&str>,
+    requested_snapshot_id: Option<&str>,
+) -> Result<(String, u32), ToolResult> {
+    let Some(token) = root_element_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(pagination_refusal(
+            "invalid_element_token",
+            "child_offset pagination requires root_element_token from the active snapshot.".into(),
+        ));
+    };
+    let Some((token_sid, _elem_idx)) = cua_driver_core::element_token::parse_token(token) else {
+        return Err(pagination_refusal(
+            "invalid_element_token",
+            format!("root_element_token `{token}` is not a valid snapshot-qualified token."),
+        ));
+    };
+    let formatted_token_sid = cua_driver_core::element_token::format_snapshot_id(token_sid);
+    if let Some(req_sid) = requested_snapshot_id {
+        if req_sid != formatted_token_sid {
+            return Err(pagination_refusal(
+                "stale_snapshot",
+                format!(
+                    "snapshot_id `{req_sid}` does not match root_element_token snapshot `{formatted_token_sid}`."
+                ),
+            ));
+        }
+    }
+    Ok((token.to_owned(), token_sid))
+}
+
+impl GetWindowStateTool {
+    async fn invoke_child_offset_page(
+        &self,
+        args: &Value,
+        pid: i32,
+        window_id: u32,
+        child_offset: u32,
+        requested_snapshot_id: Option<&str>,
+    ) -> ToolResult {
+        use cua_driver_core::tool_args::ArgsExt;
+        let root_token = args.opt_str("root_element_token");
+        let (token, token_sid) =
+            match validate_pagination_token_and_snapshot(root_token.as_deref(), requested_snapshot_id)
+            {
+                Ok(parsed) => parsed,
+                Err(refusal) => return refusal,
+            };
+        let session_id = args.opt_str("_session_id");
+        let mut lookup = serde_json::json!({
+            "window_id": u64::from(window_id),
+            "element_token": token,
+        });
+        if let Some(ref sid) = session_id {
+            lookup["_session_id"] = serde_json::json!(sid);
+        }
+        let retained = match self.state.snapshots.resolve(pid, &lookup) {
+            Ok(cua_driver_core::element_token::ResolvedElement::Element { element, .. }) => element,
+            Ok(cua_driver_core::element_token::ResolvedElement::None) => {
+                return pagination_refusal(
+                    "stale_snapshot",
+                    "Active snapshot not found for child_offset pagination; call get_window_state first.".into(),
+                );
+            }
+            Err(refusal) => return refusal,
+        };
+        let page_size = args
+            .get("max_elements")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(crate::ax::dense_rows::MANY_CHILDREN);
+        let page = match latency::spawn_blocking(move || {
+            let ptr = retained.as_ptr();
+            if ptr == 0 {
+                return None;
+            }
+            Some(unsafe {
+                crate::ax::tree::walk_container_children_page(
+                    ptr as crate::ax::bindings::AXUIElementRef,
+                    child_offset,
+                    page_size,
+                )
+            })
+        })
+        .await
+        {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                return pagination_refusal(
+                    "stale_snapshot",
+                    "Target container element handle is no longer valid in the active snapshot.".into(),
+                );
+            }
+            Err(e) => return ToolResult::error(format!("child_offset pagination failed: {e}")),
+        };
+        let sid_str = cua_driver_core::element_token::format_snapshot_id(token_sid);
+        let markdown = page
+            .items
+            .iter()
+            .map(|item| {
+                let mut line = format!("- [child:{}] {}", item.child_index, item.role);
+                if let Some(ref label) = item.label {
+                    line.push_str(&format!(" \"{label}\""));
+                }
+                if let Some(ref val) = item.value {
+                    line.push_str(&format!(" = \"{val}\""));
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut structured = serde_json::json!({
+            "window_id": window_id,
+            "pid": pid,
+            "snapshot_id": sid_str,
+            "snapshot_reused": true,
+            "child_offset": child_offset,
+            "total_children": page.slice.total,
+            "truncated_children": page.slice.truncated_children,
+            "paginated_children": page.items,
+            "element_count": 0,
+            "total_element_count": 0,
+            "returned_element_count": 0,
+            "elements_complete": false,
+            "elements": [],
+            "tree_markdown": markdown,
+        });
+        if let Some(next_offset) = page.slice.next_child_offset {
+            structured["next_child_offset"] = serde_json::json!(next_offset);
+        }
+        ToolResult {
+            content: vec![Content::text(format!(
+                "window_id={window_id} pid={pid} snapshot_id={sid_str} child_offset={child_offset} returned={} total={}\n\n{markdown}",
+                page.items.len(),
+                page.slice.total,
+            ))],
+            is_error: None,
+            structured_content: Some(structured),
+            ..Default::default()
+        }
+    }
+}
+
+/// Compact window-state signature used to reuse the active `snapshot_id` on
+/// unchanged screenshot reads without churning tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowReadSignature {
+    pid: i32,
+    window_id: u32,
+    tree_hash: u64,
+    bounds_tenths: Option<[i64; 4]>,
+    scale_bits: Option<u64>,
+}
+
+type WindowSignatureKey = (Option<String>, i32, u32);
+
+static LAST_WINDOW_SIGNATURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<WindowSignatureKey, WindowReadSignature>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn compute_window_read_signature(
+    pid: i32,
+    window_id: u32,
+    tree_markdown: Option<&str>,
+    screenshot_frame: Option<&(crate::windows::WindowBounds, f64)>,
+) -> Option<WindowReadSignature> {
+    let md = tree_markdown?;
+    let (bounds, scale) = screenshot_frame?;
+    Some(WindowReadSignature {
+        pid,
+        window_id,
+        tree_hash: fnv1a_64(md.as_bytes()),
+        bounds_tenths: Some([
+            (bounds.x * 10.0).round() as i64,
+            (bounds.y * 10.0).round() as i64,
+            (bounds.width * 10.0).round() as i64,
+            (bounds.height * 10.0).round() as i64,
+        ]),
+        scale_bits: Some(scale.to_bits()),
+    })
+}
+
+fn should_reuse_snapshot_for_signature(
+    previous: Option<&WindowReadSignature>,
+    current: &WindowReadSignature,
+) -> bool {
+    previous == Some(current)
+}
+
+fn matches_last_window_signature(session_id: Option<&str>, current: &WindowReadSignature) -> bool {
+    LAST_WINDOW_SIGNATURES
+        .lock()
+        .ok()
+        .is_some_and(|map| {
+            should_reuse_snapshot_for_signature(
+                map.get(&(session_id.map(str::to_owned), current.pid, current.window_id)),
+                current,
+            )
+        })
+}
+
+fn record_window_signature(session_id: Option<&str>, sig: WindowReadSignature) {
+    if let Ok(mut map) = LAST_WINDOW_SIGNATURES.lock() {
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert((session_id.map(str::to_owned), sig.pid, sig.window_id), sig);
+    }
 }
 
 fn elements_complete(
@@ -5295,5 +5663,73 @@ mod canonical_output_tests {
             cua_driver_contract::validate_success_output("get_window_state", out).unwrap(),
             "get_window_state output with additive caret_geometry must satisfy contract schema"
         );
+    }
+
+    #[test]
+    fn child_offset_pagination_slices_without_duplicates_and_rejects_stale_snapshot() {
+        let p0 = crate::ax::tree::paginate_children_slice(120, 0, 50);
+        assert_eq!((p0.start, p0.end), (0, 50));
+        assert!(p0.truncated_children);
+        assert_eq!(p0.next_child_offset, Some(50));
+
+        let p1 = crate::ax::tree::paginate_children_slice(120, p0.next_child_offset.unwrap(), 50);
+        assert_eq!((p1.start, p1.end), (50, 100));
+        assert!(p1.truncated_children);
+        assert_eq!(p1.next_child_offset, Some(100));
+
+        let p2 = crate::ax::tree::paginate_children_slice(120, p1.next_child_offset.unwrap(), 50);
+        assert_eq!((p2.start, p2.end), (100, 120));
+        assert!(!p2.truncated_children);
+        assert_eq!(p2.next_child_offset, None);
+
+        // Out-of-bounds offset clamps cleanly to an empty final page.
+        let oob = crate::ax::tree::paginate_children_slice(120, 500, 50);
+        assert_eq!((oob.start, oob.end), (120, 120));
+        assert!(!oob.truncated_children);
+        assert_eq!(oob.next_child_offset, None);
+
+        // Dense container element entries get truncated_children + next_child_offset.
+        let mut elems = vec![serde_json::json!({"element_index": 3, "role": "AXTable"})];
+        let runs = vec![crate::ax::dense_rows::OffscreenRows {
+            parent_index: Some(3),
+            first_position: 50,
+            last_position: 119,
+            count: 70,
+        }];
+        annotate_truncated_container_pagination(&mut elems, &runs);
+        assert_eq!(elems[0]["truncated_children"], true);
+        assert_eq!(elems[0]["next_child_offset"], 50);
+
+        // Mismatched or missing snapshot/token fails closed.
+        let token = cua_driver_core::element_token::token_for(7, 3);
+        assert!(validate_pagination_token_and_snapshot(Some(&token), None).is_ok());
+        assert!(validate_pagination_token_and_snapshot(
+            Some(&token),
+            Some(&cua_driver_core::element_token::format_snapshot_id(7))
+        )
+        .is_ok());
+        let stale = validate_pagination_token_and_snapshot(
+            Some(&token),
+            Some(&cua_driver_core::element_token::format_snapshot_id(99)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            stale.structured_content.unwrap()["code"],
+            "stale_snapshot"
+        );
+        assert!(validate_pagination_token_and_snapshot(None, None).is_err());
+
+        // Stable window-read signature enables snapshot_id reuse on unchanged reads.
+        let bounds = crate::windows::WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let s1 = compute_window_read_signature(42, 7, Some("- [0] AXButton \"OK\""), Some(&(bounds.clone(), 2.0))).unwrap();
+        let s2 = compute_window_read_signature(42, 7, Some("- [0] AXButton \"OK\""), Some(&(bounds.clone(), 2.0))).unwrap();
+        let s3 = compute_window_read_signature(42, 7, Some("- [0] AXButton \"Cancel\""), Some(&(bounds, 2.0))).unwrap();
+        assert!(should_reuse_snapshot_for_signature(Some(&s1), &s2));
+        assert!(!should_reuse_snapshot_for_signature(Some(&s1), &s3));
     }
 }
