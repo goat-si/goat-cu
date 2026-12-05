@@ -125,6 +125,7 @@ pub mod element_token;
 pub mod expectation;
 pub mod fast_path;
 pub mod ffmpeg_install;
+pub mod frame_cache;
 pub mod health_report;
 pub mod history;
 #[cfg(feature = "keyring")]

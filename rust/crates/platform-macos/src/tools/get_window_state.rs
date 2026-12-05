@@ -999,6 +999,7 @@ impl Tool for GetWindowStateTool {
                     crate::windows::WindowBounds,
                     f64,
                     Option<cua_driver_core::fast_path::store::ReadImage>,
+                    Option<cua_driver_core::frame_cache::BackingFramePixels>,
                 ),
                 super::px_frame::PxFrameError,
             > {
@@ -1012,6 +1013,14 @@ impl Tool for GetWindowStateTool {
                     &bounds,
                     || crate::capture::screenshot_window_image(window_id),
                 )?;
+                let backing_pixels = (!display_only).then(|| match &raw {
+                    crate::capture::CapturedImage::Rgba(frame) => {
+                        cua_driver_core::frame_cache::BackingFramePixels::Rgba(frame.rgba.clone())
+                    }
+                    crate::capture::CapturedImage::Png(bytes) => {
+                        cua_driver_core::frame_cache::BackingFramePixels::Png(bytes.clone())
+                    }
+                });
                 // Published after the join, while this call still holds its
                 // session, so a cancelled read cannot outlive session_end.
                 let guard_read = crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
@@ -1064,6 +1073,7 @@ impl Tool for GetWindowStateTool {
                         bounds,
                         scale,
                         guard_read,
+                        backing_pixels,
                     ))
                 } else {
                     Ok((
@@ -1076,6 +1086,7 @@ impl Tool for GetWindowStateTool {
                         bounds,
                         scale,
                         guard_read,
+                        backing_pixels,
                     ))
                 }
             })();
@@ -1090,7 +1101,18 @@ impl Tool for GetWindowStateTool {
                 Err(e) => Err(e),
             };
             match res {
-                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale, guard_read))) => {
+                Ok(Ok((
+                    png,
+                    file_path,
+                    w,
+                    h,
+                    orig_w,
+                    orig_h,
+                    bounds,
+                    scale,
+                    guard_read,
+                    backing_pixels,
+                ))) => {
                     if let Some(read) = guard_read {
                         self.state
                             .guard_store
@@ -1099,7 +1121,17 @@ impl Tool for GetWindowStateTool {
                     if !observation_only {
                         screenshot_resize_scale = Some(orig_w as f64 / w as f64);
                     }
-                    Some((png, file_path, w, h, orig_w, orig_h, bounds, scale))
+                    Some((
+                        png,
+                        file_path,
+                        w,
+                        h,
+                        orig_w,
+                        orig_h,
+                        bounds,
+                        scale,
+                        backing_pixels,
+                    ))
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
@@ -1118,13 +1150,15 @@ impl Tool for GetWindowStateTool {
         };
 
         // Capture screenshot dimensions before consuming.
-        let screenshot_dims = screenshot.as_ref().map(|(_, _, w, h, _, _, _, _)| (*w, *h));
+        let screenshot_dims = screenshot
+            .as_ref()
+            .map(|(_, _, w, h, _, _, _, _, _)| (*w, *h));
         let screenshot_file_path = screenshot
             .as_ref()
-            .and_then(|(_, fp, _, _, _, _, _, _)| fp.clone());
+            .and_then(|(_, fp, _, _, _, _, _, _, _)| fp.clone());
         let screenshot_frame = screenshot
             .as_ref()
-            .map(|(_, _, _, _, _, _, bounds, scale)| (bounds.clone(), *scale));
+            .map(|(_, _, _, _, _, _, bounds, scale, _)| (bounds.clone(), *scale));
 
         // Build response.
         let mut content = response_content(
@@ -1133,7 +1167,7 @@ impl Tool for GetWindowStateTool {
             tree_result.as_ref(),
             screenshot
                 .as_ref()
-                .map(|(bytes, file_path, width, height, _, _, _, _)| {
+                .map(|(bytes, file_path, width, height, _, _, _, _, _)| {
                     (bytes.as_slice(), file_path.is_some(), *width, *height)
                 }),
             jpeg,
@@ -1275,7 +1309,7 @@ impl Tool for GetWindowStateTool {
         }
         // The capture registry holds PNG captures only; a JPEG read mints none.
         let capture_id = match (snapshot_id, screenshot.as_ref().filter(|_| !jpeg)) {
-            (Some(_), Some((png, _, width, height, native_width, native_height, _, _))) => {
+            (Some(_), Some((png, _, width, height, native_width, native_height, _, _, _))) => {
                 match self.state.capture_bindings.publish_window(
                     &args,
                     pid,
@@ -1290,6 +1324,30 @@ impl Tool for GetWindowStateTool {
             }
             _ => None,
         };
+        // Populate the bounded LRU native backing-scale frame cache so
+        // `zoom(cached_zoom: true)` can crop sub-regions with zero OS captures.
+        if !display_only {
+            if let Some((_, _, w, h, orig_w, orig_h, bounds, scale, Some(pixels))) =
+                screenshot.as_ref()
+            {
+                cua_driver_core::frame_cache::global().insert(
+                    cua_driver_core::frame_cache::CachedBackingFrame {
+                        session_id: session_id.clone(),
+                        pid,
+                        window_id: u64::from(window_id),
+                        source_snapshot_id: snapshot_id
+                            .map(cua_driver_core::element_token::format_snapshot_id),
+                        native_width: *orig_w,
+                        native_height: *orig_h,
+                        delivered_width: *w,
+                        delivered_height: *h,
+                        window_bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+                        dpi_scale: *scale,
+                        pixels: pixels.clone(),
+                    },
+                );
+            }
+        }
         // Pixel actions read this window's frame from the last published
         // screenshot, PNG or JPEG: a JPEG read delivered at a new backing
         // scale must not leave an older capture's scale in place.
@@ -1297,7 +1355,7 @@ impl Tool for GetWindowStateTool {
             snapshot_id.is_some(),
             screenshot
                 .as_ref()
-                .map(|(_, _, _, _, native_width, native_height, bounds, _)| {
+                .map(|(_, _, _, _, native_width, native_height, bounds, _, _)| {
                     (bounds, (*native_width, *native_height))
                 }),
         ) {
