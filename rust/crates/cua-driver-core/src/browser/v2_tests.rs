@@ -32,9 +32,9 @@ use super::platform::{
 use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool,
-    BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool,
-    GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserKeyTool,
+    BrowserMotionPolicyTool, BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool,
+    BrowserTypeTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
@@ -7712,4 +7712,88 @@ async fn browser_navigate_supports_back_reload_wait_until_and_dialog_escape() {
     assert_eq!(ds["settled"], false);
     assert_eq!(ds["dialog"]["present"], true);
     assert_eq!(ds["dialog"]["kind"], "beforeunload");
+}
+
+#[tokio::test]
+async fn browser_key_enforces_allowlist_forbids_closing_chords_and_maps_blink_commands() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input_ref = ref_of(&snap, "main", "Shadow Input");
+    let tool = BrowserKeyTool::new(f.engine.clone());
+
+    // Forbidden browser/tab-destroying chords are refused with zero CDP calls.
+    for (key, mods) in [
+        ("q", json!(["Meta"])),
+        ("Q", json!(["Meta"])),
+        ("F4", json!(["Alt"])),
+        ("w", json!(["Meta"])),
+        ("w", json!(["Control"])),
+    ] {
+        let res = tool
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "session": SESSION,
+                "key": key, "modifiers": mods
+            }))
+            .await;
+        assert_eq!(
+            structured(&res)["refusal"]["code"],
+            "browser_action_unavailable",
+            "must refuse {key} + {mods}"
+        );
+    }
+
+    // Bare alphanumeric or Shift-only alphanumeric is rejected.
+    for bad in [
+        json!({ "target_id": target, "tab_id": tab, "session": SESSION, "key": "a" }),
+        json!({ "target_id": target, "tab_id": tab, "session": SESSION, "key": "a", "modifiers": ["Shift"] }),
+        json!({ "target_id": target, "tab_id": tab, "session": SESSION, "key": "VolumeUp" }),
+        json!({ "target_id": target, "tab_id": tab, "session": SESSION, "key": "Enter", "repeat": 21 }),
+    ] {
+        let res = tool.invoke(bad).await;
+        assert_eq!(res.is_error, Some(true));
+    }
+    assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+
+    // Meta+a focuses optional ref, sets bitmask=4, attaches Blink selectAll, emits no char events.
+    let ok = tool
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "key": "a", "modifiers": ["Meta"], "ref": input_ref, "repeat": 2
+        }))
+        .await;
+    let s = structured(&ok);
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!(s["dispatched"], 2);
+    assert_eq!(s["modifiers"], 4);
+    assert!(!recorded_calls(&f, "DOM.focus").is_empty());
+    let key_calls = recorded_calls(&f, "Input.dispatchKeyEvent");
+    assert_eq!(key_calls.len(), 4, "2x (rawKeyDown + keyUp)");
+    assert!(key_calls.iter().all(|(_, p)| p["type"] != "char"));
+    assert_eq!(key_calls[0].1["type"], "rawKeyDown");
+    assert_eq!(key_calls[0].1["code"], "KeyA");
+    assert_eq!(key_calls[0].1["windowsVirtualKeyCode"], 65);
+    assert_eq!(key_calls[0].1["modifiers"], 4);
+    assert_eq!(key_calls[0].1["commands"], json!(["selectAll"]));
+    assert_eq!(key_calls[1].1["type"], "keyUp");
+
+    // Standalone background limitation parity with browser_click.
+    let limited = fixture_with_platform(|_| {}, true).await;
+    let (lt, ltab) = bind(&limited).await;
+    let refused_bg = BrowserKeyTool::new(limited.engine.clone())
+        .invoke(json!({
+            "target_id": lt, "tab_id": ltab, "session": SESSION, "key": "Escape"
+        }))
+        .await;
+    assert_eq!(
+        structured(&refused_bg)["refusal"]["code"],
+        "browser_input_trust_unavailable"
+    );
+    let ok_fg = BrowserKeyTool::new(limited.engine.clone())
+        .invoke(json!({
+            "target_id": lt, "tab_id": ltab, "session": SESSION,
+            "key": "Escape", "delivery_mode": "foreground"
+        }))
+        .await;
+    assert_eq!(structured(&ok_fg)["status"], "ok");
 }

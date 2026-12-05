@@ -55,6 +55,7 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
+    registry.register(Box::new(BrowserKeyTool::new(engine.clone())));
     registry.register(Box::new(BrowserSelectTool::new(engine.clone())));
     registry.register(Box::new(BrowserDialogTool::new(engine.clone())));
     registry.register(Box::new(BrowserSetInputFilesTool::new(engine.clone())));
@@ -3877,6 +3878,528 @@ impl BrowserTypeTool {
                 Ok(result.with_action_record(action.partial(delivered_count)))
             }
         }
+    }
+}
+
+// ── browser_key ──────────────────────────────────────────────────────────────
+
+const KEY_MOD_ALT: u8 = 1;
+const KEY_MOD_CONTROL: u8 = 2;
+const KEY_MOD_META: u8 = 4;
+const KEY_MOD_SHIFT: u8 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyDescriptor {
+    key: String,
+    code: String,
+    vk: i64,
+    commands: Vec<&'static str>,
+}
+
+fn parse_key_modifiers(args: &Value) -> Result<u8, String> {
+    let Some(raw) = args.get("modifiers") else {
+        return Ok(0);
+    };
+    if raw.is_null() {
+        return Ok(0);
+    }
+    let Some(list) = raw.as_array() else {
+        return Err("modifiers must be an array of strings".to_owned());
+    };
+    let mut mask = 0u8;
+    for entry in list {
+        let Some(name) = entry.as_str() else {
+            return Err("modifiers entries must be strings".to_owned());
+        };
+        match name {
+            "Alt" => mask |= KEY_MOD_ALT,
+            "Control" => mask |= KEY_MOD_CONTROL,
+            "Meta" => mask |= KEY_MOD_META,
+            "Shift" => mask |= KEY_MOD_SHIFT,
+            other => {
+                return Err(format!(
+                    "modifiers entries must be Alt, Control, Meta, or Shift, got {other:?}"
+                ))
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn is_forbidden_browser_chord(key: &str, modifiers: u8) -> bool {
+    let has_meta = (modifiers & KEY_MOD_META) != 0;
+    let has_ctrl = (modifiers & KEY_MOD_CONTROL) != 0;
+    let has_alt = (modifiers & KEY_MOD_ALT) != 0;
+    (has_meta && key.eq_ignore_ascii_case("q"))
+        || (has_alt && key == "F4")
+        || ((has_meta || has_ctrl) && key.eq_ignore_ascii_case("w"))
+}
+
+fn resolve_key_descriptor(raw_key: &str, modifiers: u8) -> Result<KeyDescriptor, String> {
+    let named: Option<(&'static str, &'static str, i64)> = match raw_key {
+        "Enter" => Some(("Enter", "Enter", 13)),
+        "Escape" => Some(("Escape", "Escape", 27)),
+        "Tab" => Some(("Tab", "Tab", 9)),
+        "Space" => Some((" ", "Space", 32)),
+        "Backspace" => Some(("Backspace", "Backspace", 8)),
+        "Delete" => Some(("Delete", "Delete", 46)),
+        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
+        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
+        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
+        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
+        "Home" => Some(("Home", "Home", 36)),
+        "End" => Some(("End", "End", 35)),
+        "PageUp" => Some(("PageUp", "PageUp", 33)),
+        "PageDown" => Some(("PageDown", "PageDown", 34)),
+        "F1" => Some(("F1", "F1", 112)),
+        "F2" => Some(("F2", "F2", 113)),
+        "F3" => Some(("F3", "F3", 114)),
+        "F4" => Some(("F4", "F4", 115)),
+        "F5" => Some(("F5", "F5", 116)),
+        "F6" => Some(("F6", "F6", 117)),
+        "F7" => Some(("F7", "F7", 118)),
+        "F8" => Some(("F8", "F8", 119)),
+        "F9" => Some(("F9", "F9", 120)),
+        "F10" => Some(("F10", "F10", 121)),
+        "F11" => Some(("F11", "F11", 122)),
+        "F12" => Some(("F12", "F12", 123)),
+        _ => None,
+    };
+    if let Some((key, code, vk)) = named {
+        return Ok(KeyDescriptor {
+            key: key.to_owned(),
+            code: code.to_owned(),
+            vk,
+            commands: Vec::new(),
+        });
+    }
+
+    let mut chars = raw_key.chars();
+    let ch = match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => c,
+        _ => {
+            return Err(format!(
+                "key {raw_key:?} is not in the browser_key allowlist; use a named navigation/function key or an ASCII alphanumeric key paired with Alt, Control, or Meta"
+            ))
+        }
+    };
+
+    let has_non_shift_mod = (modifiers & (KEY_MOD_ALT | KEY_MOD_CONTROL | KEY_MOD_META)) != 0;
+    if !has_non_shift_mod {
+        return Err(format!(
+            "alphanumeric key {raw_key:?} requires at least one non-Shift modifier (Alt, Control, or Meta); use browser_type to enter text"
+        ));
+    }
+
+    let has_shift = (modifiers & KEY_MOD_SHIFT) != 0;
+    let (key, code, vk) = if ch.is_ascii_alphabetic() {
+        let upper = ch.to_ascii_uppercase();
+        let key_ch = if has_shift {
+            upper
+        } else {
+            ch.to_ascii_lowercase()
+        };
+        (key_ch.to_string(), format!("Key{upper}"), i64::from(upper as u8))
+    } else {
+        (ch.to_string(), format!("Digit{ch}"), i64::from(ch as u8))
+    };
+
+    let mut commands = Vec::new();
+    let meta_only = (modifiers & KEY_MOD_META) != 0
+        && (modifiers & (KEY_MOD_ALT | KEY_MOD_CONTROL)) == 0;
+    if meta_only {
+        match (ch.to_ascii_lowercase(), has_shift) {
+            ('a', false) => commands.push("selectAll"),
+            ('z', false) => commands.push("undo"),
+            ('z', true) | ('y', false) => commands.push("redo"),
+            ('c', false) => commands.push("copy"),
+            ('x', false) => commands.push("cut"),
+            ('v', false) => commands.push("paste"),
+            _ => {}
+        }
+    }
+
+    Ok(KeyDescriptor {
+        key,
+        code,
+        vk,
+        commands,
+    })
+}
+
+pub struct BrowserKeyTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserKeyTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        let def = ToolDef {
+            name: "browser_key".into(),
+            description: "Send a scoped keyboard key or modifier shortcut to an exactly-bound \
+                browser tab via CDP Input.dispatchKeyEvent. Accepts named navigation/control/function \
+                keys or an ASCII alphanumeric shortcut paired with Alt, Control, or Meta, rejects \
+                browser/tab-closing chords (Meta+q, Alt+F4, Meta+w, Control+w), and optionally \
+                focuses a page ref before dispatching. Refused while a page-owned dialog is open \
+                and for heuristic bindings."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": schema_target_id(),
+                    "tab_id": schema_tab_id(),
+                    "session": super::required_session_schema(),
+                    "origin_scope": super::origin_scope::schema(),
+                    "key": {
+                        "type": "string",
+                        "description": "Allowlisted key name (Enter, Escape, Tab, Space, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, F1..F12) or a single ASCII alphanumeric character paired with Alt, Control, or Meta."
+                    },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
+                        "description": "Optional modifier keys held during the key press."
+                    },
+                    "ref": schema_ref(),
+                    "repeat": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "default": 1,
+                        "description": "Number of key presses to send (1..=20, default 1)."
+                    },
+                    "delivery_mode": schema_delivery_mode(),
+                },
+                "required": ["target_id", "tab_id", "session", "key"],
+                "additionalProperties": true
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        };
+        Self { def, engine }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserKeyTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
+        if adapter_id == "browser_bound_input" {
+            browser_protected_resource_scope(&self.engine, args, "browser_key").await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let scope = match super::origin_scope::parse(&args) {
+            Ok(scope) => scope,
+            Err(error) => return error,
+        };
+        let (target_id, tab_id, raw_key) = match (
+            args.require_str("target_id"),
+            args.require_str("tab_id"),
+            args.require_str("key"),
+        ) {
+            (Ok(t), Ok(tab), Ok(k)) => (t, tab, k),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let modifiers = match parse_key_modifiers(&args) {
+            Ok(m) => m,
+            Err(e) => return ToolResult::error(e),
+        };
+        let repeat: u32 = match args.get("repeat") {
+            None | Some(Value::Null) => 1,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=20).contains(&n) => n as u32,
+                _ => return ToolResult::error("repeat must be an integer between 1 and 20"),
+            },
+        };
+        let foreground = match parse_delivery_mode(&args) {
+            Ok(f) => f,
+            Err(e) => return ToolResult::error(e),
+        };
+        let ext_ref = args.opt_str("ref");
+
+        if is_forbidden_browser_chord(&raw_key, modifiers) {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserActionUnavailable,
+                format!(
+                    "browser_key refuses browser/tab-closing shortcut ({raw_key}) before dispatch"
+                ),
+            )
+            .to_tool_result();
+        }
+        let descriptor = match resolve_key_descriptor(&raw_key, modifiers) {
+            Ok(d) => d,
+            Err(e) => return ToolResult::error(e),
+        };
+
+        let _mutation = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id), scope.as_ref())
+            .await
+        {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        if !foreground && validated.record.cdp_window_id.is_some() {
+            if let Some(limitation) = self
+                .engine
+                .platform
+                .standalone_trusted_input_background_limitation()
+            {
+                return BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserInputTrustUnavailable,
+                    format!(
+                        "{limitation}; pass delivery_mode=\"foreground\" to accept that the browser window may activate"
+                    ),
+                )
+                .with_detail(json!({
+                    "requested_route": "trusted",
+                    "limitation": limitation,
+                    "alternative_delivery_mode": "foreground",
+                    "trusted_delivery_attempted": false,
+                }))
+                .to_tool_result();
+            }
+        }
+        if let Some(open) = validated
+            .conn
+            .dialog_state(validated.tab.cdp_target_id.as_str())
+        {
+            let remedy = if open.detached {
+                "its CDP session was detached, so browser_dialog cannot resolve it; close it in the browser"
+            } else {
+                "resolve it with browser_dialog before sending keys"
+            };
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserActionUnavailable,
+                format!(
+                    "a {} dialog is already open on the exact tab; {remedy}",
+                    open.kind
+                ),
+            )
+            .with_detail(json!({ "dialog": dialog_block(&open) }))
+            .to_tool_result();
+        }
+
+        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
+            Some(r) => {
+                let entry = match self
+                    .engine
+                    .store
+                    .resolve_ref(&session, &target_id, &tab_id, r)
+                {
+                    Ok(e) => e,
+                    Err(refusal) => return refusal.to_tool_result(),
+                };
+                let frame_session = match self
+                    .engine
+                    .frame_session_for_mutation(
+                        &session,
+                        &target_id,
+                        &tab_id,
+                        &validated,
+                        &entry.frame,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(refusal) => return refusal.to_tool_result(),
+                };
+                (
+                    Some(entry.backend_node_id),
+                    Some(entry.frame.kind.as_str()),
+                    frame_session,
+                )
+            }
+            None => (None, None, validated.cdp_session.clone()),
+        };
+
+        let conn = &validated.conn;
+        let cdp = cdp_session.as_str();
+        let cdp_target_id = validated.tab.cdp_target_id.as_str();
+
+        if let Some(backend) = backend_node_id {
+            if let Err(error) = conn
+                .call(Some(cdp), "DOM.focus", json!({ "backendNodeId": backend }))
+                .await
+            {
+                return BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRefStale,
+                    format!("the ref could not be focused before key dispatch: {error}"),
+                )
+                .to_tool_result();
+            }
+        }
+
+        if let Err(error) = conn
+            .call(
+                Some(cdp),
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await
+        {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!("the target tab could not enter CDP focus emulation for key input: {error}"),
+            )
+            .to_tool_result();
+        }
+
+        let mut delivery_error = None;
+        let mut opened = None;
+        let mut dispatched = 0u32;
+
+        'repeat_loop: for _ in 0..repeat {
+            let mut down = json!({
+                "type": "rawKeyDown",
+                "key": descriptor.key,
+                "code": descriptor.code,
+                "windowsVirtualKeyCode": descriptor.vk,
+                "nativeVirtualKeyCode": descriptor.vk,
+                "modifiers": modifiers,
+            });
+            if !descriptor.commands.is_empty() {
+                down["commands"] = json!(descriptor.commands);
+            }
+            let down_call = conn.call(Some(cdp), "Input.dispatchKeyEvent", down);
+            match call_until_dialog(conn, cdp_target_id, down_call).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    delivery_error = Some(error);
+                    break 'repeat_loop;
+                }
+                Err(open) => {
+                    opened = Some(open);
+                }
+            }
+            let up = json!({
+                "type": "keyUp",
+                "key": descriptor.key,
+                "code": descriptor.code,
+                "windowsVirtualKeyCode": descriptor.vk,
+                "nativeVirtualKeyCode": descriptor.vk,
+                "modifiers": modifiers,
+            });
+            let up_call = conn.call(Some(cdp), "Input.dispatchKeyEvent", up);
+            match call_until_dialog(conn, cdp_target_id, up_call).await {
+                Ok(Ok(_)) => {
+                    dispatched += 1;
+                }
+                Ok(Err(error)) => {
+                    delivery_error = Some(error);
+                    break 'repeat_loop;
+                }
+                Err(open) => {
+                    dispatched += 1;
+                    opened = Some(open);
+                }
+            }
+            if opened.is_some() {
+                break 'repeat_loop;
+            }
+        }
+
+        let opened = opened.or_else(|| conn.dialog_state(cdp_target_id));
+        let unfocus = json!({ "enabled": false });
+        let cleanup_error = if opened.is_some() {
+            let _ = conn
+                .call_with_timeout(
+                    Some(cdp),
+                    "Emulation.setFocusEmulationEnabled",
+                    unfocus,
+                    Duration::from_millis(50),
+                )
+                .await;
+            None
+        } else {
+            conn.call(Some(cdp), "Emulation.setFocusEmulationEnabled", unfocus)
+                .await
+                .err()
+        };
+
+        if let Some(error) = delivery_error {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!(
+                    "trusted key dispatch failed ({error}); the key may have landed. Read the page before taking another action"
+                ),
+            )
+            .with_detail(json!({ "delivery": "unknown", "retryable": false, "dispatched": dispatched }))
+            .to_tool_result();
+        }
+        if let Some(error) = cleanup_error {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!(
+                    "key was dispatched but CDP focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically"
+                ),
+            )
+            .with_detail(json!({ "delivery": "unknown", "retryable": false, "dispatched": dispatched }))
+            .to_tool_result();
+        }
+
+        let mut structured = json!({
+            "status": "ok",
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "key": raw_key,
+            "code": descriptor.code,
+            "modifiers": modifiers,
+            "repeat": repeat,
+            "dispatched": dispatched,
+            "delivery_mode": if foreground { "foreground" } else { "background" },
+            "ref": ext_ref,
+            "frame": frame_kind,
+        });
+        if let Some(open) = opened {
+            structured["dialog"] = dialog_block(&open);
+            return ToolResult::text(format!(
+                "dispatched key {raw_key} in {tab_id}; its handler opened a {} dialog (dialog_id {})",
+                open.kind,
+                dialog_capability_id(open.generation)
+            ))
+            .with_structured(structured);
+        }
+        ToolResult::text(format!(
+            "dispatched key {raw_key} ({dispatched}x) in {tab_id}"
+        ))
+        .with_structured(structured)
     }
 }
 

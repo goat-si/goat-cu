@@ -1059,6 +1059,7 @@ const ACTION_TOOLS: &[&str] = &[
     "browser_click",
     "browser_pointer",
     "browser_type",
+    "browser_key",
     "browser_select",
     "browser_set_input_files",
 ];

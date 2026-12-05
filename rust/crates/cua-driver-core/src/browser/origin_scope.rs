@@ -21,11 +21,12 @@ use crate::protocol::ToolResult;
 pub const MAX_ORIGIN_SCOPE: usize = 64;
 
 /// The browser tools that read or act on one page and accept `origin_scope`.
-pub const PAGE_TOOLS: [&str; 10] = [
+pub const PAGE_TOOLS: [&str; 11] = [
     "get_browser_state",
     "browser_navigate",
     "browser_click",
     "browser_type",
+    "browser_key",
     "browser_pointer",
     "browser_select",
     "browser_dialog",

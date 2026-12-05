@@ -2311,9 +2311,9 @@ fn register_platform_browser_tools(
         pointer::BrowserPointerTool,
         secret_fill::BrowserFillSecretTool,
         tools::{
-            BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool, BrowserNavigateTool,
-            BrowserPrepareTool, BrowserSelectTool, BrowserSetInputFilesTool, BrowserTypeTool,
-            GetBrowserStateTool,
+            BrowserClickTool, BrowserDialogTool, BrowserKeyTool, BrowserMotionPolicyTool,
+            BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserSetInputFilesTool,
+            BrowserTypeTool, GetBrowserStateTool,
         },
     };
     registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
@@ -2322,6 +2322,7 @@ fn register_platform_browser_tools(
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
+    registry.register(Box::new(BrowserKeyTool::new(engine.clone())));
     registry.register(Box::new(BrowserSelectTool::new(engine.clone())));
     registry.register(Box::new(BrowserDialogTool::new(engine.clone())));
     registry.register(Box::new(BrowserSetInputFilesTool::new(engine.clone())));
