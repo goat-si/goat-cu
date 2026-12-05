@@ -4139,7 +4139,7 @@ impl BrowserKeyTool {
                     "delivery_mode": schema_delivery_mode(),
                 },
                 "required": ["target_id", "tab_id", "session", "key"],
-                "additionalProperties": true
+                "additionalProperties": false
             }),
             read_only: false,
             destructive: false,
