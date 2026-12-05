@@ -450,11 +450,11 @@ impl Tool for HotkeyTool {
                         "path": "hid",
                         "effect": "unverifiable"
                     })),
-                Ok(Err(error)) => {
-                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                Ok(Err(error)) => crate::input::escape_abort::tool_result(&error)
+                    .or_else(|| crate::security_prompt::tool_result(&error))
+                    .unwrap_or_else(|| {
                         ToolResult::error(format!("desktop hotkey failed: {error}"))
-                    })
-                }
+                    }),
                 Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
             };
         }
@@ -1028,7 +1028,8 @@ impl Tool for HotkeyTool {
             Ok(Err(e)) if e.is::<super::press_key::WindowFocusConflictError>() => {
                 super::press_key::delivery_failed(e)
             }
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+            Ok(Err(e)) => crate::input::escape_abort::tool_result(&e)
+                .or_else(|| crate::security_prompt::tool_result(&e))
                 .unwrap_or_else(|| ToolResult::error(format!("hotkey failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }

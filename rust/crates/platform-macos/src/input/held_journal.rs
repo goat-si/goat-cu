@@ -131,6 +131,24 @@ impl Journal {
         self.counts.keys().copied().collect()
     }
 
+    /// Release every currently held input recorded in this journal using
+    /// `release_fn`, removing each released input and persisting the update.
+    pub(crate) fn release_all(&mut self, mut release_fn: impl FnMut(HeldInput) -> bool) -> Vec<HeldInput> {
+        let mut released = Vec::new();
+        for input in self.counts.keys().copied().collect::<Vec<_>>() {
+            if release_fn(input) {
+                self.counts.remove(&input);
+                released.push(input);
+            }
+        }
+        if !released.is_empty() {
+            if let Err(e) = self.persist() {
+                tracing::warn!(%e, "held input journal persist after release_all failed");
+            }
+        }
+        released
+    }
+
     /// Replace `path` with a journal holding exactly `inputs`, in one write.
     fn replace_with(path: PathBuf, owner: Owner, inputs: &[HeldInput]) -> io::Result<()> {
         let mut journal = Self::new(path, owner);
@@ -347,6 +365,16 @@ pub(crate) fn note_down(input: HeldInput) {
 /// Clear one hold of `input` after its up posted.
 pub(crate) fn note_up(input: HeldInput) {
     with_journal(|j| j.note_up(input));
+}
+
+/// Release every input this process currently has journaled as held (used on
+/// user-initiated abort cleanup). Returns the inputs whose release was posted.
+pub(crate) fn release_own() -> Vec<HeldInput> {
+    let mut guard = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(journal) = guard.as_mut() else {
+        return Vec::new();
+    };
+    journal.release_all(release)
 }
 
 /// Post a HID up for `input`. False when the event could not be built.
@@ -678,5 +706,28 @@ mod tests {
         assert!(!owner_matches_live_start_time(&recorded, None));
         assert!(!owner_matches_live_start_time(&recorded, Some(43)));
         assert!(owner_matches_live_start_time(&recorded, Some(42)));
+    }
+
+    #[test]
+    fn release_all_clears_released_inputs_and_keeps_failed_ones() {
+        let (dir, owner) = setup();
+        let path = dir.join("held-123-4.json");
+        let mut j = Journal::new(path.clone(), owner);
+        let btn = HeldInput::Button {
+            button: HeldButton::Left,
+        };
+        j.note_down(btn).unwrap();
+        j.note_down(key(56)).unwrap();
+
+        let released = j.release_all(|input| input == btn);
+        assert_eq!(released, vec![btn]);
+        assert_eq!(j.held(), vec![key(56)]);
+        assert!(path.exists());
+
+        let released2 = j.release_all(|_| true);
+        assert_eq!(released2, vec![key(56)]);
+        assert!(j.held().is_empty());
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

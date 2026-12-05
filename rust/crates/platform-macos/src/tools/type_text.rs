@@ -239,36 +239,45 @@ impl Tool for TypeTextTool {
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
             let result = latency::spawn_action_blocking(move || {
-                super::not_editable::desktop_dispatch_guard(checked_pid, true)?;
-                crate::input::keyboard::type_text_global_with_guard(
-                    prompt,
-                    &text,
-                    delay_ms,
-                    || {
-                        // The focused-element read can be slow: the pid is
-                        // checked again AFTER it, so a switch during that read
-                        // cannot redirect the next character.
-                        crate::apps::frontmost_pid() == Some(checked_pid)
-                            && unsafe {
-                                super::not_editable::sync_focused_cell_allows(checked_pid, None)
-                            }
-                            && crate::apps::frontmost_pid() == Some(checked_pid)
-                            && initial_focus
-                                .as_ref()
-                                .map(|el| {
-                                    crate::input::ax_actions::is_element_focused(
-                                        checked_pid,
-                                        el.as_ptr(),
-                                    )
-                                })
-                                .unwrap_or(false)
-                            && crate::apps::frontmost_pid() == Some(checked_pid)
-                    },
-                    posted_ref.as_ref(),
-                )
+                crate::input::escape_abort::capture(|| {
+                    super::not_editable::desktop_dispatch_guard(checked_pid, true)?;
+                    crate::input::keyboard::type_text_global_with_guard(
+                        prompt,
+                        &text,
+                        delay_ms,
+                        || {
+                            // The focused-element read can be slow: the pid is
+                            // checked again AFTER it, so a switch during that read
+                            // cannot redirect the next character.
+                            crate::apps::frontmost_pid() == Some(checked_pid)
+                                && unsafe {
+                                    super::not_editable::sync_focused_cell_allows(checked_pid, None)
+                                }
+                                && crate::apps::frontmost_pid() == Some(checked_pid)
+                                && initial_focus
+                                    .as_ref()
+                                    .map(|el| {
+                                        crate::input::ax_actions::is_element_focused(
+                                            checked_pid,
+                                            el.as_ptr(),
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                                && crate::apps::frontmost_pid() == Some(checked_pid)
+                        },
+                        posted_ref.as_ref(),
+                    )
+                })
             })
             .await;
+            let (result, escape_unavailable) = match result {
+                Ok((inner, unavailable)) => (Ok(inner), unavailable),
+                Err(err) => (Err(err), false),
+            };
             if let Ok(Err(error)) = &result {
+                if let Some(refusal) = crate::input::escape_abort::tool_result(error) {
+                    return crate::input::escape_abort::annotate(refusal, escape_unavailable);
+                }
                 if let Some(abort) =
                     error.downcast_ref::<crate::input::keyboard::PasteSequenceAbort>()
                 {
@@ -281,15 +290,18 @@ impl Tool for TypeTextTool {
                         crate::input::keyboard::PasteRestoration::Failed => "restoration failed",
                     };
                     let count = abort.posted;
-                    return ToolResult::text(format!(
-                        "Desktop typing stopped before the paste went out: {}. At least {}                          character(s) were sent earlier (clipboard_restored={}). Read fresh                          state before retrying.",
-                        abort.reason, count, restored
-                    ))
-                    .with_structured(serde_json::json!({
-                        "code": "not_editable",
-                        "effect": "unverifiable",
-                        "clipboard_restored": restored,
-                    }));
+                    return crate::input::escape_abort::annotate(
+                        ToolResult::text(format!(
+                            "Desktop typing stopped before the paste went out: {}. At least {}                          character(s) were sent earlier (clipboard_restored={}). Read fresh                          state before retrying.",
+                            abort.reason, count, restored
+                        ))
+                        .with_structured(serde_json::json!({
+                            "code": "not_editable",
+                            "effect": "unverifiable",
+                            "clipboard_restored": restored,
+                        })),
+                        escape_unavailable,
+                    );
                 }
             }
             if result.is_err() || matches!(result, Ok(Err(_))) {
@@ -298,50 +310,56 @@ impl Tool for TypeTextTool {
                     // Every failure after some characters were posted keeps
                     // that count, including event-construction and task
                     // failures.
-                    return ToolResult::text(format!(
-                        "Desktop typing stopped after at least {count} character(s) were sent.                          Any event or paste in flight is unverifiable; read fresh state before                          retrying."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "code": "not_editable",
-                        "effect": "partial",
-                        "dispatched": true,
-                        "delivered_count": count,
-                    }))
-                    .with_action_record(
-                        cua_driver_core::action_record::ActionExecutionRecord::builder(
-                            cua_driver_core::action_record::ActionEffect::Partial,
-                            cua_driver_core::action_record::ActionTransport::MacosCgEventHid,
-                            cua_driver_core::action_record::RequestedDelivery::Foreground,
-                        )
-                        .actual_delivery(cua_driver_core::action_record::ActualDelivery::Foreground)
-                        .delivered_count(count as u32)
-                        .build()
-                        .expect("desktop partial record is valid"),
+                    return crate::input::escape_abort::annotate(
+                        ToolResult::text(format!(
+                            "Desktop typing stopped after at least {count} character(s) were sent.                          Any event or paste in flight is unverifiable; read fresh state before                          retrying."
+                        ))
+                        .with_structured(serde_json::json!({
+                            "code": "not_editable",
+                            "effect": "partial",
+                            "dispatched": true,
+                            "delivered_count": count,
+                        }))
+                        .with_action_record(
+                            cua_driver_core::action_record::ActionExecutionRecord::builder(
+                                cua_driver_core::action_record::ActionEffect::Partial,
+                                cua_driver_core::action_record::ActionTransport::MacosCgEventHid,
+                                cua_driver_core::action_record::RequestedDelivery::Foreground,
+                            )
+                            .actual_delivery(cua_driver_core::action_record::ActualDelivery::Foreground)
+                            .delivered_count(count as u32)
+                            .build()
+                            .expect("desktop partial record is valid"),
+                        ),
+                        escape_unavailable,
                     );
                 }
             }
-            return match result {
-                Ok(Ok(_)) => ToolResult::text("Typed text into the frontmost desktop application.")
+            return crate::input::escape_abort::annotate(
+                match result {
+                    Ok(Ok(_)) => ToolResult::text("Typed text into the frontmost desktop application.")
+                        .with_structured(serde_json::json!({
+                            "scope": "desktop",
+                            "path": "hid",
+                            "effect": "unverifiable"
+                        })),
+                    Ok(Err(error)) => match crate::security_prompt::tool_result(&error) {
+                        Some(refusal) => refusal,
+                        None => super::not_editable::account_focus_receipt(
+                            text_delivery_failure("desktop type_text failed", &error),
+                            None,
+                        ),
+                    },
+                    Err(error) => ToolResult::text(format!(
+                        "The desktop typing task failed ({error}); it may have posted input before                      failing. Read fresh state before retrying."
+                    ))
                     .with_structured(serde_json::json!({
-                        "scope": "desktop",
-                        "path": "hid",
-                        "effect": "unverifiable"
+                        "code": "desktop_sequence_unverified",
+                        "effect": "unverifiable",
                     })),
-                Ok(Err(error)) => match crate::security_prompt::tool_result(&error) {
-                    Some(refusal) => refusal,
-                    None => super::not_editable::account_focus_receipt(
-                        text_delivery_failure("desktop type_text failed", &error),
-                        None,
-                    ),
                 },
-                Err(error) => ToolResult::text(format!(
-                    "The desktop typing task failed ({error}); it may have posted input before                      failing. Read fresh state before retrying."
-                ))
-                .with_structured(serde_json::json!({
-                    "code": "desktop_sequence_unverified",
-                    "effect": "unverifiable",
-                })),
-            };
+                escape_unavailable,
+            );
         }
         let pid = match super::target_pid(&self.state, &args) {
             Ok(v) => v,
@@ -1086,6 +1104,9 @@ fn type_text_outcome_result_full(
 /// Cmd+V went out may already be in the field: it says so as
 /// `effect:"unverifiable"`, so the caller reads the field before typing again.
 pub(crate) fn text_delivery_failure(prefix: &str, error: &anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::input::escape_abort::tool_result(error) {
+        return refusal;
+    }
     if let Some(refusal) = crate::security_prompt::tool_result(error) {
         return refusal;
     }

@@ -106,6 +106,11 @@ pub(crate) fn deliver(
     duration: Option<Duration>,
     control: &HoldControl,
 ) -> anyhow::Result<()> {
+    let is_foreground_hid = matches!(
+        route,
+        KeyRoute::Global(_) | KeyRoute::GuardedGlobal(..) | KeyRoute::BareGlobal(_)
+    );
+    let foreground_run = is_foreground_hid.then(super::escape_abort::ForegroundRun::new);
     let source = if matches!(route, KeyRoute::Global(_) | KeyRoute::GuardedGlobal(..)) {
         Some(
             CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -119,57 +124,104 @@ pub(crate) fn deliver(
     // reaches the frontmost app, which may itself be Screen Sharing.
     let target = layout_target(route, crate::apps::frontmost_pid);
     let mut guarded_down = std::collections::HashMap::new();
-    deliver_with_pacing(
+    let inserted = std::cell::Cell::new(0usize);
+    let released = std::cell::RefCell::new(Vec::<String>::new());
+    let run_aborted = || foreground_run.as_ref().is_some_and(|run| run.aborted());
+    let outcome = deliver_with_pacing(
         key,
         modifiers,
         duration.unwrap_or_else(keyboard::key_gap),
-        (
-            matches!(
-                route,
-                KeyRoute::Global(_) | KeyRoute::GuardedGlobal(..) | KeyRoute::BareGlobal(_)
-            ),
-            matches!(route, KeyRoute::BareGlobal(_)),
-        ),
+        (is_foreground_hid, matches!(route, KeyRoute::BareGlobal(_))),
         |key, modifiers| keyboard::target_key_code(target, key, modifiers),
-        |code, down, flags| match route {
-            KeyRoute::Pid(pid) => keyboard::post_key(pid, code, down, flags),
-            KeyRoute::Global(_) => journaled(code, down, || {
-                keyboard::post_global_key(
-                    source.as_ref().expect("global source"),
+        |code, down, flags| {
+            if is_foreground_hid && down && code == super::escape_abort::ESCAPE_KEYCODE {
+                super::escape_abort::note_synthetic_escape();
+            }
+            let res = match route {
+                KeyRoute::Pid(pid) => keyboard::post_key(pid, code, down, flags),
+                KeyRoute::Global(_) => journaled(code, down, || {
+                    keyboard::post_global_key(
+                        source.as_ref().expect("global source"),
+                        code,
+                        down,
+                        flags,
+                    )
+                }),
+                KeyRoute::GuardedGlobal(pid, start) => post_if_foreground(
+                    (pid, start),
+                    current_frontmost_instance,
                     code,
                     down,
-                    flags,
-                )
-            }),
-            KeyRoute::GuardedGlobal(pid, start) => post_if_foreground(
-                (pid, start),
-                current_frontmost_instance,
-                code,
-                down,
-                &mut guarded_down,
-                || {
+                    &mut guarded_down,
+                    || {
+                        journaled(code, down, || {
+                            keyboard::post_global_key(
+                                source.as_ref().expect("global source"),
+                                code,
+                                down,
+                                flags,
+                            )
+                        })
+                    },
+                ),
+                KeyRoute::BareGlobal(_) => {
+                    let event = keyboard::create_bare_keyboard_event(code, down)?;
+                    event.set_flags(flags);
                     journaled(code, down, || {
-                        keyboard::post_global_key(
-                            source.as_ref().expect("global source"),
-                            code,
-                            down,
-                            flags,
-                        )
+                        post_hid(|| event.post(CGEventTapLocation::HID));
+                        Ok(())
                     })
-                },
-            ),
-            KeyRoute::BareGlobal(_) => {
-                let event = keyboard::create_bare_keyboard_event(code, down)?;
-                event.set_flags(flags);
-                journaled(code, down, || {
-                    post_hid(|| event.post(CGEventTapLocation::HID));
-                    Ok(())
-                })
+                }
+            };
+            if res.is_ok() {
+                if down {
+                    inserted.set(inserted.get().saturating_add(1));
+                } else if run_aborted() {
+                    released.borrow_mut().push(format!("Key({code})"));
+                }
             }
+            res
         },
-        || control.is_cancelled(),
-        |hold| control.wait(hold),
-    )
+        || control.is_cancelled() || run_aborted(),
+        |hold| wait_control_or_escape(control, foreground_run.as_ref(), hold),
+    );
+    if run_aborted() {
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted: inserted.get(),
+            released: released.into_inner(),
+        }));
+    }
+    outcome
+}
+
+fn wait_control_or_escape(
+    control: &HoldControl,
+    foreground_run: Option<&super::escape_abort::ForegroundRun>,
+    duration: Duration,
+) -> bool {
+    let Some(run) = foreground_run else {
+        return control.wait(duration);
+    };
+    if control.is_cancelled() || run.aborted() {
+        return true;
+    }
+    if duration.is_zero() {
+        return false;
+    }
+    const SLICE: Duration = Duration::from_millis(25);
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if control.is_cancelled() || run.aborted() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if control.wait(remaining.min(SLICE)) || run.aborted() {
+            return true;
+        }
+    }
 }
 
 fn instance_matches(expected: Option<u64>, actual: Option<u64>) -> bool {

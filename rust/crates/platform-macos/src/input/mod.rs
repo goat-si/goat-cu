@@ -15,6 +15,7 @@
 pub mod appkit_activation;
 pub mod ax_actions;
 pub mod electron_drag;
+pub(crate) mod escape_abort;
 pub(crate) mod gesture;
 pub(crate) mod held_journal;
 pub(crate) mod hid_history;

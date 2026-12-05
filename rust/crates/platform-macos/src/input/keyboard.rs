@@ -956,8 +956,22 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let run = super::escape_abort::ForegroundRun::new();
     let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
+    let mut pressed_modifiers: Vec<(u16, CGEventFlags, String)> = Vec::new();
+    let mut inserted = 0usize;
+
+    let abort_with_release = |inserted: usize,
+                              pressed: &[(u16, CGEventFlags, String)],
+                              flags: CGEventFlags|
+     -> anyhow::Error {
+        let released = release_global_modifiers_tracked(&source, pressed, flags);
+        anyhow::Error::new(super::escape_abort::StrokeAborted { inserted, released })
+    };
+
+    if run.aborted() {
+        return Err(abort_with_release(inserted, &pressed_modifiers, active_flags));
+    }
 
     // A flag-only base-key event can leave the HID modifier state latched on
     // macOS. Model a physical chord instead: modifier downs in caller order,
@@ -969,26 +983,60 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
         };
         if pressed_modifiers
             .iter()
-            .any(|(pressed_code, _)| *pressed_code == modifier_code)
+            .any(|(pressed_code, _, _)| *pressed_code == modifier_code)
         {
             continue;
         }
+        if run.aborted() {
+            return Err(abort_with_release(inserted, &pressed_modifiers, active_flags));
+        }
         active_flags |= modifier_flag;
+        super::held_journal::note_down(super::held_journal::HeldInput::Key {
+            code: modifier_code,
+        });
         if let Err(error) = post_global_key(&source, modifier_code, true, active_flags) {
-            release_global_modifiers(&source, &pressed_modifiers, active_flags);
+            pressed_modifiers.push((modifier_code, modifier_flag, (*modifier).to_owned()));
+            let _ = release_global_modifiers_tracked(&source, &pressed_modifiers, active_flags);
             return Err(error);
         }
-        pressed_modifiers.push((modifier_code, modifier_flag));
-        key_gap_sleep();
+        inserted += 1;
+        pressed_modifiers.push((modifier_code, modifier_flag, (*modifier).to_owned()));
+        if !run.sleep(key_gap()) {
+            return Err(abort_with_release(inserted, &pressed_modifiers, active_flags));
+        }
     }
 
-    let result = (|| {
+    if run.aborted() {
+        return Err(abort_with_release(inserted, &pressed_modifiers, active_flags));
+    }
+
+    super::held_journal::note_down(super::held_journal::HeldInput::Key { code: key_code });
+    let mut base_down = false;
+    let mut aborted = false;
+    let result = (|| -> anyhow::Result<()> {
         post_global_key(&source, key_code, true, active_flags)?;
-        key_gap_sleep();
-        post_global_key(&source, key_code, false, active_flags)
+        base_down = true;
+        inserted += 1;
+        if !run.sleep(key_gap()) {
+            aborted = true;
+        }
+        let up_res = post_global_key(&source, key_code, false, active_flags);
+        if up_res.is_ok() {
+            super::held_journal::note_up(super::held_journal::HeldInput::Key { code: key_code });
+        }
+        up_res
     })();
 
-    release_global_modifiers(&source, &pressed_modifiers, active_flags);
+    let mut released = release_global_modifiers_tracked(&source, &pressed_modifiers, active_flags);
+    if aborted {
+        if base_down {
+            released.insert(0, key.to_owned());
+        }
+        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+            inserted,
+            released,
+        }));
+    }
     result
 }
 
@@ -1008,25 +1056,42 @@ struct GlobalModifierIo {
 }
 impl ModifierIo for GlobalModifierIo {
     fn post_key(&mut self, code: u16, down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
-        post_global_key(&self.source, code, down, flags)
+        let input = super::held_journal::HeldInput::Key { code };
+        if down {
+            super::held_journal::note_down(input);
+        }
+        let result = post_global_key(&self.source, code, down, flags);
+        if !down && result.is_ok() {
+            super::held_journal::note_up(input);
+        }
+        result
     }
     fn pause(&mut self, duration: std::time::Duration) {
-        std::thread::sleep(duration);
+        super::escape_abort::sleep(duration);
     }
 }
 
 struct GlobalModifierGuard<'a, I: ModifierIo> {
     io: &'a mut I,
-    pressed: Vec<(u16, CGEventFlags)>,
+    pressed: Vec<(u16, CGEventFlags, String)>,
     flags: CGEventFlags,
+}
+impl<I: ModifierIo> GlobalModifierGuard<'_, I> {
+    fn release_all(&mut self) -> Vec<String> {
+        let mut released = Vec::new();
+        for (code, flag, name) in self.pressed.drain(..).rev() {
+            self.flags.remove(flag);
+            if self.io.post_key(code, false, self.flags).is_ok() {
+                released.push(name);
+            }
+            self.io.pause(key_gap());
+        }
+        released
+    }
 }
 impl<I: ModifierIo> Drop for GlobalModifierGuard<'_, I> {
     fn drop(&mut self) {
-        for &(code, flag) in self.pressed.iter().rev() {
-            self.flags.remove(flag);
-            let _ = self.io.post_key(code, false, self.flags);
-            self.io.pause(key_gap());
-        }
+        let _ = self.release_all();
     }
 }
 
@@ -1040,19 +1105,57 @@ pub(super) fn with_modifier_io<T, I: ModifierIo>(
         pressed: Vec::new(),
         flags: CGEventFlags::CGEventFlagNull,
     };
+    let mut inserted = 0usize;
     for modifier in modifiers {
         let Some((code, flag)) = modifier_key_code_and_flag(modifier) else {
             continue;
         };
-        if guard.pressed.iter().any(|(pressed, _)| *pressed == code) {
+        if guard
+            .pressed
+            .iter()
+            .any(|(pressed, _, _)| *pressed == code)
+        {
             continue;
+        }
+        if super::escape_abort::current_aborted() {
+            let released = guard.release_all();
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted,
+                released,
+            }));
         }
         guard.flags |= flag;
         guard.io.post_key(code, true, guard.flags)?;
-        guard.pressed.push((code, flag));
+        inserted += 1;
+        guard.pressed.push((code, flag, (*modifier).to_owned()));
         guard.io.pause(key_gap());
+        if super::escape_abort::current_aborted() {
+            let released = guard.release_all();
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted,
+                released,
+            }));
+        }
     }
-    gesture(guard.flags)
+    let result = gesture(guard.flags);
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if let Some(aborted) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<super::escape_abort::StrokeAborted>())
+                .cloned()
+            {
+                let mut combined_released = aborted.released;
+                combined_released.extend(guard.release_all());
+                return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                    inserted: inserted.saturating_add(aborted.inserted),
+                    released: combined_released,
+                }));
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn with_global_modifier_keys<T>(
@@ -1066,6 +1169,7 @@ pub(super) fn with_global_modifier_keys<T>(
 
 /// Hand one key event to the global HID queue.
 fn post_hid_key(event: &CGEvent) {
+    super::escape_abort::note_synthetic_event_if_escape(event);
     #[cfg(test)]
     if hid_sink::record() {
         return;
@@ -1119,6 +1223,9 @@ pub(super) fn post_global_key(
     key_down: bool,
     flags: CGEventFlags,
 ) -> anyhow::Result<()> {
+    if key_code == super::escape_abort::ESCAPE_KEYCODE && key_down {
+        super::escape_abort::note_synthetic_escape();
+    }
     let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
     event.set_flags(flags);
@@ -1127,20 +1234,24 @@ pub(super) fn post_global_key(
     Ok(())
 }
 
-fn release_global_modifiers(
+fn release_global_modifiers_tracked(
     source: &CGEventSource,
-    pressed: &[(u16, CGEventFlags)],
+    pressed: &[(u16, CGEventFlags, String)],
     mut active_flags: CGEventFlags,
-) {
-    for &(key_code, flag) in pressed.iter().rev() {
-        active_flags.remove(flag);
-        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key_code, false) {
+) -> Vec<String> {
+    let mut released = Vec::new();
+    for (key_code, flag, name) in pressed.iter().rev() {
+        active_flags.remove(*flag);
+        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), *key_code, false) {
             event.set_flags(active_flags);
             super::tag_synthetic_event(&event);
             post_hid_key(&event);
+            super::held_journal::note_up(super::held_journal::HeldInput::Key { code: *key_code });
+            released.push(name.clone());
         }
         key_gap_sleep();
     }
+    released
 }
 
 pub(super) fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
@@ -1299,13 +1410,26 @@ pub fn type_text_global_with_guard(
 ) -> anyhow::Result<usize> {
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
+    let run = super::escape_abort::ForegroundRun::new();
+    let check_abort = || -> anyhow::Result<()> {
+        if run.aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: posted.load(std::sync::atomic::Ordering::SeqCst),
+                released: Vec::new(),
+            }));
+        }
+        Ok(())
+    };
+    check_abort()?;
+
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let guard = std::cell::RefCell::new(guard);
     deliver_text_runs(
         text,
         || !text_target_may_be_secret(None),
-        |run| {
+        |run_text| {
+            check_abort()?;
             if !guard.borrow_mut()() {
                 return Err(anyhow::Error::new(DesktopSequenceAbort {
                     posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1313,8 +1437,9 @@ pub fn type_text_global_with_guard(
                         .into(),
                 }));
             }
-            let count = run.chars().count();
-            paste_text_preserving_clipboard(run, || {
+            let count = run_text.chars().count();
+            paste_text_preserving_clipboard(run_text, || {
+                check_abort()?;
                 if !guard.borrow_mut()() {
                     return Err(anyhow::Error::new(DesktopSequenceAbort {
                         posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1324,6 +1449,7 @@ pub fn type_text_global_with_guard(
                 if text_target_may_be_secret(None) { anyhow::bail!("focused field security could not be established"); }
                 Ok(())
             }, || {
+                check_abort()?;
                 // Revalidate at the trigger boundary: the transaction
                 // locked, snapshotted and wrote the pasteboard first, so
                 // focus may have changed during that work.
@@ -1340,8 +1466,9 @@ pub fn type_text_global_with_guard(
             posted.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         },
-        |run| {
-            for ch in run.chars() {
+        |run_text| {
+            for ch in run_text.chars() {
+                check_abort()?;
                 if !guard.borrow_mut()() {
                     return Err(anyhow::Error::new(DesktopSequenceAbort {
                         posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1356,16 +1483,24 @@ pub fn type_text_global_with_guard(
                 })
             })?;
                 post_hid_key(&down);
-                key_gap_sleep();
+                let woke_early = !run.sleep(key_gap());
                 post_hid_key(&up);
                 posted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(
-                    std::time::Duration::from_millis(inter_char_delay_ms).max(key_gap()),
-                );
+                if woke_early
+                    || !run.sleep(
+                        std::time::Duration::from_millis(inter_char_delay_ms).max(key_gap()),
+                    )
+                {
+                    return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                        inserted: posted.load(std::sync::atomic::Ordering::SeqCst),
+                        released: Vec::new(),
+                    }));
+                }
             }
             Ok(())
         },
         |ch| {
+            check_abort()?;
             if !guard.borrow_mut()() {
                 return Err(anyhow::Error::new(DesktopSequenceAbort {
                     posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1380,10 +1515,15 @@ pub fn type_text_global_with_guard(
                 })
             })?;
             post_hid_key(&down);
-            key_gap_sleep();
+            let woke_early = !run.sleep(key_gap());
             post_hid_key(&up);
             posted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            key_gap_sleep();
+            if woke_early || !run.sleep(key_gap()) {
+                return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                    inserted: posted.load(std::sync::atomic::Ordering::SeqCst),
+                    released: Vec::new(),
+                }));
+            }
             Ok(())
         },
     )
@@ -1411,18 +1551,74 @@ pub fn type_text_physical_global(
         .chars()
         .map(physical_text_events)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let run = super::escape_abort::ForegroundRun::new();
+    let mut inserted = 0usize;
     for events in event_groups {
+        if run.aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted,
+                released: Vec::new(),
+            }));
+        }
         let native_events = events
             .iter()
-            .map(|event| create_bare_keyboard_event(event.key_code, event.key_down))
+            .map(|event| {
+                Ok((
+                    event.key_code,
+                    event.key_down,
+                    create_bare_keyboard_event(event.key_code, event.key_down)?,
+                ))
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        for cg_event in native_events {
+        let mut held_codes: Vec<u16> = Vec::new();
+        for (code, down, cg_event) in native_events {
+            if down && run.aborted() {
+                let mut released = Vec::new();
+                for held in held_codes.drain(..).rev() {
+                    if let Ok(up) = create_bare_keyboard_event(held, false) {
+                        post_hid_key(&up);
+                        super::held_journal::note_up(super::held_journal::HeldInput::Key {
+                            code: held,
+                        });
+                        released.push(format!("Key({held})"));
+                    }
+                }
+                return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                    inserted,
+                    released,
+                }));
+            }
+            if down {
+                super::held_journal::note_down(super::held_journal::HeldInput::Key { code });
+                held_codes.push(code);
+            }
             post_hid_key(&cg_event);
-            key_gap_sleep();
+            inserted += 1;
+            if !down {
+                super::held_journal::note_up(super::held_journal::HeldInput::Key { code });
+                if let Some(pos) = held_codes.iter().rposition(|c| *c == code) {
+                    held_codes.remove(pos);
+                }
+            }
+            if !run.sleep(key_gap()) && held_codes.is_empty() {
+                return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                    inserted,
+                    released: Vec::new(),
+                }));
+            }
+        }
+        if run.aborted() {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted,
+                released: Vec::new(),
+            }));
         }
         let extra = std::time::Duration::from_millis(inter_char_delay_ms).saturating_sub(key_gap());
-        if !extra.is_zero() {
-            std::thread::sleep(extra);
+        if !extra.is_zero() && !run.sleep(extra) {
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted,
+                released: Vec::new(),
+            }));
         }
     }
     Ok(())
@@ -1458,17 +1654,61 @@ pub fn press_key_bare_global(
         }
     }
 
-    let events = bare_chord_transitions(key_code, &modifier_keys)
+    let transitions = bare_chord_transitions(key_code, &modifier_keys);
+    let events = transitions
         .into_iter()
         .map(|(code, down, flags)| {
             let event = create_bare_keyboard_event(code, down)?;
             event.set_flags(flags);
-            Ok(event)
+            Ok((code, down, event))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for event in events {
+    let run = super::escape_abort::ForegroundRun::new();
+    let mut held_codes: Vec<u16> = Vec::new();
+    for (idx, (code, down, event)) in events.into_iter().enumerate() {
+        if down && run.aborted() {
+            let mut released = Vec::new();
+            for held in held_codes.drain(..).rev() {
+                if let Ok(up) = create_bare_keyboard_event(held, false) {
+                    post_hid_key(&up);
+                    super::held_journal::note_up(super::held_journal::HeldInput::Key {
+                        code: held,
+                    });
+                    released.push(format!("Key({held})"));
+                }
+            }
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx,
+                released,
+            }));
+        }
+        if down {
+            super::held_journal::note_down(super::held_journal::HeldInput::Key { code });
+            held_codes.push(code);
+        }
         post_hid_key(&event);
-        key_gap_sleep();
+        if !down {
+            super::held_journal::note_up(super::held_journal::HeldInput::Key { code });
+            if let Some(pos) = held_codes.iter().rposition(|c| *c == code) {
+                held_codes.remove(pos);
+            }
+        }
+        if !run.sleep(key_gap()) && !held_codes.is_empty() {
+            let mut released = Vec::new();
+            for held in held_codes.drain(..).rev() {
+                if let Ok(up) = create_bare_keyboard_event(held, false) {
+                    post_hid_key(&up);
+                    super::held_journal::note_up(super::held_journal::HeldInput::Key {
+                        code: held,
+                    });
+                    released.push(format!("Key({held})"));
+                }
+            }
+            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                inserted: idx + 1,
+                released,
+            }));
+        }
     }
     Ok(())
 }
