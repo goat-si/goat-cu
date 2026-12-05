@@ -69,6 +69,7 @@ mod setup_descriptor;
 pub mod store;
 pub mod tools;
 pub mod types;
+pub(crate) mod viewport_lock;
 #[cfg(test)]
 mod v2_tests;
 

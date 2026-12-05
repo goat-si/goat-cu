@@ -8,8 +8,10 @@
 //! browsers keep working without one.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use serde_json::{json, Value};
+use url::{Host, Url};
 
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::EndpointAccessClass;
@@ -19,11 +21,12 @@ use crate::protocol::ToolResult;
 pub const MAX_ORIGIN_SCOPE: usize = 64;
 
 /// The browser tools that read or act on one page and accept `origin_scope`.
-pub const PAGE_TOOLS: [&str; 10] = [
+pub const PAGE_TOOLS: [&str; 11] = [
     "get_browser_state",
     "browser_navigate",
     "browser_click",
     "browser_type",
+    "browser_key",
     "browser_pointer",
     "browser_select",
     "browser_dialog",
@@ -127,10 +130,120 @@ pub fn pre_admission_refusal(tool: &str, args: &Value) -> Option<ToolResult> {
     if tool != "browser_navigate" {
         return None;
     }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("goto");
+    if action != "goto" {
+        return None;
+    }
     let destination = args.get("url").and_then(Value::as_str)?;
     authorize_navigation_destination(Some(&scope), destination)
         .err()
         .map(|refusal| refusal.to_tool_result())
+}
+
+const BLOCKED_METADATA_HOSTS: &[&str] = &[
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.com",
+    "metadata.aws.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.packet.net",
+    "metadata.platformequinix.com",
+    "metadata.digitalocean.com",
+    "metadata.tencentyun.com",
+    "metadata.aliyun.com",
+    "metadata.oraclecloud.com",
+    "metadata.nic.internal",
+];
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local_v6 = (segs[0] & 0xffc0) == 0xfe80;
+            let is_mapped_link_local = v6
+                .to_ipv4_mapped()
+                .or_else(|| v6.to_ipv4())
+                .is_some_and(|v4| v4.is_link_local());
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            is_link_local_v6 || is_mapped_link_local || is_aws_imds_v6
+        }
+    }
+}
+
+fn is_blocked_metadata_domain(domain: &str) -> bool {
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if BLOCKED_METADATA_HOSTS.contains(&normalized.as_str()) {
+        return true;
+    }
+    if normalized.ends_with(".metadata.google.internal") || normalized.ends_with(".metadata.goog") {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    false
+}
+
+/// Validates a browser navigation URL against the P1 navigation safety guard:
+/// - Allows only `http://`, `https://`, or exact `about:blank`.
+/// - Rejects non-empty `userinfo@` credentials.
+/// - Rejects link-local (`169.254.0.0/16`, `fe80::/10`, `::ffff:169.254.0.0/112`)
+///   and well-known cloud metadata hostnames/addresses.
+/// - Keeps loopback (`127.0.0.1`, `::1`, `localhost`) allowed unless excluded
+///   by `origin_scope` or a capability manifest.
+pub(crate) fn validate_navigation_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| format!("browser_navigate received an invalid URL: {raw}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "browser_navigate only accepts http://, https://, or exact about:blank URLs, got scheme {:?}",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "browser_navigate rejects URLs with embedded userinfo credentials".to_owned(),
+        );
+    }
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            if is_blocked_ip(IpAddr::V4(v4)) {
+                return Err(format!(
+                    "browser_navigate blocks link-local/metadata IPv4 target {v4}"
+                ));
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            if is_blocked_ip(IpAddr::V6(v6)) {
+                return Err(format!(
+                    "browser_navigate blocks link-local/metadata IPv6 target {v6}"
+                ));
+            }
+        }
+        Some(Host::Domain(domain)) => {
+            if is_blocked_metadata_domain(domain) {
+                return Err(format!(
+                    "browser_navigate blocks cloud metadata hostname {domain:?}"
+                ));
+            }
+        }
+        None => {
+            return Err("browser_navigate requires a URL with an explicit host".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// A navigation destination must be inside the call's scope.
@@ -255,5 +368,40 @@ mod tests {
             pre_admission_refusal("get_browser_state", &json!({"origin_scope": null})).is_some(),
             "a present null is malformed, not an omitted scope"
         );
+    }
+
+    #[test]
+    fn navigation_url_guard_enforces_scheme_userinfo_and_metadata_rules() {
+        for ok in [
+            "https://example.test/path?q=1",
+            "http://127.0.0.1:8080/app",
+            "http://[::1]:3000/",
+            "http://localhost:5173/",
+            "about:blank",
+            "ABOUT:BLANK",
+        ] {
+            assert!(validate_navigation_url(ok).is_ok(), "must allow {ok:?}");
+        }
+        for bad in [
+            "about:srcdoc",
+            "about:config",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "chrome://settings",
+            "https://user:pass@example.test/",
+            "https://user@example.test/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.0.1/",
+            "http://[fe80::1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://METADATA.GOOGLE.INTERNAL./computeMetadata/v1/",
+            "http://metadata.goog/",
+            "http://instance-data.ec2.internal/",
+        ] {
+            assert!(validate_navigation_url(bad).is_err(), "must reject {bad:?}");
+        }
     }
 }

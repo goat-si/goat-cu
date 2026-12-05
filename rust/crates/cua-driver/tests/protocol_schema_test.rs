@@ -175,6 +175,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         "browser_navigate",
         "browser_click",
         "browser_type",
+        "browser_key",
     ] {
         assert!(
             tools.iter().any(|tool| tool["name"] == name),
@@ -201,9 +202,10 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     );
     for (name, required) in [
         ("browser_prepare", &[][..]),
-        ("browser_navigate", &["target_id", "tab_id", "url"][..]),
+        ("browser_navigate", &["target_id", "tab_id"][..]),
         ("browser_click", &["target_id", "tab_id"][..]),
         ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
+        ("browser_key", &["target_id", "tab_id", "key"][..]),
     ] {
         let tool = tools
             .iter()
@@ -242,6 +244,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         // Trusted browser input may activate the browser window (Linux
         // Chromium); foreground accepts that.
         "browser_click",
+        "browser_key",
         "browser_pointer",
         // Existing-profile attachment that would bring the browser forward
         // (macOS Chrome); foreground accepts that.

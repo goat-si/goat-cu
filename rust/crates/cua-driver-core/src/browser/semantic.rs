@@ -17,7 +17,10 @@ use super::rect_union::{Rect, RectUnion, OCCLUSION_EDGE_EPSILON};
 use super::redaction::{
     clean_and_scrub_semantic_text, has_data_sensitive_seal, is_sensitive_input, REDACTED,
 };
-use super::store::{BrowserActionKind, BrowserVisibility, FrameRef, RefEntry, SemanticScope};
+use super::store::{
+    BrowserActionKind, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
+    SemanticScope,
+};
 
 pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "display",
@@ -70,6 +73,12 @@ pub(crate) struct LayoutIndex {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Viewport {
     rect: Option<Rect>,
+}
+
+impl Viewport {
+    pub(crate) fn dimensions(&self) -> Option<(f64, f64)> {
+        self.rect.map(|r| (r.width, r.height))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +146,373 @@ pub(crate) struct SemanticPage {
     pub(crate) total_nodes: usize,
     pub(crate) next_offset: Option<usize>,
     pub(crate) omissions: OmissionCounts,
+}
+
+type FrameKey = (FrameKind, Option<String>, Option<String>);
+
+/// Compact, post-redaction node record stored inside one tab's single
+/// `semantic_v2` baseline for incremental `diff: true` snapshots.
+#[derive(Debug, Clone)]
+pub(crate) struct SemanticBaselineNode {
+    pub(crate) external_ref: String,
+    pub(crate) backend_node_id: Option<i64>,
+    pub(crate) frame_kind: FrameKind,
+    pub(crate) frame_key: FrameKey,
+    pub(crate) role: String,
+    pub(crate) name: Option<String>,
+    pub(crate) value: Option<String>,
+    pub(crate) states: BTreeMap<String, Value>,
+    pub(crate) actions: Vec<BrowserActionKind>,
+    pub(crate) visibility: BrowserVisibility,
+    pub(crate) signature_nth: usize,
+    pub(crate) focused: bool,
+}
+
+/// At most one compact post-redaction baseline stored per tab.
+#[derive(Debug, Clone)]
+pub(crate) struct SemanticBaseline {
+    pub(crate) snapshot_id: u64,
+    pub(crate) generation: u64,
+    pub(crate) root_identity: Option<FrameIdentity>,
+    pub(crate) query: Option<String>,
+    pub(crate) scope: Option<SemanticScope>,
+    pub(crate) nodes: Vec<SemanticBaselineNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffFallbackReason {
+    NoBaseline,
+    DocumentChanged,
+    ScopeChanged,
+    IncompleteSnapshot,
+    DiffNotSmaller,
+}
+
+impl DiffFallbackReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoBaseline => "no_baseline",
+            Self::DocumentChanged => "document_changed",
+            Self::ScopeChanged => "scope_changed",
+            Self::IncompleteSnapshot => "incomplete_snapshot",
+            Self::DiffNotSmaller => "diff_not_smaller",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SemanticDiffPayload {
+    pub(crate) added: Vec<Value>,
+    pub(crate) changed: Vec<Value>,
+    pub(crate) removed: Vec<Value>,
+    pub(crate) focused_ref: Option<String>,
+}
+
+impl SemanticDiffPayload {
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::json!({
+            "added": self.added,
+            "changed": self.changed,
+            "removed": self.removed,
+            "focused_ref": self.focused_ref,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SemanticDiffOutcome {
+    Diff {
+        base_snapshot_id: u64,
+        payload: SemanticDiffPayload,
+    },
+    Fallback {
+        base_snapshot_id: Option<u64>,
+        reason: DiffFallbackReason,
+    },
+}
+
+fn normalized_signature_name(name: Option<&str>) -> String {
+    name.map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_semantic_baseline(
+    snapshot_id: u64,
+    generation: u64,
+    root_identity: Option<FrameIdentity>,
+    query: Option<String>,
+    scope: Option<SemanticScope>,
+    listed: &[(String, &SemanticNode)],
+) -> SemanticBaseline {
+    let mut sig_counts: HashMap<(FrameKey, String, String), usize> = HashMap::new();
+    let mut nodes = Vec::with_capacity(listed.len());
+    for (external_ref, node) in listed {
+        let frame_key = (
+            node.frame.kind,
+            node.frame.oopif_target_id.clone(),
+            node.frame
+                .identity
+                .as_ref()
+                .map(|id| id.frame_id.clone()),
+        );
+        let sig = (
+            frame_key.clone(),
+            node.role.clone(),
+            normalized_signature_name(node.name.as_deref()),
+        );
+        let nth = *sig_counts.entry(sig).and_modify(|c| *c += 1).or_insert(0);
+        let focused = node.states.get("focused").and_then(Value::as_bool) == Some(true);
+        nodes.push(SemanticBaselineNode {
+            external_ref: external_ref.clone(),
+            backend_node_id: node.backend_node_id,
+            frame_kind: node.frame.kind,
+            frame_key,
+            role: node.role.clone(),
+            name: node.name.clone(),
+            value: node.value.clone(),
+            states: node.states.clone(),
+            actions: node.actions.clone(),
+            visibility: node.visibility,
+            signature_nth: nth,
+            focused,
+        });
+    }
+    SemanticBaseline {
+        snapshot_id,
+        generation,
+        root_identity,
+        query,
+        scope,
+        nodes,
+    }
+}
+
+fn baseline_node_added_json(node: &SemanticBaselineNode) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("ref".to_owned(), Value::String(node.external_ref.clone()));
+    map.insert("role".to_owned(), Value::String(node.role.clone()));
+    if let Some(name) = &node.name {
+        map.insert("name".to_owned(), Value::String(name.clone()));
+    }
+    if let Some(value) = &node.value {
+        map.insert("value".to_owned(), Value::String(value.clone()));
+    }
+    if !node.states.is_empty() {
+        map.insert(
+            "states".to_owned(),
+            serde_json::to_value(&node.states).unwrap_or(Value::Null),
+        );
+    }
+    if !node.actions.is_empty() {
+        map.insert(
+            "actions".to_owned(),
+            serde_json::to_value(&node.actions).unwrap_or(Value::Null),
+        );
+    }
+    map.insert(
+        "visibility".to_owned(),
+        Value::String(node.visibility.as_str().to_owned()),
+    );
+    map.insert(
+        "frame".to_owned(),
+        Value::String(node.frame_kind.as_str().to_owned()),
+    );
+    Value::Object(map)
+}
+
+fn baseline_node_changed_json(
+    prev: &SemanticBaselineNode,
+    cur: &SemanticBaselineNode,
+) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    if prev.role != cur.role {
+        map.insert("role".to_owned(), Value::String(cur.role.clone()));
+    }
+    if prev.name != cur.name {
+        map.insert(
+            "name".to_owned(),
+            cur.name
+                .as_ref()
+                .map_or(Value::Null, |v| Value::String(v.clone())),
+        );
+    }
+    if prev.value != cur.value {
+        map.insert(
+            "value".to_owned(),
+            cur.value
+                .as_ref()
+                .map_or(Value::Null, |v| Value::String(v.clone())),
+        );
+    }
+    if prev.states != cur.states {
+        map.insert(
+            "states".to_owned(),
+            serde_json::to_value(&cur.states).unwrap_or(Value::Null),
+        );
+    }
+    if prev.actions != cur.actions {
+        map.insert(
+            "actions".to_owned(),
+            serde_json::to_value(&cur.actions).unwrap_or(Value::Null),
+        );
+    }
+    if prev.visibility != cur.visibility {
+        map.insert(
+            "visibility".to_owned(),
+            Value::String(cur.visibility.as_str().to_owned()),
+        );
+    }
+    if map.is_empty() {
+        return None;
+    }
+    map.insert("ref".to_owned(), Value::String(cur.external_ref.clone()));
+    Some(Value::Object(map))
+}
+
+pub(crate) fn compute_semantic_diff(
+    baseline: Option<&SemanticBaseline>,
+    current: &SemanticBaseline,
+    current_complete: bool,
+    full_size_bytes: usize,
+) -> SemanticDiffOutcome {
+    if !current_complete {
+        return SemanticDiffOutcome::Fallback {
+            base_snapshot_id: baseline.map(|b| b.snapshot_id),
+            reason: DiffFallbackReason::IncompleteSnapshot,
+        };
+    }
+    let Some(prev) = baseline.filter(|b| b.generation == current.generation) else {
+        return SemanticDiffOutcome::Fallback {
+            base_snapshot_id: None,
+            reason: DiffFallbackReason::NoBaseline,
+        };
+    };
+    if prev.root_identity.is_none()
+        || current.root_identity.is_none()
+        || prev.root_identity != current.root_identity
+    {
+        return SemanticDiffOutcome::Fallback {
+            base_snapshot_id: Some(prev.snapshot_id),
+            reason: DiffFallbackReason::DocumentChanged,
+        };
+    }
+    if prev.query != current.query || prev.scope != current.scope {
+        return SemanticDiffOutcome::Fallback {
+            base_snapshot_id: Some(prev.snapshot_id),
+            reason: DiffFallbackReason::ScopeChanged,
+        };
+    }
+
+    let mut prev_by_backend: HashMap<(i64, FrameKey), usize> = HashMap::new();
+    for (idx, node) in prev.nodes.iter().enumerate() {
+        if let Some(backend) = node.backend_node_id {
+            prev_by_backend
+                .entry((backend, node.frame_key.clone()))
+                .or_insert(idx);
+        }
+    }
+
+    let mut prev_matched = vec![false; prev.nodes.len()];
+    let mut cur_to_prev: Vec<Option<usize>> = vec![None; current.nodes.len()];
+
+    // Pass 1: exact `(backend_node_id, frame_key)` match.
+    for (cur_idx, cur) in current.nodes.iter().enumerate() {
+        if let Some(backend) = cur.backend_node_id {
+            if let Some(&prev_idx) = prev_by_backend.get(&(backend, cur.frame_key.clone())) {
+                if !prev_matched[prev_idx] {
+                    prev_matched[prev_idx] = true;
+                    cur_to_prev[cur_idx] = Some(prev_idx);
+                }
+            }
+        }
+    }
+
+    // Pass 2: deterministic signature `(frame_key, role, normalized_name, nth_same_signature)`.
+    let mut prev_by_sig: HashMap<(FrameKey, String, String, usize), usize> = HashMap::new();
+    for (idx, node) in prev.nodes.iter().enumerate() {
+        if !prev_matched[idx] {
+            let key = (
+                node.frame_key.clone(),
+                node.role.clone(),
+                normalized_signature_name(node.name.as_deref()),
+                node.signature_nth,
+            );
+            prev_by_sig.entry(key).or_insert(idx);
+        }
+    }
+    for (cur_idx, cur) in current.nodes.iter().enumerate() {
+        if cur_to_prev[cur_idx].is_some() {
+            continue;
+        }
+        let key = (
+            cur.frame_key.clone(),
+            cur.role.clone(),
+            normalized_signature_name(cur.name.as_deref()),
+            cur.signature_nth,
+        );
+        if let Some(&prev_idx) = prev_by_sig.get(&key) {
+            if !prev_matched[prev_idx] {
+                prev_matched[prev_idx] = true;
+                cur_to_prev[cur_idx] = Some(prev_idx);
+            }
+        }
+    }
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for (cur_idx, cur) in current.nodes.iter().enumerate() {
+        match cur_to_prev[cur_idx] {
+            None => added.push(baseline_node_added_json(cur)),
+            Some(prev_idx) => {
+                if let Some(delta) = baseline_node_changed_json(&prev.nodes[prev_idx], cur) {
+                    changed.push(delta);
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for (prev_idx, node) in prev.nodes.iter().enumerate() {
+        if !prev_matched[prev_idx] {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "prev_ref".to_owned(),
+                Value::String(node.external_ref.clone()),
+            );
+            map.insert("role".to_owned(), Value::String(node.role.clone()));
+            if let Some(name) = &node.name {
+                map.insert("name".to_owned(), Value::String(name.clone()));
+            }
+            removed.push(Value::Object(map));
+        }
+    }
+
+    let focused_ref = current
+        .nodes
+        .iter()
+        .find(|node| node.focused)
+        .map(|node| node.external_ref.clone());
+
+    let payload = SemanticDiffPayload {
+        added,
+        changed,
+        removed,
+        focused_ref,
+    };
+    let diff_bytes = serde_json::to_string(&payload.to_json())
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if diff_bytes >= full_size_bytes {
+        return SemanticDiffOutcome::Fallback {
+            base_snapshot_id: Some(prev.snapshot_id),
+            reason: DiffFallbackReason::DiffNotSmaller,
+        };
+    }
+
+    SemanticDiffOutcome::Diff {
+        base_snapshot_id: prev.snapshot_id,
+        payload,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2199,5 +2575,140 @@ mod tests {
         let vis = |id: i64| doc.nodes.iter().find(|n| n.backend_node_id == Some(id)).unwrap().visibility;
         assert_eq!(vis(1), BrowserVisibility::PageOccluded);
         assert_eq!(vis(3), BrowserVisibility::InViewport);
+    }
+
+    #[test]
+    fn semantic_diff_matches_backend_and_signature_and_covers_all_fallback_reasons() {
+        let root_id_1 = Some(FrameIdentity {
+            frame_id: "F_MAIN".into(),
+            loader_id: "L1".into(),
+        });
+        let root_id_2 = Some(FrameIdentity {
+            frame_id: "F_MAIN".into(),
+            loader_id: "L2".into(),
+        });
+        let mk_node = |backend: Option<i64>, role: &str, name: &str, value: Option<&str>, focused: bool| {
+            let mut states = BTreeMap::new();
+            if focused {
+                states.insert("focused".into(), Value::Bool(true));
+            }
+            SemanticNode {
+                ax_id: format!("ax-{}", backend.unwrap_or(0)),
+                parent_ax_id: None,
+                child_ax_ids: Vec::new(),
+                backend_node_id: backend,
+                role: role.into(),
+                name: Some(name.into()),
+                value: value.map(str::to_owned),
+                states,
+                frame: FrameRef {
+                    kind: FrameKind::Main,
+                    oopif_target_id: None,
+                    identity: root_id_1.clone(),
+                },
+                visibility: BrowserVisibility::InViewport,
+                actions: vec![BrowserActionKind::Click],
+                document_order: 0,
+            }
+        };
+
+        // Baseline: btn1 (backend 1), btn2 (backend 2 -> will change backend id, matched by signature), btn3 (removed)
+        let n1 = mk_node(Some(1), "button", "Save", Some("v1"), false);
+        let n2 = mk_node(Some(2), "button", "Cancel", None, false);
+        let n3 = mk_node(Some(3), "button", "Delete", None, false);
+        let base = build_semantic_baseline(
+            1,
+            0,
+            root_id_1.clone(),
+            None,
+            None,
+            &[
+                ("p1:0".into(), &n1),
+                ("p1:1".into(), &n2),
+                ("p1:2".into(), &n3),
+            ],
+        );
+
+        // Current: btn1 value changed v1->v2 & focused; btn2 re-mounted with backend 22 (signature match, unchanged); btn4 added
+        let c1 = mk_node(Some(1), "button", "Save", Some("v2"), true);
+        let c2 = mk_node(Some(22), "button", "Cancel", None, false);
+        let c4 = mk_node(Some(4), "button", "Export", None, false);
+        let cur = build_semantic_baseline(
+            2,
+            0,
+            root_id_1.clone(),
+            None,
+            None,
+            &[
+                ("p2:0".into(), &c1),
+                ("p2:1".into(), &c2),
+                ("p2:2".into(), &c4),
+            ],
+        );
+
+        // 1. no_baseline
+        assert!(matches!(
+            compute_semantic_diff(None, &cur, true, 10_000),
+            SemanticDiffOutcome::Fallback {
+                base_snapshot_id: None,
+                reason: DiffFallbackReason::NoBaseline
+            }
+        ));
+        // 2. incomplete_snapshot
+        assert!(matches!(
+            compute_semantic_diff(Some(&base), &cur, false, 10_000),
+            SemanticDiffOutcome::Fallback {
+                base_snapshot_id: Some(1),
+                reason: DiffFallbackReason::IncompleteSnapshot
+            }
+        ));
+        // 3. document_changed
+        let mut cur_doc_changed = cur.clone();
+        cur_doc_changed.root_identity = root_id_2;
+        assert!(matches!(
+            compute_semantic_diff(Some(&base), &cur_doc_changed, true, 10_000),
+            SemanticDiffOutcome::Fallback {
+                base_snapshot_id: Some(1),
+                reason: DiffFallbackReason::DocumentChanged
+            }
+        ));
+        // 4. scope_changed
+        let mut cur_scope_changed = cur.clone();
+        cur_scope_changed.query = Some("Save".into());
+        assert!(matches!(
+            compute_semantic_diff(Some(&base), &cur_scope_changed, true, 10_000),
+            SemanticDiffOutcome::Fallback {
+                base_snapshot_id: Some(1),
+                reason: DiffFallbackReason::ScopeChanged
+            }
+        ));
+        // 5. diff_not_smaller
+        assert!(matches!(
+            compute_semantic_diff(Some(&base), &cur, true, 10),
+            SemanticDiffOutcome::Fallback {
+                base_snapshot_id: Some(1),
+                reason: DiffFallbackReason::DiffNotSmaller
+            }
+        ));
+        // 6. Clean incremental diff
+        let SemanticDiffOutcome::Diff {
+            base_snapshot_id,
+            payload,
+        } = compute_semantic_diff(Some(&base), &cur, true, 10_000)
+        else {
+            panic!("expected Diff outcome");
+        };
+        assert_eq!(base_snapshot_id, 1);
+        assert_eq!(payload.focused_ref.as_deref(), Some("p2:0"));
+        assert_eq!(payload.added.len(), 1);
+        assert_eq!(payload.added[0]["ref"], "p2:2");
+        assert_eq!(payload.added[0]["name"], "Export");
+        assert_eq!(payload.changed.len(), 1);
+        assert_eq!(payload.changed[0]["ref"], "p2:0");
+        assert_eq!(payload.changed[0]["value"], "v2");
+        assert!(payload.changed[0].get("role").is_none(), "unchanged fields must be omitted");
+        assert_eq!(payload.removed.len(), 1);
+        assert_eq!(payload.removed[0]["prev_ref"], "p1:2");
+        assert_eq!(payload.removed[0]["name"], "Delete");
     }
 }

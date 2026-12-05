@@ -57,9 +57,9 @@ use super::redaction::{
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::semantic::{
-    build_dom_index, build_layout_index, compose_accessibility_tree, parse_viewport,
-    OmissionCounts, SemanticDocument, SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET,
-    SEMANTIC_COMPUTED_STYLES,
+    build_dom_index, build_layout_index, build_semantic_baseline, compose_accessibility_tree,
+    compute_semantic_diff, parse_viewport, OmissionCounts, SemanticDiffOutcome, SemanticDocument,
+    SemanticNode, DEFAULT_SEMANTIC_NODE_BUDGET, SEMANTIC_COMPUTED_STYLES,
 };
 use super::store::{
     format_ref, BrowserStore, BrowserVisibility, FrameIdentity, FrameKind, FrameRef, RefEntry,
@@ -69,6 +69,7 @@ use super::types::{
     BindingQuality, BrowserClassification, BrowserEngineFamily, BrowserProcessRole,
     EndpointAccessClass, NativeWindowInfo, OwnedEndpoint, Rect,
 };
+use super::viewport_lock::ViewportLockRegistry;
 
 /// Bounds tolerance (device pixels) for native ↔ CDP window correlation.
 /// Absorbs window-shadow and DIP-rounding differences.
@@ -97,6 +98,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     /// Tabs holding values `browser_fill_secret` delivered.
     pub(crate) secret_fences: super::secret_fence::SecretFences,
+    pub(crate) viewport_locks: ViewportLockRegistry,
     mutation_gates: MutationGates,
     reconnect_gates: ReconnectGates,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
@@ -569,6 +571,8 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub omissions: OmissionCounts,
     pub continuation: Option<String>,
     pub oopif: OopifStatus,
+    pub diff: Option<SemanticDiffOutcome>,
+    pub viewport_stabilized: bool,
 }
 
 pub(crate) struct BrowserTabScreenshot {
@@ -863,6 +867,7 @@ impl BrowserEngine {
             approval_broker,
             protected_resource_ownership,
             secret_fences: Default::default(),
+            viewport_locks: ViewportLockRegistry::new(),
             mutation_gates: MutationGates::new(),
             reconnect_gates: ReconnectGates::new(),
             session_end_hook: Mutex::new(None),
@@ -875,6 +880,7 @@ impl BrowserEngine {
             register_scoped_fallible_session_end_hook("browser_state", move |session_id| {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
+                    engine.viewport_locks.release_session_sync(session_id);
                     engine.store.remove_session(session_id);
                     engine.cleanup_prepared_session(session_id);
                     let ended = engine.existing_profile_grants.end_session(session_id);
@@ -1818,6 +1824,7 @@ impl BrowserEngine {
                     active: selected_cdp_target_id.map(|selected| selected == c.cdp_target_id),
                     generation: grant.as_ref().map_or(0, |grant| grant.generation),
                     snapshots: HashMap::new(),
+                    semantic_baseline: None,
                 },
             );
         }
@@ -2276,34 +2283,87 @@ impl BrowserEngine {
         }
     }
 
-    /// After `Page.navigate`: the main frame must show the navigation's own
-    /// committed document (its returned loader) and that document must be
-    /// inside the scope and the manifest. Same-document navigations return no
-    /// loader and are checked by URL. A short bounded wait covers a commit the
-    /// browser reports just after answering `Page.navigate`.
+    /// Authorize a raw URL against the active capability manifest (if any),
+    /// prior to issuing a history navigation (`back`/`forward`).
+    pub(crate) fn authorize_manifest_navigation_url(url: &str) -> Result<(), BrowserRefusal> {
+        let manifest_context = crate::tool::current_dispatch_authorization_context()
+            .filter(|context| context.capability_manifest().is_some());
+        if let Some(context) = manifest_context.as_deref() {
+            authorize_live_browser_origin(context.capability_manifest(), url)?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort read of the current top-level `(url, loader_id)`.
+    pub(crate) async fn try_live_top_level_document(
+        &self,
+        conn: &Arc<CdpConnection>,
+        cdp_session: &str,
+    ) -> Option<(String, String)> {
+        self.live_top_level_document(conn, cdp_session).await.ok()
+    }
+
+    /// After `Page.navigate`, `Page.navigateToHistoryEntry`, or `Page.reload`:
+    /// prove the committed document (matching `navigation_loader` when
+    /// supplied), verify it satisfies the navigation URL safety policy, and
+    /// confirm it remains inside `origin_scope` and the capability manifest.
+    /// Returns the proven raw committed URL.
     pub(crate) async fn confirm_navigation(
         &self,
         validated: &ValidatedTab,
         navigation_loader: Option<&str>,
+        previous_loader: Option<&str>,
         scope: Option<&OriginScope>,
-    ) -> Result<(), BrowserRefusal> {
-        const ATTEMPTS: usize = 5;
+        fallback_url: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, BrowserRefusal> {
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
         let manifest_context = crate::tool::current_dispatch_authorization_context()
             .filter(|context| context.capability_manifest().is_some());
-        if scope.is_none() && manifest_context.is_none() {
-            return Ok(());
+        let strict_scope = scope.is_some() || manifest_context.is_some();
+        let outside =
+            |refusal: BrowserRefusal| refusal.with_detail(json!({ "navigation_committed": true }));
+
+        if !strict_scope {
+            if let Ok((live_url, live_loader)) = self
+                .live_top_level_document(&validated.conn, &validated.cdp_session)
+                .await
+            {
+                let committed = match (navigation_loader, previous_loader) {
+                    (Some(expected), _) => expected == live_loader,
+                    (None, Some(prev)) => prev != live_loader,
+                    (None, None) => true,
+                };
+                if committed {
+                    if let Err(reason) = origin_scope::validate_navigation_url(&live_url) {
+                        return Err(outside(refuse(
+                            BrowserRefusalCode::BrowserOriginOutsideScope,
+                            format!("post-redirect destination blocked by URL policy: {reason}"),
+                        )));
+                    }
+                    return Ok(live_url);
+                }
+            }
+            return Ok(fallback_url.to_owned());
         }
-        let mut attempt = 0;
+
+        const ATTEMPTS: usize = 5;
+        let mut attempt = 0usize;
         let url = loop {
             attempt += 1;
             let (url, loader_id) = self
                 .live_top_level_document(&validated.conn, &validated.cdp_session)
                 .await?;
-            if navigation_loader.is_none_or(|expected| expected == loader_id) {
+            let committed = match (navigation_loader, previous_loader) {
+                (Some(expected), _) => expected == loader_id,
+                (None, Some(prev)) => prev != loader_id || attempt >= 2,
+                (None, None) => true,
+            };
+            if committed {
                 break url;
             }
-            if attempt == ATTEMPTS {
+            let now = tokio::time::Instant::now();
+            if attempt >= ATTEMPTS || now >= deadline {
                 return Err(refuse(
                     BrowserRefusalCode::BrowserOriginOutsideScope,
                     "the navigation's committed document could not be proven, so the tab is \
@@ -2311,15 +2371,19 @@ impl BrowserEngine {
                 )
                 .with_detail(json!({ "navigation_committed": "unproven" })));
             }
-            tokio::time::sleep(RETRY_DELAY).await;
+            tokio::time::sleep(RETRY_DELAY.min(deadline - now)).await;
         };
-        let outside =
-            |refusal: BrowserRefusal| refusal.with_detail(json!({ "navigation_committed": true }));
+        if let Err(reason) = origin_scope::validate_navigation_url(&url) {
+            return Err(outside(refuse(
+                BrowserRefusalCode::BrowserOriginOutsideScope,
+                format!("post-redirect destination blocked by URL policy: {reason}"),
+            )));
+        }
         origin_scope::authorize_live_url(scope, &url).map_err(outside)?;
         if let Some(context) = manifest_context.as_deref() {
             authorize_live_browser_origin(context.capability_manifest(), &url).map_err(outside)?;
         }
-        Ok(())
+        Ok(url)
     }
 
     /// Animate platform-owned browser feedback without coupling it to input
@@ -2965,7 +3029,7 @@ impl BrowserEngine {
         document: &Value,
         tree: Option<&LocalFrameTree>,
         oopif_target_id: Option<&str>,
-    ) -> Result<SemanticDocument, BrowserRefusal> {
+    ) -> Result<(SemanticDocument, Option<(f64, f64)>), BrowserRefusal> {
         let root = document.get("root").cloned().unwrap_or(Value::Null);
         let styles = SEMANTIC_COMPUTED_STYLES
             .iter()
@@ -2987,6 +3051,7 @@ impl BrowserEngine {
         let dom = build_dom_index(&root);
         let layout = build_layout_index(&layout);
         let viewport = parse_viewport(&metrics);
+        let viewport_dims = viewport.dimensions();
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();
         let mut result = SemanticDocument::default();
@@ -3036,7 +3101,7 @@ impl BrowserEngine {
                 result.extend(frame_document);
             }
         }
-        Ok(result)
+        Ok((result, viewport_dims))
     }
 
     async fn semantic_document(
@@ -3196,6 +3261,8 @@ impl BrowserEngine {
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
                 oopif,
+                diff: None,
+                viewport_stabilized: false,
             },
             stored_refs,
         )
@@ -3210,6 +3277,7 @@ impl BrowserEngine {
         scope_ref: Option<&str>,
         query: Option<&str>,
         continuation: Option<&str>,
+        diff_requested: bool,
         require_document_identity: bool,
     ) -> Result<SemanticSnapshotOutcome, BrowserRefusal> {
         if let Some(token) = continuation {
@@ -3289,7 +3357,7 @@ impl BrowserEngine {
             let next_offset = page.next_offset;
             let title =
                 sanitize_and_scrub_text(document.document_title().unwrap_or(&tab.title));
-            let (outcome, new_refs) = self.semantic_outcome(
+            let (mut outcome, new_refs) = self.semantic_outcome(
                 snapshot.id,
                 sanitize_url(&snapshot.url),
                 title,
@@ -3299,6 +3367,7 @@ impl BrowserEngine {
                 oopif,
                 start_index,
             );
+            outcome.viewport_stabilized = self.viewport_locks.is_locked(session, &tab.cdp_target_id);
             let next_token = outcome.continuation.clone();
             self.store.update_target(session, target_id, |record| {
                 if let Some(stored) = record
@@ -3361,10 +3430,51 @@ impl BrowserEngine {
             }
         };
         let semantic_root_identity = local_tree.as_ref().map(LocalFrameTree::main_identity);
-        let mut semantic = self
+        let (mut semantic, initial_viewport_dims) = self
             .collect_semantic_session(&conn, &cdp_session, &document, local_tree.as_ref(), None)
             .await?;
         semantic.complete &= document_complete;
+
+        let stabilized_now = if record.endpoint_access_class == EndpointAccessClass::DriverOwned {
+            let initial_not_rendered = !semantic.nodes.iter().any(|node| {
+                matches!(
+                    node.visibility,
+                    BrowserVisibility::InViewport
+                        | BrowserVisibility::NearViewport
+                        | BrowserVisibility::Offscreen
+                )
+            }) && !tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tab_visibility_proven(&conn, &cdp_session),
+            )
+            .await
+            .unwrap_or(false);
+            self.viewport_locks
+                .stabilize_if_driver_owned(
+                    session,
+                    record.endpoint_access_class,
+                    &conn,
+                    &cdp_session,
+                    &tab.cdp_target_id,
+                    initial_viewport_dims.map(|(w, _)| w),
+                    initial_viewport_dims.map(|(_, h)| h),
+                    initial_not_rendered,
+                )
+                .await
+        } else {
+            false
+        };
+        if stabilized_now {
+            if let Ok((refreshed, _)) = self
+                .collect_semantic_session(&conn, &cdp_session, &document, local_tree.as_ref(), None)
+                .await
+            {
+                semantic = refreshed;
+                semantic.complete &= document_complete;
+            }
+        }
+        let viewport_stabilized =
+            stabilized_now || self.viewport_locks.is_locked(session, &tab.cdp_target_id);
         // The stored tab title is the bind-time one. Prefer the document's own
         // title, then the browser's live target title.
         let title = match semantic.document_title() {
@@ -3405,8 +3515,7 @@ impl BrowserEngine {
                             )
                             .await
                         {
-                            Ok(document) => {
-                                let mut document = document;
+                            Ok((mut document, _)) => {
                                 document.complete &= child_complete;
                                 semantic.extend(document);
                                 attached += 1;
@@ -3483,7 +3592,7 @@ impl BrowserEngine {
         };
         let reported_url = sanitize_url(&url);
         let reported_title = sanitize_and_scrub_text(&title);
-        let (outcome, refs) = self.semantic_outcome(
+        let (mut outcome, refs) = self.semantic_outcome(
             snapshot_id,
             reported_url.clone(),
             reported_title.clone(),
@@ -3493,6 +3602,44 @@ impl BrowserEngine {
             oopif,
             0,
         );
+        outcome.viewport_stabilized = viewport_stabilized;
+        let listed_for_baseline: Vec<(String, &SemanticNode)> = outcome
+            .refs
+            .iter()
+            .chain(outcome.content_refs.iter())
+            .map(|item| (item.external.clone(), &item.node))
+            .collect();
+        let current_baseline = build_semantic_baseline(
+            snapshot_id,
+            record.generation,
+            semantic_root_identity.clone(),
+            query.map(str::to_owned),
+            semantic_scope.clone(),
+            &listed_for_baseline,
+        );
+        if diff_requested {
+            let full_size_bytes = outcome.outline.len()
+                + outcome
+                    .refs
+                    .iter()
+                    .chain(outcome.content_refs.iter())
+                    .map(|item| {
+                        item.external.len()
+                            + item.node.role.len()
+                            + item.node.name.as_deref().map_or(0, str::len)
+                            + item.node.value.as_deref().map_or(0, str::len)
+                            + 64
+                    })
+                    .sum::<usize>();
+            let diff_result = compute_semantic_diff(
+                tab.semantic_baseline.as_ref(),
+                &current_baseline,
+                outcome.complete,
+                full_size_bytes,
+            );
+            outcome.diff = Some(diff_result);
+        }
+        let next_baseline = outcome.complete.then_some(current_baseline);
         let continuation_token = outcome.continuation.clone();
         self.store
             .update_target(session, target_id, |stored_target| {
@@ -3513,6 +3660,9 @@ impl BrowserEngine {
                         );
                     }
                     stored_tab.snapshots.clear();
+                    if let Some(baseline) = next_baseline {
+                        stored_tab.semantic_baseline = Some(baseline);
+                    }
                     stored_tab.snapshots.insert(
                         snapshot_id,
                         SnapshotRecord {

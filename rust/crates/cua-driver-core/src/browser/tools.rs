@@ -55,6 +55,7 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
     registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
+    registry.register(Box::new(BrowserKeyTool::new(engine.clone())));
     registry.register(Box::new(BrowserSelectTool::new(engine.clone())));
     registry.register(Box::new(BrowserDialogTool::new(engine.clone())));
     registry.register(Box::new(BrowserSetInputFilesTool::new(engine.clone())));
@@ -694,6 +695,11 @@ impl GetBrowserStateTool {
                         "type": "string",
                         "description": "Opaque continuation minted by an earlier semantic_v2 response."
                     },
+                    "diff": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in incremental semantic_v2 snapshot diff against this tab's previous complete semantic_v2 baseline. Invalid with dom_refs_v1, continuation, or include_snapshot: false."
+                    },
                     "include_screenshot": {
                         "type": "boolean",
                         "default": false,
@@ -806,14 +812,25 @@ impl GetBrowserStateTool {
                     "snapshot_format must be \"dom_refs_v1\" or \"semantic_v2\", got {snapshot_format:?}"
                 ));
         }
+        let diff_requested = match args.get("diff") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => {
+                return ToolResult::error("Field diff has wrong type: expected boolean");
+            }
+        };
         if snapshot_format == "dom_refs_v1"
             && (args.opt_str("scope_ref").is_some()
                 || args.opt_str("query").is_some()
-                || args.opt_str("continuation").is_some())
+                || args.opt_str("continuation").is_some()
+                || diff_requested)
         {
             return ToolResult::error(
-                "scope_ref, query, and continuation require snapshot_format=\"semantic_v2\"",
+                "scope_ref, query, continuation, and diff require snapshot_format=\"semantic_v2\"",
             );
+        }
+        if diff_requested && args.opt_str("continuation").is_some() {
+            return ToolResult::error("diff: true cannot be combined with continuation");
         }
         if snapshot_format == "semantic_v2" {
             let snapshot = match self
@@ -825,66 +842,119 @@ impl GetBrowserStateTool {
                     args.opt_str("scope_ref").as_deref(),
                     args.opt_str("query").as_deref(),
                     args.opt_str("continuation").as_deref(),
+                    diff_requested,
                     require_document_identity,
                 )
                 .await
             {
                 Ok(outcome) => {
-                    let refs = outcome
-                        .refs
-                        .iter()
-                        .map(semantic_ref_value)
-                        .collect::<Vec<_>>();
-                    let content_refs = outcome
-                        .content_refs
-                        .iter()
-                        .map(semantic_ref_value)
-                        .collect::<Vec<_>>();
-                    ToolResult::text(format!(
-                            "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
-                            outcome.snapshot_id,
-                            outcome.url,
-                            refs.len(),
-                            content_refs.len()
-                        ))
-                        .with_structured(json!({
-                            "status": "ok",
-                            "mode": "snapshot",
-                            "target_id": target_id,
-                            "tab_id": tab_id,
-                            "snapshot": {
-                                "id": format!("p{}", outcome.snapshot_id),
-                                "format": "semantic_v2",
-                                "complete": outcome.complete,
-                                "scope": outcome.scope,
-                                "selected_nodes": outcome.selected_nodes,
-                                "total_nodes": outcome.total_nodes,
-                                "node_budget": super::semantic::DEFAULT_SEMANTIC_NODE_BUDGET,
-                                "omitted": {
-                                    "css_hidden": outcome.omissions.css_hidden,
-                                    "offscreen": outcome.omissions.offscreen,
-                                    "page_occluded": outcome.omissions.page_occluded,
-                                    "no_layout": outcome.omissions.no_layout,
-                                    "unknown": outcome.omissions.unknown,
-                                    "budget": outcome.omissions.budget,
-                                    "unprovable_frame": outcome.omissions.unprovable_frame,
-                                    "not_rendered": outcome.omissions.not_rendered,
+                    let mut snapshot_meta = json!({
+                        "id": format!("p{}", outcome.snapshot_id),
+                        "format": "semantic_v2",
+                        "complete": outcome.complete,
+                        "scope": outcome.scope,
+                        "selected_nodes": outcome.selected_nodes,
+                        "total_nodes": outcome.total_nodes,
+                        "node_budget": super::semantic::DEFAULT_SEMANTIC_NODE_BUDGET,
+                        "omitted": {
+                            "css_hidden": outcome.omissions.css_hidden,
+                            "offscreen": outcome.omissions.offscreen,
+                            "page_occluded": outcome.omissions.page_occluded,
+                            "no_layout": outcome.omissions.no_layout,
+                            "unknown": outcome.omissions.unknown,
+                            "budget": outcome.omissions.budget,
+                            "unprovable_frame": outcome.omissions.unprovable_frame,
+                            "not_rendered": outcome.omissions.not_rendered,
+                        },
+                        "continuation": outcome.continuation,
+                        "viewport_stabilized": outcome.viewport_stabilized,
+                        "hint": (outcome.omissions.not_rendered > 0).then_some("Chrome has not rendered this background tab, so this tree is partial. Bring the tab to the front in the browser, then re-run get_browser_state; observation never activates tabs."),
+                    });
+                    match &outcome.diff {
+                        Some(super::semantic::SemanticDiffOutcome::Diff {
+                            base_snapshot_id,
+                            payload,
+                        }) => {
+                            snapshot_meta["mode"] = json!("diff");
+                            snapshot_meta["base_snapshot_id"] =
+                                json!(format!("p{base_snapshot_id}"));
+                            snapshot_meta["fallback_reason"] = Value::Null;
+                            ToolResult::text(format!(
+                                "semantic diff p{} (from p{}) of {}: +{} ~{} -{}",
+                                outcome.snapshot_id,
+                                base_snapshot_id,
+                                outcome.url,
+                                payload.added.len(),
+                                payload.changed.len(),
+                                payload.removed.len(),
+                            ))
+                            .with_structured(json!({
+                                "status": "ok",
+                                "mode": "snapshot",
+                                "target_id": target_id,
+                                "tab_id": tab_id,
+                                "snapshot": snapshot_meta,
+                                "page": {
+                                    "url": outcome.url,
+                                    "title": outcome.title,
                                 },
-                                "continuation": outcome.continuation,
-                                "hint": (outcome.omissions.not_rendered > 0).then_some("Chrome has not rendered this background tab, so this tree is partial. Bring the tab to the front in the browser, then re-run get_browser_state; observation never activates tabs."),
-                            },
-                            "page": {
-                                "url": outcome.url,
-                                "title": outcome.title,
-                            },
-                            "outline": outcome.outline,
-                            "refs": refs,
-                            "content_refs": content_refs,
-                            "oopif": {
-                                "status": outcome.oopif.as_str(),
-                                "frames": outcome.oopif.frames(),
-                            },
-                        }))
+                                "diff": payload.to_json(),
+                                "oopif": {
+                                    "status": outcome.oopif.as_str(),
+                                    "frames": outcome.oopif.frames(),
+                                },
+                            }))
+                        }
+                        other => {
+                            if let Some(super::semantic::SemanticDiffOutcome::Fallback {
+                                base_snapshot_id,
+                                reason,
+                            }) = other
+                            {
+                                snapshot_meta["mode"] = json!("full");
+                                snapshot_meta["base_snapshot_id"] = match base_snapshot_id {
+                                    Some(id) => json!(format!("p{id}")),
+                                    None => Value::Null,
+                                };
+                                snapshot_meta["fallback_reason"] = json!(reason.as_str());
+                            }
+                            let refs = outcome
+                                .refs
+                                .iter()
+                                .map(semantic_ref_value)
+                                .collect::<Vec<_>>();
+                            let content_refs = outcome
+                                .content_refs
+                                .iter()
+                                .map(semantic_ref_value)
+                                .collect::<Vec<_>>();
+                            ToolResult::text(format!(
+                                "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
+                                outcome.snapshot_id,
+                                outcome.url,
+                                refs.len(),
+                                content_refs.len()
+                            ))
+                            .with_structured(json!({
+                                "status": "ok",
+                                "mode": "snapshot",
+                                "target_id": target_id,
+                                "tab_id": tab_id,
+                                "snapshot": snapshot_meta,
+                                "page": {
+                                    "url": outcome.url,
+                                    "title": outcome.title,
+                                },
+                                "outline": outcome.outline,
+                                "refs": refs,
+                                "content_refs": content_refs,
+                                "oopif": {
+                                    "status": outcome.oopif.as_str(),
+                                    "frames": outcome.oopif.frames(),
+                                },
+                            }))
+                        }
+                    }
                 }
                 Err(refusal) => return refusal.to_tool_result(),
             };
@@ -1042,12 +1112,12 @@ impl Tool for GetBrowserStateTool {
                         "include_snapshot: false requires include_screenshot: true",
                     );
                 }
-                if ["snapshot_format", "scope_ref", "query", "continuation"]
+                if ["snapshot_format", "scope_ref", "query", "continuation", "diff"]
                     .iter()
                     .any(|field| present(&args, field))
                 {
                     return invalid_browser_state_arguments(
-                        "snapshot_format, scope_ref, query, and continuation cannot be combined \
+                        "snapshot_format, scope_ref, query, continuation, and diff cannot be combined \
                          with include_snapshot: false",
                     );
                 }
@@ -1673,20 +1743,41 @@ impl BrowserNavigateTool {
     pub fn new(engine: Arc<BrowserEngine>) -> Self {
         let def = ToolDef {
             name: "browser_navigate".into(),
-            description: "Navigate one tab of an exactly-bound browser target to a \
-                new URL (http/https/about only). Refused for heuristic bindings. \
-                Navigation invalidates all p<snapshot>:<index> refs for the tab."
+            description: "Navigate one tab of an exactly-bound browser target: goto an \
+                http/https/about:blank URL (rejecting embedded userinfo and link-local/cloud \
+                metadata targets), traverse history (back/forward), or reload, with optional \
+                bounded wait_until settling. Refused for heuristic bindings. Navigation \
+                invalidates all p<snapshot>:<index> refs for the tab."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "target_id": schema_target_id(),
                     "tab_id": schema_tab_id(),
-                    "url": { "type": "string", "description": "Destination URL (http:, https:, or about:)." },
+                    "url": { "type": "string", "description": "Destination URL (http://, https://, or exact about:blank). Required when action is \"goto\"." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["goto", "back", "forward", "reload"],
+                        "default": "goto",
+                        "description": "Navigation action: goto (default), back, forward, or reload."
+                    },
+                    "wait_until": {
+                        "type": "string",
+                        "enum": ["commit", "domcontentloaded", "load"],
+                        "default": "commit",
+                        "description": "Bounded settle event to wait for after navigation: commit (default), domcontentloaded, or load."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 30000,
+                        "default": 5000,
+                        "description": "Maximum settle wait budget in milliseconds (500..=30000, default 5000)."
+                    },
                     "session": schema_session(),
                     "origin_scope": super::origin_scope::schema(),
                 },
-                "required": ["target_id", "tab_id", "url"],
+                "required": ["target_id", "tab_id"],
                 "additionalProperties": true
             }),
             read_only: false,
@@ -1695,6 +1786,128 @@ impl BrowserNavigateTool {
             open_world: true,
         };
         Self { def, engine }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigateAction {
+    Goto,
+    Back,
+    Forward,
+    Reload,
+}
+
+impl NavigateAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Goto => "goto",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitUntil {
+    Commit,
+    DomContentLoaded,
+    Load,
+}
+
+impl WaitUntil {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::DomContentLoaded => "domcontentloaded",
+            Self::Load => "load",
+        }
+    }
+}
+
+async fn wait_for_navigation_settle(
+    conn: &CdpConnection,
+    cdp_session: &str,
+    cdp_target_id: &str,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<super::cdp_ws::CdpEvent>,
+    wait_until: WaitUntil,
+    already_committed: bool,
+    deadline: tokio::time::Instant,
+) -> (bool, Option<super::cdp_ws::CdpDialogState>) {
+    if let Some(open) = conn.dialog_state(cdp_target_id) {
+        return (false, Some(open));
+    }
+    let mut saw_commit = already_committed;
+    let mut saw_dcl = false;
+    let mut saw_load = false;
+
+    let satisfied = |commit: bool, dcl: bool, load: bool| match wait_until {
+        WaitUntil::Commit => commit,
+        WaitUntil::DomContentLoaded => dcl || load,
+        WaitUntil::Load => load,
+    };
+
+    // Drain any events already queued before sleeping.
+    while let Ok(ev) = events.try_recv() {
+        if ev.session_id.as_deref() != Some(cdp_session) {
+            continue;
+        }
+        match ev.method.as_str() {
+            "Page.javascriptDialogOpening" => {
+                if let Some(open) = conn.dialog_state(cdp_target_id) {
+                    return (false, Some(open));
+                }
+            }
+            "Page.frameNavigated" => {
+                if ev.params.pointer("/frame/parentId").is_none() {
+                    saw_commit = true;
+                }
+            }
+            "Page.domContentEventFired" => saw_dcl = true,
+            "Page.loadEventFired" => saw_load = true,
+            _ => {}
+        }
+    }
+    if satisfied(saw_commit, saw_dcl, saw_load) {
+        return (true, conn.dialog_state(cdp_target_id));
+    }
+
+    loop {
+        if let Some(open) = conn.dialog_state(cdp_target_id) {
+            return (false, Some(open));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (false, conn.dialog_state(cdp_target_id));
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        match tokio::time::timeout(step, events.recv()).await {
+            Ok(Some(ev)) => {
+                if ev.session_id.as_deref() != Some(cdp_session) {
+                    continue;
+                }
+                match ev.method.as_str() {
+                    "Page.javascriptDialogOpening" => {
+                        if let Some(open) = conn.dialog_state(cdp_target_id) {
+                            return (false, Some(open));
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        if ev.params.pointer("/frame/parentId").is_none() {
+                            saw_commit = true;
+                        }
+                    }
+                    "Page.domContentEventFired" => saw_dcl = true,
+                    "Page.loadEventFired" => saw_load = true,
+                    _ => {}
+                }
+                if satisfied(saw_commit, saw_dcl, saw_load) {
+                    return (true, conn.dialog_state(cdp_target_id));
+                }
+            }
+            Ok(None) => return (satisfied(saw_commit, saw_dcl, saw_load), conn.dialog_state(cdp_target_id)),
+            Err(_) => {}
+        }
     }
 }
 
@@ -1733,32 +1946,84 @@ impl Tool for BrowserNavigateTool {
             Ok(scope) => scope,
             Err(error) => return error,
         };
-        let (target_id, tab_id, url) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("url"),
-        ) {
-            (Ok(t), Ok(tab), Ok(u)) => (t, tab, u),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
+        {
+            (Ok(t), Ok(tab)) => (t, tab),
+            (Err(e), _) | (_, Err(e)) => return e,
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("about:"))
-        {
-            return ToolResult::error(format!(
-                "browser_navigate only accepts http/https/about URLs, got: {url}"
-            ));
-        }
-        if let Err(refusal) =
-            super::origin_scope::authorize_navigation_destination(scope.as_ref(), &url)
-        {
-            return refusal.to_tool_result();
-        }
+        let action = match args.get("action") {
+            None | Some(Value::Null) => NavigateAction::Goto,
+            Some(Value::String(s)) => match s.as_str() {
+                "goto" => NavigateAction::Goto,
+                "back" => NavigateAction::Back,
+                "forward" => NavigateAction::Forward,
+                "reload" => NavigateAction::Reload,
+                other => {
+                    return ToolResult::error(format!(
+                        "action must be goto, back, forward, or reload, got {other:?}"
+                    ))
+                }
+            },
+            Some(_) => return ToolResult::error("Field action has wrong type: expected string"),
+        };
+        let wait_until = match args.get("wait_until") {
+            None | Some(Value::Null) => WaitUntil::Commit,
+            Some(Value::String(s)) => match s.as_str() {
+                "commit" => WaitUntil::Commit,
+                "domcontentloaded" => WaitUntil::DomContentLoaded,
+                "load" => WaitUntil::Load,
+                other => {
+                    return ToolResult::error(format!(
+                        "wait_until must be commit, domcontentloaded, or load, got {other:?}"
+                    ))
+                }
+            },
+            Some(_) => {
+                return ToolResult::error("Field wait_until has wrong type: expected string")
+            }
+        };
+        let timeout_ms: u64 = match args.get("timeout_ms") {
+            None | Some(Value::Null) => 5_000,
+            Some(value) => match value.as_u64() {
+                Some(ms) if (500..=30_000).contains(&ms) => ms,
+                _ => {
+                    return ToolResult::error(
+                        "timeout_ms must be an integer between 500 and 30000",
+                    )
+                }
+            },
+        };
+
+        let goto_url = match action {
+            NavigateAction::Goto => {
+                let url = match args.require_str("url") {
+                    Ok(u) => u,
+                    Err(e) => return e,
+                };
+                if let Err(reason) = super::origin_scope::validate_navigation_url(&url) {
+                    return ToolResult::error(reason);
+                }
+                if let Err(refusal) =
+                    super::origin_scope::authorize_navigation_destination(scope.as_ref(), &url)
+                {
+                    return refusal.to_tool_result();
+                }
+                Some(url)
+            }
+            NavigateAction::Back | NavigateAction::Forward | NavigateAction::Reload => {
+                if args.get("url").is_some_and(|v| !v.is_null()) {
+                    return ToolResult::error(format!(
+                        "url is only valid for action=\"goto\", not {:?}",
+                        action.as_str()
+                    ));
+                }
+                None
+            }
+        };
 
         let _mutation = match self
             .engine
@@ -1777,49 +2042,258 @@ impl Tool for BrowserNavigateTool {
             Err(refusal) => return refusal.to_tool_result(),
         };
 
-        match validated
-            .conn
-            .call(
-                Some(&validated.cdp_session),
-                "Page.navigate",
-                json!({ "url": url }),
+        let conn = &validated.conn;
+        let cdp = validated.cdp_session.as_str();
+        let cdp_target_id = validated.tab.cdp_target_id.as_str();
+        let before_doc = self
+            .engine
+            .try_live_top_level_document(conn, cdp)
+            .await;
+        let previous_loader = before_doc.as_ref().map(|(_, loader)| loader.as_str());
+        let previous_url = before_doc
+            .as_ref()
+            .map(|(u, _)| u.clone())
+            .unwrap_or_else(|| validated.tab.url.clone());
+
+        // For history traversal, inspect Page.getNavigationHistory BEFORE navigating.
+        let history_target: Option<(i64, String)> = match action {
+            NavigateAction::Back | NavigateAction::Forward => {
+                let history = match conn
+                    .call(Some(cdp), "Page.getNavigationHistory", json!({}))
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(error) => {
+                        return ToolResult::error(format!(
+                            "Page.getNavigationHistory failed: {error}"
+                        ))
+                    }
+                };
+                let current_index = match history.get("currentIndex").and_then(Value::as_i64) {
+                    Some(idx) if idx >= 0 => idx,
+                    _ => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "browser navigation history did not report a usable currentIndex",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let entries = match history.get("entries").and_then(Value::as_array) {
+                    Some(list) => list,
+                    None => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "browser navigation history did not report entries",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let target_index = if action == NavigateAction::Back {
+                    current_index - 1
+                } else {
+                    current_index + 1
+                };
+                if target_index < 0 || (target_index as usize) >= entries.len() {
+                    return BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserActionUnavailable,
+                        format!(
+                            "cannot navigate {}: no {} history entry exists (index {current_index} of {})",
+                            action.as_str(),
+                            action.as_str(),
+                            entries.len()
+                        ),
+                    )
+                    .to_tool_result();
+                }
+                let entry = &entries[target_index as usize];
+                let entry_id = match entry.get("id").and_then(Value::as_i64) {
+                    Some(id) => id,
+                    None => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserActionUnavailable,
+                            "history entry is missing a valid id",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                let entry_url = match entry.get("url").and_then(Value::as_str) {
+                    Some(u) if !u.is_empty() => u.to_owned(),
+                    _ => {
+                        return BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserOriginOutsideScope,
+                            "history entry URL is missing or empty; refusing history navigation",
+                        )
+                        .to_tool_result()
+                    }
+                };
+                if let Err(reason) = super::origin_scope::validate_navigation_url(&entry_url) {
+                    return BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserOriginOutsideScope,
+                        format!("history entry blocked by URL policy: {reason}"),
+                    )
+                    .to_tool_result();
+                }
+                if let Err(refusal) = super::origin_scope::authorize_navigation_destination(
+                    scope.as_ref(),
+                    &entry_url,
+                ) {
+                    return refusal.to_tool_result();
+                }
+                if let Err(refusal) = BrowserEngine::authorize_manifest_navigation_url(&entry_url) {
+                    return refusal.to_tool_result();
+                }
+                Some((entry_id, entry_url))
+            }
+            NavigateAction::Goto | NavigateAction::Reload => None,
+        };
+
+        // Subscribe before dispatching so commit/load/dialog events cannot race.
+        let mut events = conn.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        let nav_future = async {
+            match action {
+                NavigateAction::Goto => {
+                    let url = goto_url.as_deref().expect("validated above");
+                    conn.call(Some(cdp), "Page.navigate", json!({ "url": url }))
+                        .await
+                }
+                NavigateAction::Back | NavigateAction::Forward => {
+                    let (entry_id, _) = history_target.as_ref().expect("validated above");
+                    conn.call(
+                        Some(cdp),
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry_id }),
+                    )
+                    .await
+                }
+                NavigateAction::Reload => conn.call(Some(cdp), "Page.reload", json!({})).await,
+            }
+        };
+
+        let (nav_loader, opened_during_call) =
+            match call_until_dialog(conn, cdp_target_id, nav_future).await {
+                Ok(Ok(result)) => {
+                    if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
+                        return ToolResult::error(format!("navigation failed: {err_text}"));
+                    }
+                    (
+                        result
+                            .get("loaderId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        None,
+                    )
+                }
+                Ok(Err(error)) => {
+                    return ToolResult::error(format!("navigation CDP call failed: {error}"))
+                }
+                Err(open) => (None, Some(open)),
+            };
+
+        // Refs die with the old document.
+        self.engine
+            .store
+            .invalidate_tab_snapshots(&session, &target_id, &tab_id);
+
+        let fallback_url = goto_url
+            .as_deref()
+            .or_else(|| history_target.as_ref().map(|(_, u)| u.as_str()))
+            .unwrap_or(previous_url.as_str());
+
+        if let Some(open) = opened_during_call {
+            let reported_url = sanitize_url(fallback_url);
+            return ToolResult::text(format!(
+                "navigation ({}) in {tab_id} opened a {} dialog that is blocking the page",
+                action.as_str(),
+                open.kind
+            ))
+            .with_structured(json!({
+                "status": "ok",
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "action": action.as_str(),
+                "wait_until": wait_until.as_str(),
+                "url": reported_url,
+                "committed_url": reported_url,
+                "settled": false,
+                "refs_invalidated": true,
+                "dialog": dialog_block(&open),
+            }));
+        }
+
+        let already_committed =
+            action == NavigateAction::Goto && wait_until == WaitUntil::Commit;
+        let (settled_event, opened_during_wait) = wait_for_navigation_settle(
+            conn,
+            cdp,
+            cdp_target_id,
+            &mut events,
+            wait_until,
+            already_committed,
+            deadline,
+        )
+        .await;
+
+        if let Some(open) = opened_during_wait {
+            let reported_url = sanitize_url(fallback_url);
+            return ToolResult::text(format!(
+                "navigation ({}) in {tab_id} opened a {} dialog that is blocking the page",
+                action.as_str(),
+                open.kind
+            ))
+            .with_structured(json!({
+                "status": "ok",
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "action": action.as_str(),
+                "wait_until": wait_until.as_str(),
+                "url": reported_url,
+                "committed_url": reported_url,
+                "settled": false,
+                "refs_invalidated": true,
+                "dialog": dialog_block(&open),
+            }));
+        }
+
+        // Post-redirect check: committed document must satisfy URL safety,
+        // call origin_scope, and capability manifest.
+        let committed_raw = match self
+            .engine
+            .confirm_navigation(
+                &validated,
+                nav_loader.as_deref(),
+                previous_loader,
+                scope.as_ref(),
+                fallback_url,
+                deadline,
             )
             .await
         {
-            Ok(result) => {
-                if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
-                    return ToolResult::error(format!("navigation failed: {err_text}"));
-                }
-                // Refs die with the old document.
-                self.engine
-                    .store
-                    .invalidate_tab_snapshots(&session, &target_id, &tab_id);
-                // Post-redirect check: the committed document must still be
-                // inside the call's scope and the manifest.
-                if let Err(refusal) = self
-                    .engine
-                    .confirm_navigation(
-                        &validated,
-                        result.get("loaderId").and_then(Value::as_str),
-                        scope.as_ref(),
-                    )
-                    .await
-                {
-                    return refusal.to_tool_result();
-                }
-                let reported_url = sanitize_url(&url);
-                ToolResult::text(format!("navigated {tab_id} to {reported_url}")).with_structured(
-                    json!({
-                        "status": "ok",
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "url": reported_url,
-                        "refs_invalidated": true,
-                    }),
-                )
-            }
-            Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
-        }
+            Ok(url) => url,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let reported_url = sanitize_url(&committed_raw);
+        let settled = match wait_until {
+            WaitUntil::Commit => true,
+            WaitUntil::DomContentLoaded | WaitUntil::Load => settled_event,
+        };
+        ToolResult::text(format!(
+            "navigated {tab_id} ({}) to {reported_url}",
+            action.as_str()
+        ))
+        .with_structured(json!({
+            "status": "ok",
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "action": action.as_str(),
+            "wait_until": wait_until.as_str(),
+            "url": reported_url,
+            "committed_url": reported_url,
+            "settled": settled,
+            "refs_invalidated": true,
+        }))
     }
 }
 
@@ -3476,6 +3950,528 @@ impl BrowserTypeTool {
     }
 }
 
+// ── browser_key ──────────────────────────────────────────────────────────────
+
+const KEY_MOD_ALT: u8 = 1;
+const KEY_MOD_CONTROL: u8 = 2;
+const KEY_MOD_META: u8 = 4;
+const KEY_MOD_SHIFT: u8 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyDescriptor {
+    key: String,
+    code: String,
+    vk: i64,
+    commands: Vec<&'static str>,
+}
+
+fn parse_key_modifiers(args: &Value) -> Result<u8, String> {
+    let Some(raw) = args.get("modifiers") else {
+        return Ok(0);
+    };
+    if raw.is_null() {
+        return Ok(0);
+    }
+    let Some(list) = raw.as_array() else {
+        return Err("modifiers must be an array of strings".to_owned());
+    };
+    let mut mask = 0u8;
+    for entry in list {
+        let Some(name) = entry.as_str() else {
+            return Err("modifiers entries must be strings".to_owned());
+        };
+        match name {
+            "Alt" => mask |= KEY_MOD_ALT,
+            "Control" => mask |= KEY_MOD_CONTROL,
+            "Meta" => mask |= KEY_MOD_META,
+            "Shift" => mask |= KEY_MOD_SHIFT,
+            other => {
+                return Err(format!(
+                    "modifiers entries must be Alt, Control, Meta, or Shift, got {other:?}"
+                ))
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn is_forbidden_browser_chord(key: &str, modifiers: u8) -> bool {
+    let has_meta = (modifiers & KEY_MOD_META) != 0;
+    let has_ctrl = (modifiers & KEY_MOD_CONTROL) != 0;
+    let has_alt = (modifiers & KEY_MOD_ALT) != 0;
+    (has_meta && key.eq_ignore_ascii_case("q"))
+        || (has_alt && key == "F4")
+        || ((has_meta || has_ctrl) && key.eq_ignore_ascii_case("w"))
+}
+
+fn resolve_key_descriptor(raw_key: &str, modifiers: u8) -> Result<KeyDescriptor, String> {
+    let named: Option<(&'static str, &'static str, i64)> = match raw_key {
+        "Enter" => Some(("Enter", "Enter", 13)),
+        "Escape" => Some(("Escape", "Escape", 27)),
+        "Tab" => Some(("Tab", "Tab", 9)),
+        "Space" => Some((" ", "Space", 32)),
+        "Backspace" => Some(("Backspace", "Backspace", 8)),
+        "Delete" => Some(("Delete", "Delete", 46)),
+        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
+        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
+        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
+        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
+        "Home" => Some(("Home", "Home", 36)),
+        "End" => Some(("End", "End", 35)),
+        "PageUp" => Some(("PageUp", "PageUp", 33)),
+        "PageDown" => Some(("PageDown", "PageDown", 34)),
+        "F1" => Some(("F1", "F1", 112)),
+        "F2" => Some(("F2", "F2", 113)),
+        "F3" => Some(("F3", "F3", 114)),
+        "F4" => Some(("F4", "F4", 115)),
+        "F5" => Some(("F5", "F5", 116)),
+        "F6" => Some(("F6", "F6", 117)),
+        "F7" => Some(("F7", "F7", 118)),
+        "F8" => Some(("F8", "F8", 119)),
+        "F9" => Some(("F9", "F9", 120)),
+        "F10" => Some(("F10", "F10", 121)),
+        "F11" => Some(("F11", "F11", 122)),
+        "F12" => Some(("F12", "F12", 123)),
+        _ => None,
+    };
+    if let Some((key, code, vk)) = named {
+        return Ok(KeyDescriptor {
+            key: key.to_owned(),
+            code: code.to_owned(),
+            vk,
+            commands: Vec::new(),
+        });
+    }
+
+    let mut chars = raw_key.chars();
+    let ch = match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => c,
+        _ => {
+            return Err(format!(
+                "key {raw_key:?} is not in the browser_key allowlist; use a named navigation/function key or an ASCII alphanumeric key paired with Alt, Control, or Meta"
+            ))
+        }
+    };
+
+    let has_non_shift_mod = (modifiers & (KEY_MOD_ALT | KEY_MOD_CONTROL | KEY_MOD_META)) != 0;
+    if !has_non_shift_mod {
+        return Err(format!(
+            "alphanumeric key {raw_key:?} requires at least one non-Shift modifier (Alt, Control, or Meta); use browser_type to enter text"
+        ));
+    }
+
+    let has_shift = (modifiers & KEY_MOD_SHIFT) != 0;
+    let (key, code, vk) = if ch.is_ascii_alphabetic() {
+        let upper = ch.to_ascii_uppercase();
+        let key_ch = if has_shift {
+            upper
+        } else {
+            ch.to_ascii_lowercase()
+        };
+        (key_ch.to_string(), format!("Key{upper}"), i64::from(upper as u8))
+    } else {
+        (ch.to_string(), format!("Digit{ch}"), i64::from(ch as u8))
+    };
+
+    let mut commands = Vec::new();
+    let meta_only = (modifiers & KEY_MOD_META) != 0
+        && (modifiers & (KEY_MOD_ALT | KEY_MOD_CONTROL)) == 0;
+    if meta_only {
+        match (ch.to_ascii_lowercase(), has_shift) {
+            ('a', false) => commands.push("selectAll"),
+            ('z', false) => commands.push("undo"),
+            ('z', true) | ('y', false) => commands.push("redo"),
+            ('c', false) => commands.push("copy"),
+            ('x', false) => commands.push("cut"),
+            ('v', false) => commands.push("paste"),
+            _ => {}
+        }
+    }
+
+    Ok(KeyDescriptor {
+        key,
+        code,
+        vk,
+        commands,
+    })
+}
+
+pub struct BrowserKeyTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserKeyTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        let def = ToolDef {
+            name: "browser_key".into(),
+            description: "Send a scoped keyboard key or modifier shortcut to an exactly-bound \
+                browser tab via CDP Input.dispatchKeyEvent. Accepts named navigation/control/function \
+                keys or an ASCII alphanumeric shortcut paired with Alt, Control, or Meta, rejects \
+                browser/tab-closing chords (Meta+q, Alt+F4, Meta+w, Control+w), and optionally \
+                focuses a page ref before dispatching. Refused while a page-owned dialog is open \
+                and for heuristic bindings."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": schema_target_id(),
+                    "tab_id": schema_tab_id(),
+                    "session": super::required_session_schema(),
+                    "origin_scope": super::origin_scope::schema(),
+                    "key": {
+                        "type": "string",
+                        "description": "Allowlisted key name (Enter, Escape, Tab, Space, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, F1..F12) or a single ASCII alphanumeric character paired with Alt, Control, or Meta."
+                    },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
+                        "description": "Optional modifier keys held during the key press."
+                    },
+                    "ref": schema_ref(),
+                    "repeat": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "default": 1,
+                        "description": "Number of key presses to send (1..=20, default 1)."
+                    },
+                    "delivery_mode": schema_delivery_mode(),
+                },
+                "required": ["target_id", "tab_id", "session", "key"],
+                "additionalProperties": true
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        };
+        Self { def, engine }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserKeyTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
+        if adapter_id == "browser_bound_input" {
+            browser_protected_resource_scope(&self.engine, args, "browser_key").await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let scope = match super::origin_scope::parse(&args) {
+            Ok(scope) => scope,
+            Err(error) => return error,
+        };
+        let (target_id, tab_id, raw_key) = match (
+            args.require_str("target_id"),
+            args.require_str("tab_id"),
+            args.require_str("key"),
+        ) {
+            (Ok(t), Ok(tab), Ok(k)) => (t, tab, k),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let modifiers = match parse_key_modifiers(&args) {
+            Ok(m) => m,
+            Err(e) => return ToolResult::error(e),
+        };
+        let repeat: u32 = match args.get("repeat") {
+            None | Some(Value::Null) => 1,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=20).contains(&n) => n as u32,
+                _ => return ToolResult::error("repeat must be an integer between 1 and 20"),
+            },
+        };
+        let foreground = match parse_delivery_mode(&args) {
+            Ok(f) => f,
+            Err(e) => return ToolResult::error(e),
+        };
+        let ext_ref = args.opt_str("ref");
+
+        if is_forbidden_browser_chord(&raw_key, modifiers) {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserActionUnavailable,
+                format!(
+                    "browser_key refuses browser/tab-closing shortcut ({raw_key}) before dispatch"
+                ),
+            )
+            .to_tool_result();
+        }
+        let descriptor = match resolve_key_descriptor(&raw_key, modifiers) {
+            Ok(d) => d,
+            Err(e) => return ToolResult::error(e),
+        };
+
+        let _mutation = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .revalidate_for_mutation(&session, &target_id, Some(&tab_id), scope.as_ref())
+            .await
+        {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        if !foreground && validated.record.cdp_window_id.is_some() {
+            if let Some(limitation) = self
+                .engine
+                .platform
+                .standalone_trusted_input_background_limitation()
+            {
+                return BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserInputTrustUnavailable,
+                    format!(
+                        "{limitation}; pass delivery_mode=\"foreground\" to accept that the browser window may activate"
+                    ),
+                )
+                .with_detail(json!({
+                    "requested_route": "trusted",
+                    "limitation": limitation,
+                    "alternative_delivery_mode": "foreground",
+                    "trusted_delivery_attempted": false,
+                }))
+                .to_tool_result();
+            }
+        }
+        if let Some(open) = validated
+            .conn
+            .dialog_state(validated.tab.cdp_target_id.as_str())
+        {
+            let remedy = if open.detached {
+                "its CDP session was detached, so browser_dialog cannot resolve it; close it in the browser"
+            } else {
+                "resolve it with browser_dialog before sending keys"
+            };
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserActionUnavailable,
+                format!(
+                    "a {} dialog is already open on the exact tab; {remedy}",
+                    open.kind
+                ),
+            )
+            .with_detail(json!({ "dialog": dialog_block(&open) }))
+            .to_tool_result();
+        }
+
+        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
+            Some(r) => {
+                let entry = match self
+                    .engine
+                    .store
+                    .resolve_ref(&session, &target_id, &tab_id, r)
+                {
+                    Ok(e) => e,
+                    Err(refusal) => return refusal.to_tool_result(),
+                };
+                let frame_session = match self
+                    .engine
+                    .frame_session_for_mutation(
+                        &session,
+                        &target_id,
+                        &tab_id,
+                        &validated,
+                        &entry.frame,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(refusal) => return refusal.to_tool_result(),
+                };
+                (
+                    Some(entry.backend_node_id),
+                    Some(entry.frame.kind.as_str()),
+                    frame_session,
+                )
+            }
+            None => (None, None, validated.cdp_session.clone()),
+        };
+
+        let conn = &validated.conn;
+        let cdp = cdp_session.as_str();
+        let cdp_target_id = validated.tab.cdp_target_id.as_str();
+
+        if let Some(backend) = backend_node_id {
+            if let Err(error) = conn
+                .call(Some(cdp), "DOM.focus", json!({ "backendNodeId": backend }))
+                .await
+            {
+                return BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRefStale,
+                    format!("the ref could not be focused before key dispatch: {error}"),
+                )
+                .to_tool_result();
+            }
+        }
+
+        if let Err(error) = conn
+            .call(
+                Some(cdp),
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await
+        {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!("the target tab could not enter CDP focus emulation for key input: {error}"),
+            )
+            .to_tool_result();
+        }
+
+        let mut delivery_error = None;
+        let mut opened = None;
+        let mut dispatched = 0u32;
+
+        'repeat_loop: for _ in 0..repeat {
+            let mut down = json!({
+                "type": "rawKeyDown",
+                "key": descriptor.key,
+                "code": descriptor.code,
+                "windowsVirtualKeyCode": descriptor.vk,
+                "nativeVirtualKeyCode": descriptor.vk,
+                "modifiers": modifiers,
+            });
+            if !descriptor.commands.is_empty() {
+                down["commands"] = json!(descriptor.commands);
+            }
+            let down_call = conn.call(Some(cdp), "Input.dispatchKeyEvent", down);
+            match call_until_dialog(conn, cdp_target_id, down_call).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    delivery_error = Some(error);
+                    break 'repeat_loop;
+                }
+                Err(open) => {
+                    opened = Some(open);
+                }
+            }
+            let up = json!({
+                "type": "keyUp",
+                "key": descriptor.key,
+                "code": descriptor.code,
+                "windowsVirtualKeyCode": descriptor.vk,
+                "nativeVirtualKeyCode": descriptor.vk,
+                "modifiers": modifiers,
+            });
+            let up_call = conn.call(Some(cdp), "Input.dispatchKeyEvent", up);
+            match call_until_dialog(conn, cdp_target_id, up_call).await {
+                Ok(Ok(_)) => {
+                    dispatched += 1;
+                }
+                Ok(Err(error)) => {
+                    delivery_error = Some(error);
+                    break 'repeat_loop;
+                }
+                Err(open) => {
+                    dispatched += 1;
+                    opened = Some(open);
+                }
+            }
+            if opened.is_some() {
+                break 'repeat_loop;
+            }
+        }
+
+        let opened = opened.or_else(|| conn.dialog_state(cdp_target_id));
+        let unfocus = json!({ "enabled": false });
+        let cleanup_error = if opened.is_some() {
+            let _ = conn
+                .call_with_timeout(
+                    Some(cdp),
+                    "Emulation.setFocusEmulationEnabled",
+                    unfocus,
+                    Duration::from_millis(50),
+                )
+                .await;
+            None
+        } else {
+            conn.call(Some(cdp), "Emulation.setFocusEmulationEnabled", unfocus)
+                .await
+                .err()
+        };
+
+        if let Some(error) = delivery_error {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!(
+                    "trusted key dispatch failed ({error}); the key may have landed. Read the page before taking another action"
+                ),
+            )
+            .with_detail(json!({ "delivery": "unknown", "retryable": false, "dispatched": dispatched }))
+            .to_tool_result();
+        }
+        if let Some(error) = cleanup_error {
+            return BrowserRefusal::new(
+                BrowserRefusalCode::BrowserInputTrustUnavailable,
+                format!(
+                    "key was dispatched but CDP focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically"
+                ),
+            )
+            .with_detail(json!({ "delivery": "unknown", "retryable": false, "dispatched": dispatched }))
+            .to_tool_result();
+        }
+
+        let mut structured = json!({
+            "status": "ok",
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "key": raw_key,
+            "code": descriptor.code,
+            "modifiers": modifiers,
+            "repeat": repeat,
+            "dispatched": dispatched,
+            "delivery_mode": if foreground { "foreground" } else { "background" },
+            "ref": ext_ref,
+            "frame": frame_kind,
+        });
+        if let Some(open) = opened {
+            structured["dialog"] = dialog_block(&open);
+            return ToolResult::text(format!(
+                "dispatched key {raw_key} in {tab_id}; its handler opened a {} dialog (dialog_id {})",
+                open.kind,
+                dialog_capability_id(open.generation)
+            ))
+            .with_structured(structured);
+        }
+        ToolResult::text(format!(
+            "dispatched key {raw_key} ({dispatched}x) in {tab_id}"
+        ))
+        .with_structured(structured)
+    }
+}
+
 const SELECT_NATIVE_OPTION: &str = "function(field, wanted) { \
     const view = this.ownerDocument && this.ownerDocument.defaultView; \
     if (!view || !(this instanceof view.HTMLSelectElement)) \
@@ -4633,6 +5629,7 @@ mod tests {
                 "browser_motion_policy",
                 "browser_click",
                 "browser_type",
+                "browser_key",
                 "browser_select",
                 "browser_dialog",
                 "browser_set_input_files",
@@ -4882,6 +5879,7 @@ mod tests {
             ("scope_ref", json!("p1:1")),
             ("query", json!("Reply")),
             ("continuation", json!("next")),
+            ("diff", json!(true)),
         ] {
             let mut args = json!({
                 "target_id": "bt-fixture",
@@ -4893,8 +5891,8 @@ mod tests {
             args[field] = value;
             assert_eq!(
                 invalid_arguments_detail(args).await,
-                "snapshot_format, scope_ref, query, and continuation cannot be combined with \
-                 include_snapshot: false",
+                "snapshot_format, scope_ref, query, continuation, and diff cannot be combined \
+                 with include_snapshot: false",
                 "{field}"
             );
         }
@@ -5549,6 +6547,7 @@ mod tests {
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
+                semantic_baseline: None,
             },
         );
         let target_id = e.store.mint_target(
@@ -5610,6 +6609,7 @@ mod tests {
                 active: Some(true),
                 generation: 0,
                 snapshots: HashMap::new(),
+                semantic_baseline: None,
             },
         );
         // Bound fingerprint has start_time 999; MockPlatform now reports 1.

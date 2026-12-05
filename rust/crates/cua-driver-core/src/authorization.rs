@@ -358,6 +358,7 @@ const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
     "browser_motion_policy",
     "browser_click",
     "browser_type",
+    "browser_key",
     "browser_select",
     "browser_pointer",
     "browser_fill_secret",
@@ -987,6 +988,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "browser_motion_policy"
         | "browser_click"
         | "browser_type"
+        | "browser_key"
         | "browser_select"
         | "browser_pointer"
         | "history_status"
