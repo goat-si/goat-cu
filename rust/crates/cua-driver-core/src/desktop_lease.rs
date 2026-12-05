@@ -390,6 +390,30 @@ mod tests {
         drop(guard);
     }
 
+    #[tokio::test]
+    async fn release_session_leases_releases_direct_and_runtime_prefixed_owners_only() {
+        let backend = Arc::new(test_support::TestBackend::default());
+        let clock = Arc::new(GateClock::default());
+        let manager = LeaseManager::new(backend.clone(), clock);
+
+        let direct_owner = format!("turn-lease-direct-{}", std::process::id());
+        let prefixed_owner = format!("__cua_runtime_test:{direct_owner}");
+        let other_owner = format!("turn-lease-other-{}", std::process::id());
+
+        let mut lease = manager.acquire(&prefixed_owner).await.unwrap();
+        lease.activate();
+        retain_lease(&prefixed_owner).unwrap();
+        drop(lease);
+
+        assert!(backend.try_acquire().unwrap().is_none());
+        assert_eq!(release_session_leases(&other_owner), 0);
+        assert!(backend.try_acquire().unwrap().is_none());
+
+        assert_eq!(release_session_leases(&direct_owner), 1);
+        assert_eq!(release_session_leases(&direct_owner), 0);
+        assert!(backend.try_acquire().unwrap().is_some());
+    }
+
     #[test]
     fn contention_is_classified_by_raw_os_error() {
         let synthetic = io::Error::from(io::ErrorKind::WouldBlock);
@@ -676,6 +700,28 @@ pub fn retain_lease(owner: &str) -> io::Result<()> {
 /// Release a retained lease after native input cleanup has completed.
 pub fn release_lease(owner: &str) {
     owners().lock().unwrap().retained.remove(owner);
+}
+
+/// Release all retained desktop/focus leases owned by `session_id` (matching
+/// both bare session identifiers and runtime-prefixed `<prefix>:<session_id>`
+/// keys). Returns the number of retained leases released.
+pub fn release_session_leases(session_id: &str) -> usize {
+    if session_id.is_empty() {
+        return 0;
+    }
+    let suffix = format!(":{session_id}");
+    let mut owners = owners().lock().unwrap();
+    let matching: Vec<String> = owners
+        .retained
+        .keys()
+        .filter(|owner| owner.as_str() == session_id || owner.ends_with(&suffix))
+        .cloned()
+        .collect();
+    let count = matching.len();
+    for key in matching {
+        owners.retained.remove(&key);
+    }
+    count
 }
 
 /// The lease owner for sessionless dispatches, derived from a trusted runtime scope.

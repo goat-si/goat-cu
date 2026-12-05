@@ -140,6 +140,13 @@ pub fn background_unavailable_result_with_suggestion(
     structured
         .entry("effect")
         .or_insert_with(|| json!("refused"));
+    let effect = match structured.get("effect").and_then(Value::as_str) {
+        Some("confirmed") => crate::action_record::ActionEffect::Confirmed,
+        Some("partial") => crate::action_record::ActionEffect::Partial,
+        Some("unverifiable") => crate::action_record::ActionEffect::Unverifiable,
+        Some("suspected_noop") => crate::action_record::ActionEffect::SuspectedNoop,
+        _ => crate::action_record::ActionEffect::Refused,
+    };
     structured.insert("code".to_owned(), json!(code));
     structured.insert("suggestion".to_owned(), json!(suggestion));
     structured.insert(
@@ -149,7 +156,9 @@ pub fn background_unavailable_result_with_suggestion(
             "reason": escalation_reason.into(),
         }),
     );
-    ToolResult::error(message).with_structured(Value::Object(structured))
+    let mut value = Value::Object(structured);
+    crate::action_record::attach_recovery_action(&mut value, effect, Some(code));
+    ToolResult::error(message).with_structured(value)
 }
 
 /// Default minimum physical-input idle window (in milliseconds) required
@@ -359,10 +368,16 @@ pub fn foreground_user_active_result(idle_ms: u64, threshold_ms: u64, fields: Va
     structured.insert("idle_ms".to_owned(), json!(idle_ms));
     structured.insert("required_idle_ms".to_owned(), json!(threshold_ms));
     structured.insert("suggestion".to_owned(), json!(suggestion));
+    let mut value = Value::Object(structured);
+    crate::action_record::attach_recovery_action(
+        &mut value,
+        crate::action_record::ActionEffect::Refused,
+        Some(FOREGROUND_USER_ACTIVE_CODE),
+    );
     ToolResult::error(format!(
         "Foreground delivery refused ({FOREGROUND_USER_ACTIVE_CODE}): physical user input was detected {idle_ms} ms ago (requires at least {threshold_ms} ms of idle time). {suggestion}"
     ))
-    .with_structured(Value::Object(structured))
+    .with_structured(value)
 }
 
 /// The code of the refusal returned when the person is working in the app an
@@ -392,12 +407,18 @@ pub fn user_interacting_result(idle_ms: u64, threshold_ms: u64, fields: Value) -
     structured.insert("dispatched".to_owned(), json!(false));
     structured.insert("idle_ms".to_owned(), json!(idle_ms));
     structured.insert("retry_after_ms".to_owned(), json!(retry_after_ms));
+    let mut value = Value::Object(structured);
+    crate::action_record::attach_recovery_action(
+        &mut value,
+        crate::action_record::ActionEffect::Refused,
+        Some(USER_INTERACTING_CODE),
+    );
     ToolResult::error(format!(
         "The user is interacting with this app (physical input {idle_ms} ms ago); nothing was \
          sent. Retry in {retry_after_ms} ms, or observe the window before more actions if the \
          user may have changed it."
     ))
-    .with_structured(Value::Object(structured))
+    .with_structured(value)
 }
 
 #[cfg(test)]
@@ -415,6 +436,7 @@ mod tests {
         assert_eq!(data["effect"], "refused");
         assert_eq!(data["dispatched"], false);
         assert_eq!(data["retry_after_ms"], 550);
+        assert_eq!(data["recovery_action"], "retry");
         assert_eq!(data["pid"], 42);
         // Never zero: a retry is always a moment later.
         let data = super::user_interacting_result(749, 750, serde_json::json!({}))
@@ -552,6 +574,7 @@ mod tests {
                     "recommended": "foreground",
                     "reason": "the target is occluded",
                 },
+                "recovery_action": "use_different_tool",
             }))
         );
         match &result.content[0] {
@@ -775,7 +798,23 @@ mod tests {
         assert_eq!(structured["dispatched"], false);
         assert_eq!(structured["idle_ms"], 180);
         assert_eq!(structured["required_idle_ms"], 1_000);
+        assert_eq!(structured["recovery_action"], "retry");
         assert_eq!(structured["pid"], 42);
         assert_eq!(structured["window_id"], 7);
+    }
+
+    #[test]
+    fn partial_and_unverifiable_delivery_failures_never_map_to_retry() {
+        for effect in ["partial", "unverifiable"] {
+            let res = background_unavailable_result(
+                "Delivery could not be verified.",
+                "desktop_busy",
+                "effect already started",
+                json!({"effect": effect}),
+            );
+            let structured = res.structured_content.unwrap();
+            assert_eq!(structured["effect"], effect);
+            assert_eq!(structured["recovery_action"], "use_different_tool");
+        }
     }
 }

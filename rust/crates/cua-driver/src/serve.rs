@@ -378,6 +378,151 @@ struct TrustedConnectionSession {
 type TrustedResumeRegistry =
     std::sync::Arc<tokio::sync::Mutex<HashMap<String, TrustedResumeRecord>>>;
 
+const MAX_TURN_ENDED_LEDGER_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct TurnEndedLedger {
+    seen: HashSet<(String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl TurnEndedLedger {
+    fn contains(&self, session_id: &str, turn_id: &str) -> bool {
+        self.seen
+            .contains(&(session_id.to_owned(), turn_id.to_owned()))
+    }
+
+    fn record(&mut self, session_id: &str, turn_id: &str) {
+        let key = (session_id.to_owned(), turn_id.to_owned());
+        if self.seen.insert(key.clone()) {
+            self.order.push_back(key);
+            while self.order.len() > MAX_TURN_ENDED_LEDGER_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.seen.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+type SharedTurnEndedLedger = std::sync::Arc<tokio::sync::Mutex<TurnEndedLedger>>;
+
+async fn handle_turn_ended_request(
+    ledger: &SharedTurnEndedLedger,
+    req: &DaemonRequest,
+    trusted_host_connection: bool,
+    trusted_session: &mut Option<TrustedConnectionSession>,
+) -> DaemonResponse {
+    if cua_driver_core::embedded_mode() && !trusted_host_connection {
+        return DaemonResponse::err(UNAUTHORIZED_PEER_CODE, 77);
+    }
+    if req.observation_origin == Some(ToolObservationOrigin::McpProxy) {
+        return DaemonResponse::err("turn_ended_requires_host_connection", 77);
+    }
+    let Some(args) = req.args.as_ref() else {
+        return DaemonResponse::err("turn_ended requires args {session_id, turn_id, reason}", 64);
+    };
+    let turn: cua_driver_core::daemon::TurnEndedRequest = match serde_json::from_value(args.clone())
+    {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return DaemonResponse::err(format!("invalid turn_ended request: {error}"), 64);
+        }
+    };
+    if let Err(message) = turn.validate() {
+        return DaemonResponse::err(message, 64);
+    }
+
+    let mut guard = ledger.lock().await;
+    if guard.contains(&turn.session_id, &turn.turn_id) {
+        let replay = cua_driver_core::daemon::TurnEndedOutcome {
+            session_id: turn.session_id,
+            turn_id: turn.turn_id,
+            reason: turn.reason,
+            idempotent_replay: true,
+            released_held_inputs: 0,
+            released_leases: 0,
+            cursor_parked: false,
+            handles_closed: false,
+        };
+        return DaemonResponse::ok(
+            serde_json::to_value(replay).expect("TurnEndedOutcome is serializable"),
+        );
+    }
+
+    // 1. Release session-owned held inputs and update platform held journals.
+    let hook_report =
+        cua_driver_core::daemon::run_turn_cleanup_hooks(&turn.session_id, turn.reason);
+    #[cfg(target_os = "linux")]
+    if let Some(journal) = platform_linux::input::held_journal::Journal::from_env() {
+        let _ = journal.clear_own(platform_linux::input::held_journal::Backend::Xtest);
+        let _ = journal.clear_own(platform_linux::input::held_journal::Backend::Libei);
+    }
+
+    // 2. Release session-owned desktop/focus leases.
+    let released_leases =
+        cua_driver_core::desktop_lease::release_session_leases(&turn.session_id);
+    #[cfg(target_os = "macos")]
+    platform_macos::focus_guard::release_detached_holds();
+
+    // 3. Park the cursor overlay for this session.
+    cua_driver_core::agent_cursor::forget_input_origin(&turn.session_id);
+    #[cfg(target_os = "macos")]
+    {
+        platform_macos::cursor::overlay::send_command(
+            turn.session_id.clone(),
+            cursor_overlay::OverlayCommand::SetPressed(false),
+        );
+        platform_macos::cursor::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_macos::cursor::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_linux::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        platform_windows::overlay::remove_cursor(turn.session_id.clone());
+        if turn.reason != cua_driver_core::daemon::TurnEndReason::SubagentStop {
+            platform_windows::overlay::revive_cursor(turn.session_id.clone());
+        }
+    }
+
+    // 4. Close ephemeral session handles without stopping the daemon.
+    cua_driver_core::desktop_capture_scale::forget_session(&turn.session_id);
+    cua_driver_core::browser::engine::close_parked_browser_sockets().await;
+    let mut closed_connection_handle = false;
+    if turn.reason == cua_driver_core::daemon::TurnEndReason::SubagentStop
+        && trusted_session
+            .as_ref()
+            .is_some_and(|conn| conn.options.public_session == turn.session_id)
+    {
+        if let Some(conn) = trusted_session.take() {
+            conn.session.close();
+            closed_connection_handle = true;
+        }
+    }
+
+    guard.record(&turn.session_id, &turn.turn_id);
+    let _ = (hook_report.handles_closed, closed_connection_handle);
+    let outcome = cua_driver_core::daemon::TurnEndedOutcome {
+        session_id: turn.session_id,
+        turn_id: turn.turn_id,
+        reason: turn.reason,
+        idempotent_replay: false,
+        released_held_inputs: hook_report.released_held_inputs,
+        released_leases,
+        cursor_parked: true,
+        handles_closed: true,
+    };
+    DaemonResponse::ok(serde_json::to_value(outcome).expect("TurnEndedOutcome is serializable"))
+}
+
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
 }
@@ -1537,7 +1682,7 @@ mod macos_peer_auth {
                 0,
             )
         };
-        if rc != 0 || size < 4 || size > 1024 * 1024 {
+        if rc != 0 || !(4..=1024 * 1024).contains(&size) {
             return None;
         }
         let mut buf = vec![0_u8; size];
@@ -1556,7 +1701,7 @@ mod macos_peer_auth {
         }
         buf.truncate(size);
         let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
-        if argc <= 0 || argc > 1024 {
+        if !(1..=1024).contains(&argc) {
             return None;
         }
         let rest = &buf[4..];
@@ -2372,6 +2517,8 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let turn_ended_ledger: SharedTurnEndedLedger =
+        std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -2424,6 +2571,7 @@ async fn serve_claimed_socket(
                 let reg = sdk.clone();
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
+                let turn_ended_ledger = turn_ended_ledger.clone();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -2782,6 +2930,18 @@ async fn serve_claimed_socket(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
                             }
+                            "turn_ended" => {
+                                let resp = handle_turn_ended_request(
+                                    &turn_ended_ledger,
+                                    &req,
+                                    trusted_host_connection,
+                                    &mut trusted_session,
+                                )
+                                .await;
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
                             other => {
                                 let resp = DaemonResponse::err(
                                     format!("Unknown method: {other}"), 65
@@ -3134,6 +3294,8 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let turn_ended_ledger: SharedTurnEndedLedger =
+        std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -3275,6 +3437,7 @@ async fn serve_claimed_socket(
                 let reg = sdk.clone();
                 let shutdown_tx2 = shutdown_tx.clone();
                 let trusted_resume_registry = trusted_resume_registry.clone();
+                let turn_ended_ledger = turn_ended_ledger.clone();
 
                 connection_tasks.spawn(async move {
                     let (reader, mut writer) = tokio::io::split(server);
@@ -3600,6 +3763,18 @@ async fn serve_claimed_socket(
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_end": true})
                                 );
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            "turn_ended" => {
+                                let resp = handle_turn_ended_request(
+                                    &turn_ended_ledger,
+                                    &req,
+                                    trusted_host_connection,
+                                    &mut trusted_session,
+                                )
+                                .await;
                                 let _ = writer.write_all(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
@@ -5885,6 +6060,230 @@ mod permission_gate_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(status.success(), "embedded daemon child failed: {status}");
+    }
+}
+
+#[cfg(test)]
+mod turn_ended_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn turn_ended_is_not_exposed_as_an_mcp_tool() {
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let tools = sdk.daemon_tools_list();
+        let names: Vec<&str> = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(
+            !names.contains(&"turn_ended"),
+            "turn_ended must remain host-only and never appear in MCP tools/list"
+        );
+        sdk.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_ended_rejects_mcp_proxy_origin_and_invalid_reasons() {
+        let ledger: SharedTurnEndedLedger =
+            std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+        let mut trusted_session = None;
+
+        let proxy_req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": "sess-proxy",
+                "turn_id": "turn-1",
+                "reason": "stop"
+            })),
+            session_id: Some("sess-proxy".into()),
+            observation_origin: Some(ToolObservationOrigin::McpProxy),
+            client_kind: None,
+        };
+        let resp = handle_turn_ended_request(&ledger, &proxy_req, true, &mut trusted_session).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.exit_code, Some(77));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("turn_ended_requires_host_connection")
+        );
+
+        let bad_reason_req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": "sess-1",
+                "turn_id": "turn-1",
+                "reason": "bogus"
+            })),
+            session_id: Some("sess-1".into()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        };
+        let resp =
+            handle_turn_ended_request(&ledger, &bad_reason_req, true, &mut trusted_session).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.exit_code, Some(64));
+    }
+
+    #[tokio::test]
+    async fn turn_ended_cleans_held_inputs_cursor_and_leases_idempotently() {
+        let ledger: SharedTurnEndedLedger =
+            std::sync::Arc::new(tokio::sync::Mutex::new(TurnEndedLedger::default()));
+        let mut trusted_session = None;
+        let session_id = format!("turn-clean-sess-{}", std::process::id());
+        let hook_invocations = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_counter = hook_invocations.clone();
+        let expected_session = session_id.clone();
+
+        let _hook =
+            cua_driver_core::daemon::register_scoped_turn_cleanup_hook(move |sid, reason| {
+                if sid == expected_session && reason == cua_driver_core::daemon::TurnEndReason::Interrupt {
+                    hook_counter.fetch_add(1, Ordering::SeqCst);
+                    cua_driver_core::daemon::TurnCleanupReport {
+                        released_held_inputs: 3,
+                        handles_closed: true,
+                    }
+                } else {
+                    cua_driver_core::daemon::TurnCleanupReport::default()
+                }
+            });
+
+        // Seed cursor input origin for this session.
+        cua_driver_core::agent_cursor::set_input_origin(
+            &session_id,
+            cua_driver_core::agent_cursor::InputOrigin::Human,
+        );
+        assert!(cua_driver_core::agent_cursor::overlay_suppressed(
+            &session_id
+        ));
+
+        let req = DaemonRequest {
+            method: "turn_ended".into(),
+            name: None,
+            args: Some(serde_json::json!({
+                "session_id": session_id,
+                "turn_id": "turn-99",
+                "reason": "interrupt"
+            })),
+            session_id: Some(session_id.clone()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        };
+
+        // First call performs cleanup atomically.
+        let first = handle_turn_ended_request(&ledger, &req, true, &mut trusted_session).await;
+        assert!(first.ok, "first turn_ended failed: {:?}", first.error);
+        let first_outcome: cua_driver_core::daemon::TurnEndedOutcome =
+            serde_json::from_value(first.result.unwrap()).unwrap();
+        assert!(!first_outcome.idempotent_replay);
+        assert_eq!(first_outcome.released_held_inputs, 3);
+        assert!(first_outcome.cursor_parked);
+        assert!(first_outcome.handles_closed);
+        assert_eq!(hook_invocations.load(Ordering::SeqCst), 1);
+        assert!(!cua_driver_core::agent_cursor::overlay_suppressed(
+            &session_id
+        ));
+
+        // Second call with the same (session_id, turn_id) is an idempotent no-op.
+        let second = handle_turn_ended_request(&ledger, &req, true, &mut trusted_session).await;
+        assert!(second.ok, "idempotent replay failed: {:?}", second.error);
+        let second_outcome: cua_driver_core::daemon::TurnEndedOutcome =
+            serde_json::from_value(second.result.unwrap()).unwrap();
+        assert!(second_outcome.idempotent_replay);
+        assert_eq!(second_outcome.released_held_inputs, 0);
+        assert_eq!(second_outcome.released_leases, 0);
+        assert_eq!(hook_invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_ended_rpc_keeps_daemon_running_over_unix_socket() {
+        let directory = tempfile::Builder::new()
+            .prefix("cua-turn-")
+            .tempdir_in("/tmp")
+            .expect("socket dir");
+        let socket = directory.path().join("d.sock");
+        let socket_str = socket.to_str().unwrap().to_owned();
+
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let server_sdk = sdk.clone();
+        let server_socket = socket_str.clone();
+        let server = tokio::spawn(async move {
+            super::run_serve(server_sdk, &server_socket, None)
+                .await
+                .expect("serve");
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(std::time::Instant::now() < deadline, "daemon never bound");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let turn_req = cua_driver_core::daemon::TurnEndedRequest {
+            session_id: "sock-turn-session".into(),
+            turn_id: "turn-1".into(),
+            reason: cua_driver_core::daemon::TurnEndReason::Stop,
+        };
+        let first = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            let req = turn_req.clone();
+            move || cua_driver_core::daemon::send_turn_ended(&s, &req)
+        })
+        .await
+        .unwrap()
+        .expect("first turn_ended over socket");
+        assert!(!first.idempotent_replay);
+        assert!(first.cursor_parked);
+        assert!(first.handles_closed);
+
+        // Idempotent replay over socket.
+        let second = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            let req = turn_req.clone();
+            move || cua_driver_core::daemon::send_turn_ended(&s, &req)
+        })
+        .await
+        .unwrap()
+        .expect("second turn_ended over socket");
+        assert!(second.idempotent_replay);
+
+        // Daemon is still alive and serves metadata after turn_ended.
+        let meta = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            move || cua_driver_core::daemon::request_daemon_metadata(&s)
+        })
+        .await
+        .unwrap()
+        .expect("daemon must stay alive after turn_ended");
+        assert_eq!(meta.pid, std::process::id());
+
+        // Clean shutdown.
+        let shutdown = tokio::task::spawn_blocking({
+            let s = socket_str.clone();
+            move || {
+                super::send_request(
+                    &s,
+                    &DaemonRequest {
+                        method: "shutdown".into(),
+                        name: None,
+                        args: None,
+                        session_id: None,
+                        observation_origin: None,
+                        client_kind: None,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .expect("shutdown");
+        assert!(shutdown.ok);
+        server.await.unwrap();
     }
 }
 
