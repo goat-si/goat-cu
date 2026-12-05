@@ -107,6 +107,11 @@ fn def() -> &'static ToolDef {
                     "maximum": 200,
                     "description": "Ms between characters in the CGEvent fallback. Default 30 (0 for a terminal): one paced key per character. 0 sends characters in batched key events, fast, which some native fields take only the first character of."
                 },
+                "type_budget_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional wall-clock typing budget in milliseconds. When exhausted mid-string, typing halts immediately and returns a partial result with the exact delivered character count."
+                },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id types into the frontmost app." },
                 "delivery_mode": {
                     "type": "string",
@@ -188,6 +193,10 @@ impl Tool for TypeTextTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
+            let type_budget_ms = input.type_budget_ms;
+            if type_budget_ms == Some(0) {
+                return super::invalid_arguments("type_text.type_budget_ms must be at least 1.");
+            }
             let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
                 .into_owned();
             if let Err(refusal) = crate::save_panel::guard_frontmost_action(
@@ -240,33 +249,38 @@ impl Tool for TypeTextTool {
             let prompt = PromptInput::from_args(&args);
             let result = latency::spawn_action_blocking(move || {
                 crate::input::escape_abort::capture(|| {
-                    super::not_editable::desktop_dispatch_guard(checked_pid, true)?;
-                    crate::input::keyboard::type_text_global_with_guard(
-                        prompt,
-                        &text,
-                        delay_ms,
-                        || {
-                            // The focused-element read can be slow: the pid is
-                            // checked again AFTER it, so a switch during that read
-                            // cannot redirect the next character.
-                            crate::apps::frontmost_pid() == Some(checked_pid)
-                                && unsafe {
-                                    super::not_editable::sync_focused_cell_allows(checked_pid, None)
-                                }
-                                && crate::apps::frontmost_pid() == Some(checked_pid)
-                                && initial_focus
-                                    .as_ref()
-                                    .map(|el| {
-                                        crate::input::ax_actions::is_element_focused(
+                    crate::input::keyboard::with_type_budget(type_budget_ms, || {
+                        super::not_editable::desktop_dispatch_guard(checked_pid, true)?;
+                        crate::input::keyboard::type_text_global_with_guard(
+                            prompt,
+                            &text,
+                            delay_ms,
+                            || {
+                                // The focused-element read can be slow: the pid is
+                                // checked again AFTER it, so a switch during that read
+                                // cannot redirect the next character.
+                                crate::apps::frontmost_pid() == Some(checked_pid)
+                                    && unsafe {
+                                        super::not_editable::sync_focused_cell_allows(
                                             checked_pid,
-                                            el.as_ptr(),
+                                            None,
                                         )
-                                    })
-                                    .unwrap_or(false)
-                                && crate::apps::frontmost_pid() == Some(checked_pid)
-                        },
-                        posted_ref.as_ref(),
-                    )
+                                    }
+                                    && crate::apps::frontmost_pid() == Some(checked_pid)
+                                    && initial_focus
+                                        .as_ref()
+                                        .map(|el| {
+                                            crate::input::ax_actions::is_element_focused(
+                                                checked_pid,
+                                                el.as_ptr(),
+                                            )
+                                        })
+                                        .unwrap_or(false)
+                                    && crate::apps::frontmost_pid() == Some(checked_pid)
+                            },
+                            posted_ref.as_ref(),
+                        )
+                    })
                 })
             })
             .await;
@@ -275,6 +289,14 @@ impl Tool for TypeTextTool {
                 Err(err) => (Err(err), false),
             };
             if let Ok(Err(error)) = &result {
+                if let Some(exhausted) =
+                    error.downcast_ref::<crate::input::keyboard::TypeBudgetExhausted>()
+                {
+                    return crate::input::escape_abort::annotate(
+                        type_budget_exhausted_result(*exhausted, true, true),
+                        escape_unavailable,
+                    );
+                }
                 if let Some(refusal) = crate::input::escape_abort::tool_result(error) {
                     return crate::input::escape_abort::annotate(refusal, escape_unavailable);
                 }
@@ -369,6 +391,30 @@ impl Tool for TypeTextTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let type_budget_ms = match args.get("type_budget_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(ms) if ms >= 1 => Some(ms),
+                _ => {
+                    return super::invalid_arguments(
+                        "type_text.type_budget_ms must be a positive integer (>= 1).",
+                    );
+                }
+            },
+        };
+        // Validate coordinate arguments BEFORE any focus or key-window spoofing.
+        let has_x_arg = args.get("x").is_some_and(|v| !v.is_null());
+        let has_y_arg = args.get("y").is_some_and(|v| !v.is_null());
+        if has_x_arg != has_y_arg {
+            return super::invalid_arguments("type_text requires both x and y when specifying coordinates.");
+        }
+        if has_x_arg {
+            let x_ok = args.get("x").and_then(Value::as_f64).is_some_and(f64::is_finite);
+            let y_ok = args.get("y").and_then(Value::as_f64).is_some_and(f64::is_finite);
+            if !x_ok || !y_ok {
+                return super::invalid_arguments("type_text coordinates x and y must be finite numbers.");
+            }
+        }
         // Strip trailing agent-protocol closing tags — see
         // cua_driver_core::text_sanitize docs for rationale.
         let text =
@@ -710,29 +756,31 @@ impl Tool for TypeTextTool {
             || async move {
                 latency::spawn_action_blocking(move || {
                     let _native_guard = native_guard;
-                    type_text_blocking(
-                        pid,
-                        &text_clone,
-                        element_ptr,
-                        delay_ms,
-                        is_terminal_target,
-                        KeyboardRoute {
-                            delivery_mode,
-                            window_id,
-                            keyboard_policy: blocking_policy,
-                            explicit_target: element_ptr.is_some() || used_pixel_focus,
-                            key_window_confirmed: false,
-                            replace,
-                            force_key_events: replace,
-                            chromium_native_candidate,
-                            prior,
-                            focused_key_route: !delivery_mode.is_foreground()
-                                && element_ptr.is_some()
-                                && crate::input::skylight::is_focus_without_raise_available(),
-                            prompt,
-                            under_lock,
-                        },
-                    )
+                    crate::input::keyboard::with_type_budget(type_budget_ms, || {
+                        type_text_blocking(
+                            pid,
+                            &text_clone,
+                            element_ptr,
+                            delay_ms,
+                            is_terminal_target,
+                            KeyboardRoute {
+                                delivery_mode,
+                                window_id,
+                                keyboard_policy: blocking_policy,
+                                explicit_target: element_ptr.is_some() || used_pixel_focus,
+                                key_window_confirmed: false,
+                                replace,
+                                force_key_events: replace,
+                                chromium_native_candidate,
+                                prior,
+                                focused_key_route: !delivery_mode.is_foreground()
+                                    && element_ptr.is_some()
+                                    && crate::input::skylight::is_focus_without_raise_available(),
+                                prompt,
+                                under_lock,
+                            },
+                        )
+                    })
                 })
                 .await
             },
@@ -786,7 +834,15 @@ impl Tool for TypeTextTool {
                 element_ptr,
                 &changes.result_suffix(),
             ),
-            Ok(Err(e)) => text_delivery_failure("type_text failed", &e),
+            Ok(Err(e)) => {
+                if let Some(exhausted) =
+                    e.downcast_ref::<crate::input::keyboard::TypeBudgetExhausted>()
+                {
+                    type_budget_exhausted_result(*exhausted, delivery_mode.is_foreground(), false)
+                } else {
+                    text_delivery_failure("type_text failed", &e)
+                }
+            }
             Err(e) => ToolResult::error(format!(
                 "Text worker failed: {e}; delivery is unknown. Read fresh state before retrying."
             ))
@@ -1102,8 +1158,67 @@ fn type_text_outcome_result_full(
 
 /// The error result for a failed text delivery. A paste that failed after its
 /// Cmd+V went out may already be in the field: it says so as
+/// Structured partial result when `type_budget_ms` expires mid-string.
+pub(crate) fn type_budget_exhausted_result(
+    exhausted: crate::input::keyboard::TypeBudgetExhausted,
+    foreground: bool,
+    desktop: bool,
+) -> ToolResult {
+    use cua_driver_core::action_record::{
+        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
+        EvidenceKind, RequestedDelivery,
+    };
+    let transport = if desktop || foreground {
+        ActionTransport::MacosCgEventHid
+    } else {
+        ActionTransport::MacosCgEventPid
+    };
+    let requested = if desktop || foreground {
+        RequestedDelivery::Foreground
+    } else {
+        RequestedDelivery::Background
+    };
+    let actual = if desktop || foreground {
+        ActualDelivery::Foreground
+    } else {
+        ActualDelivery::Background
+    };
+    let record = ActionExecutionRecord::builder(ActionEffect::Partial, transport, requested)
+        .actual_delivery(actual)
+        .delivered_count(exhausted.chars_delivered as u32)
+        .evidence(ActionEvidence {
+            kind: EvidenceKind::NativeApiResult,
+            detail: format!(
+                "typing budget of {} ms expired after {} character(s) were delivered",
+                exhausted.budget_ms, exhausted.chars_delivered
+            ),
+        })
+        .build()
+        .expect("type_budget_exhausted partial record is valid");
+    ToolResult::error(format!(
+        "type_text halted: typing budget of {} ms exhausted after delivering {} character(s). \
+         Read fresh state before typing the remainder.",
+        exhausted.budget_ms, exhausted.chars_delivered
+    ))
+    .with_structured(serde_json::json!({
+        "code": "type_budget_exhausted",
+        "effect": "partial",
+        "dispatched": exhausted.chars_delivered > 0,
+        "chars_delivered": exhausted.chars_delivered,
+        "delivered_count": exhausted.chars_delivered,
+        "type_budget_ms": exhausted.budget_ms,
+    }))
+    .with_action_record(record)
+}
+
 /// `effect:"unverifiable"`, so the caller reads the field before typing again.
 pub(crate) fn text_delivery_failure(prefix: &str, error: &anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::focus_arbiter::user_typing_tool_result(error) {
+        return refusal;
+    }
+    if let Some(exhausted) = error.downcast_ref::<crate::input::keyboard::TypeBudgetExhausted>() {
+        return type_budget_exhausted_result(*exhausted, false, false);
+    }
     if let Some(refusal) = crate::input::escape_abort::tool_result(error) {
         return refusal;
     }
@@ -6895,7 +7010,7 @@ pub(super) async fn acquire_key_scope_with_evidence(
         let _span =
             crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
         if skylight::is_focus_without_raise_available() {
-            skylight::enter_exact_window_key_inline_detailed(pid, wid).map(Some)
+            skylight::enter_exact_window_key_checked(pid, wid).map(Some)
         } else {
             Ok(None)
         }
@@ -6903,7 +7018,13 @@ pub(super) async fn acquire_key_scope_with_evidence(
     .await;
     match result {
         Ok(Ok(scope)) => Ok(scope),
-        Ok(Err(error)) => Err(key_scope_entry_failure(error)),
+        Ok(Err(skylight::KeyScopeFailure::UserTyping { refusal, .. })) => {
+            Err(refusal.to_tool_result())
+        }
+        Ok(Err(skylight::KeyScopeFailure::OffSpaceWouldFront { pid, window_id })) => {
+            Err(super::off_space_would_front_refusal(pid, window_id, "type_text"))
+        }
+        Ok(Err(skylight::KeyScopeFailure::Entry(error))) => Err(key_scope_entry_failure(error)),
         Err(error) => Err(key_scope_focus_failure(
             KeyScopeFocusAttempt::WorkerFailed(error.to_string()),
             cua_driver_core::mutation::PriorInput::MayHaveDelivered,
@@ -6984,5 +7105,43 @@ mod key_scope_outcome_tests {
             result.disposition.unwrap(),
             cua_driver_contract::ErrorDisposition::SUSPECTED_NOOP
         );
+    }
+
+    #[test]
+    fn type_budget_exhausted_result_reports_partial_effect_and_exact_chars() {
+        let result = super::type_budget_exhausted_result(
+            crate::input::keyboard::TypeBudgetExhausted {
+                chars_delivered: 5,
+                budget_ms: 120,
+            },
+            false,
+            false,
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured partial result");
+        assert_eq!(structured["code"], "type_budget_exhausted");
+        assert_eq!(structured["effect"], "partial");
+        assert_eq!(structured["dispatched"], true);
+        assert_eq!(structured["chars_delivered"], 5);
+        assert_eq!(structured["type_budget_ms"], 120);
+        let record = result.action_record.expect("ActionExecutionRecord attached");
+        assert_eq!(
+            record.effect,
+            cua_driver_core::action_record::ActionEffect::Partial
+        );
+        assert_eq!(record.delivered_count, Some(5));
+    }
+
+    #[test]
+    fn secure_input_gate_refuses_pre_dispatch_when_active() {
+        assert!(super::super::refuse_if_secure_input_active("click").is_ok());
+        crate::input::keyboard::with_test_secure_input(true, || {
+            let err = super::super::refuse_if_secure_input_active("drag")
+                .expect_err("secure input must refuse");
+            let structured = err.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], "secure_input_active");
+            assert_eq!(structured["dispatched"], false);
+            assert_eq!(structured["effect"], "refused");
+        });
     }
 }

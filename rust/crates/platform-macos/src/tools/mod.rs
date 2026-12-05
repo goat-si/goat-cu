@@ -1124,29 +1124,97 @@ pub(crate) fn key_scope_or_refusal(
     key_scope_or_refusal_with_eligibility(pid, wid, false)
 }
 
+/// Refusal code when macOS Secure Event Input (`IsSecureEventInputEnabled()`)
+/// is active and an action would front a window or enter a system drag session.
+pub(crate) const SECURE_INPUT_ACTIVE: &str = "secure_input_active";
+
+/// Refusal code when a background action targets an off-Space window and would
+/// involuntarily front or switch macOS Spaces.
+pub(crate) const OFF_SPACE_WOULD_FRONT_REFUSED: &str = "off_space_would_front_refused";
+
+/// Refuse before fronting a target or entering a system drag session when
+/// macOS Secure Event Input is active.
+pub(crate) fn refuse_if_secure_input_active(action: &str) -> Result<(), ToolResult> {
+    if crate::input::keyboard::secure_event_input_active() {
+        return Err(
+            ToolResult::error(format!(
+                "{action} refused: macOS Secure Event Input is active (password or protected \
+                 input session in progress); nothing was dispatched."
+            ))
+            .with_structured(serde_json::json!({
+                "code": SECURE_INPUT_ACTIVE,
+                "effect": "refused",
+                "dispatched": false,
+                "action": action,
+            }))
+            .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
+        );
+    }
+    Ok(())
+}
+
+/// Structured refusal when a background action would involuntarily front or
+/// switch Spaces for an off-Space target window.
+pub(crate) fn off_space_would_front_refusal(
+    pid: i32,
+    window_id: u32,
+    action: &str,
+) -> ToolResult {
+    ToolResult::error(format!(
+        "{action} refused: window {window_id} of pid {pid} is on another Space; background \
+         delivery cannot run without involuntarily fronting or switching Spaces. Switch to that \
+         Space or pass delivery_mode:\"foreground\" if the user allows it."
+    ))
+    .with_structured(serde_json::json!({
+        "code": OFF_SPACE_WOULD_FRONT_REFUSED,
+        "effect": "refused",
+        "dispatched": false,
+        "pid": pid,
+        "window_id": window_id,
+        "action": action,
+    }))
+    .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED)
+}
+
 fn key_scope_or_refusal_with_eligibility(
     pid: i32,
     wid: u32,
     eligible: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    let result = if eligible && crate::input::skylight::is_focus_without_raise_available() {
-        crate::input::skylight::enter_untargeted_key_scope(pid, wid)
-            .map(Some)
-            .map_err(|error| error.reason)
+    use crate::input::skylight::{
+        enter_exact_window_key_checked, enter_untargeted_key_scope_checked, KeyScopeFailure,
+    };
+    if !crate::input::skylight::is_available() {
+        return Err(pre_dispatch_refusal(
+            WINDOW_NOT_KEY,
+            crate::input::skylight::KEY_POST_SPI_UNAVAILABLE.to_owned(),
+        ));
+    }
+    if !crate::input::skylight::is_focus_without_raise_available() {
+        return Ok(None);
+    }
+    let result = if eligible {
+        enter_untargeted_key_scope_checked(pid, wid)
     } else {
-        key_scope(pid, Some(wid))
+        enter_exact_window_key_checked(pid, wid)
     };
     match result {
-        Ok(scope) => Ok(scope),
-        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
+        Ok(scope) => Ok(Some(scope)),
+        Err(KeyScopeFailure::UserTyping { refusal, .. }) => Err(refusal.to_tool_result()),
+        Err(KeyScopeFailure::OffSpaceWouldFront { pid, window_id }) => {
+            Err(off_space_would_front_refusal(pid, window_id, "key_scope"))
+        }
+        Err(KeyScopeFailure::Entry(_))
+            if crate::input::skylight::windowserver_connection_invalid() =>
+        {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Err(reason) => Err(background_refusal_result(
+        Err(KeyScopeFailure::Entry(error)) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
                 code: WINDOW_NOT_KEY,
-                reason,
+                reason: error.reason,
                 advice: Some("foreground"),
             },
         )),

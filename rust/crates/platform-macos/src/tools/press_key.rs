@@ -555,6 +555,9 @@ fn semantic_perform_error(error: anyhow::Error) -> ToolResult {
 }
 
 pub(super) fn delivery_failed(error: anyhow::Error) -> ToolResult {
+    if let Some(refusal) = crate::focus_arbiter::user_typing_tool_result(&error) {
+        return refusal;
+    }
     if let Some(refusal) = crate::input::escape_abort::tool_result(&error) {
         return refusal;
     }

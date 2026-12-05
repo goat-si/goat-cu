@@ -1016,10 +1016,23 @@ pub struct TypeTextInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
+    /// Optional wall-clock typing budget in milliseconds. When exhausted mid-string, typing
+    /// halts immediately and returns a partial result with the exact delivered character count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "positive_integer_schema")]
+    #[uniffi(default = None)]
+    pub type_budget_ms: Option<u64>,
 }
 
 impl ToolInput for TypeTextInput {
     const TOOL_NAME: &'static str = "type_text";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.type_budget_ms == Some(0) {
+            return Err("type_budget_ms must be at least 1".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -1332,5 +1345,32 @@ mod tests {
             effects["properties"]["trail"]["enum"],
             json!(["on", "off", "default"])
         );
+    }
+
+    #[test]
+    fn type_text_input_supports_optional_positive_type_budget_ms() {
+        let bare: TypeTextInput = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        assert_eq!(bare.type_budget_ms, None);
+        assert!(bare.validate().is_ok());
+
+        let budgeted: TypeTextInput =
+            serde_json::from_value(json!({ "text": "hello", "type_budget_ms": 500 })).unwrap();
+        assert_eq!(budgeted.type_budget_ms, Some(500));
+        assert!(budgeted.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(&budgeted).unwrap(),
+            json!({ "text": "hello", "type_budget_ms": 500 })
+        );
+
+        let zero: TypeTextInput =
+            serde_json::from_value(json!({ "text": "hello", "type_budget_ms": 0 })).unwrap();
+        assert!(zero.validate().is_err());
+
+        let schema = TypeTextInput::input_schema();
+        assert_eq!(schema["properties"]["type_budget_ms"]["type"], "integer");
+        assert_eq!(schema["properties"]["type_budget_ms"]["minimum"], 1);
+        assert!(schema["properties"]["type_budget_ms"]["description"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty()));
     }
 }

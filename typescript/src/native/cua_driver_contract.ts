@@ -7285,7 +7285,12 @@ export type TypeTextInput = {
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
      */
-    session?: string
+    session?: string,
+    /**
+     * Optional wall-clock typing budget in milliseconds. When exhausted mid-string, typing
+     * halts immediately and returns a partial result with the exact delivered character count.
+     */
+    typeBudgetMs?: bigint
 }
 
 /**
@@ -7293,6 +7298,7 @@ export type TypeTextInput = {
  */
 export const TypeTextInput = (() => {
     const defaults = () => ({
+        typeBudgetMs: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<TypeTextInput, ReturnType<typeof defaults>>(defaults);
@@ -7312,7 +7318,8 @@ const FfiConverterTypeTypeTextInput = (() => {
                 text: FfiConverterString.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
                 scope: FfiConverterOptionalTypeDesktopScope.read(from),
-                session: FfiConverterOptionalString.read(from)
+                session: FfiConverterOptionalString.read(from),
+                typeBudgetMs: FfiConverterOptionalUInt64.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -7320,12 +7327,14 @@ const FfiConverterTypeTypeTextInput = (() => {
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
             FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
+            FfiConverterOptionalUInt64.write(value.typeBudgetMs, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.text) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
              FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
-             FfiConverterOptionalString.allocationSize(value.session);
+             FfiConverterOptionalString.allocationSize(value.session) +
+             FfiConverterOptionalUInt64.allocationSize(value.typeBudgetMs);
 
         }
     };

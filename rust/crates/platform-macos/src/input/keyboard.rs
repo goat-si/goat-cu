@@ -124,8 +124,162 @@ fn text_target_may_be_secret(pid: Option<i32>) -> bool {
     secure_event_input || focus_may_take_a_secret(false, focused_field_meta(pid).as_ref())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SECURE_INPUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_secure_input<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SECURE_INPUT.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_SECURE_INPUT.with(|slot| slot.replace(Some(active)));
+    let _reset = Reset(prev);
+    f()
+}
+
 pub(crate) fn secure_event_input_active() -> bool {
-    (unsafe { IsSecureEventInputEnabled() }) != 0
+    #[cfg(test)]
+    {
+        TEST_SECURE_INPUT.with(|slot| slot.get().unwrap_or(false))
+    }
+    #[cfg(not(test))]
+    {
+        (unsafe { IsSecureEventInputEnabled() }) != 0
+    }
+}
+
+/// Typed error returned when an explicit `type_budget_ms` wall-clock budget
+/// expires mid-string. Callers halt immediately and surface `ActionEffect::Partial`
+/// with the exact delivered character count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "typing budget of {budget_ms} ms exhausted after delivering {chars_delivered} character(s)"
+)]
+pub struct TypeBudgetExhausted {
+    pub chars_delivered: usize,
+    pub budget_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTypeBudget {
+    deadline: std::time::Instant,
+    budget_ms: u64,
+}
+
+std::thread_local! {
+    static ACTIVE_TYPE_BUDGET: std::cell::Cell<Option<ActiveTypeBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope a wall-clock typing budget (`type_budget_ms`) across the current thread's
+/// keyboard synthesis calls. Restored unconditionally on exit or panic.
+pub fn with_type_budget<R>(budget_ms: Option<u64>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ActiveTypeBudget>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_TYPE_BUDGET.with(|slot| slot.set(self.0));
+        }
+    }
+    let next = budget_ms.map(|ms| ActiveTypeBudget {
+        deadline: std::time::Instant::now() + std::time::Duration::from_millis(ms),
+        budget_ms: ms,
+    });
+    let prev = ACTIVE_TYPE_BUDGET.with(|slot| slot.replace(next));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn active_type_budget() -> Option<ActiveTypeBudget> {
+    ACTIVE_TYPE_BUDGET.with(|slot| slot.get())
+}
+
+fn check_type_budget_at(
+    now: std::time::Instant,
+    budget: Option<ActiveTypeBudget>,
+    chars_delivered: usize,
+) -> Result<(), TypeBudgetExhausted> {
+    if let Some(budget) = budget {
+        if now >= budget.deadline {
+            return Err(TypeBudgetExhausted {
+                chars_delivered,
+                budget_ms: budget.budget_ms,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_type_budget(chars_delivered: usize) -> anyhow::Result<()> {
+    check_type_budget_at(
+        std::time::Instant::now(),
+        active_type_budget(),
+        chars_delivered,
+    )
+    .map_err(anyhow::Error::new)
+}
+
+/// Sleep up to `duration`, clamping to any active typing budget so expiry halts
+/// promptly instead of overshooting by a full inter-character delay.
+fn sleep_within_type_budget(
+    duration: std::time::Duration,
+    chars_delivered: usize,
+) -> anyhow::Result<()> {
+    if duration.is_zero() {
+        return check_type_budget(chars_delivered);
+    }
+    if let Some(budget) = active_type_budget() {
+        let now = std::time::Instant::now();
+        let Some(remaining) = budget.deadline.checked_duration_since(now) else {
+            return Err(anyhow::Error::new(TypeBudgetExhausted {
+                chars_delivered,
+                budget_ms: budget.budget_ms,
+            }));
+        };
+        if remaining <= duration {
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+            return Err(anyhow::Error::new(TypeBudgetExhausted {
+                chars_delivered,
+                budget_ms: budget.budget_ms,
+            }));
+        }
+    }
+    std::thread::sleep(duration);
+    Ok(())
+}
+
+/// Pure testable character-typing loop with wall-clock budget enforcement.
+/// Stops immediately once `now() >= deadline`, returning exact `chars_delivered`.
+#[cfg(test)]
+fn drive_budgeted_chars<F, C>(
+    text: &str,
+    budget_ms: u64,
+    start: std::time::Instant,
+    mut now: C,
+    mut send_char: F,
+) -> Result<usize, TypeBudgetExhausted>
+where
+    C: FnMut() -> std::time::Instant,
+    F: FnMut(char),
+{
+    let deadline = start + std::time::Duration::from_millis(budget_ms);
+    let active = Some(ActiveTypeBudget {
+        deadline,
+        budget_ms,
+    });
+    let mut delivered = 0usize;
+    for ch in text.chars() {
+        check_type_budget_at(now(), active, delivered)?;
+        send_char(ch);
+        delivered += 1;
+    }
+    Ok(delivered)
 }
 
 /// Deliver `text` either as pasteboard runs split around control keys, or as
@@ -667,6 +821,7 @@ pub fn type_text_batched(pid: i32, text: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut sent = 0;
     for chunk in plan_chunks(text) {
+        check_type_budget(sent)?;
         let (down, up, chars) = match chunk {
             TypingChunk::Text(run) => {
                 key_events(&source, 0, Some(run)).map(|(down, up)| (down, up, run.chars().count()))
@@ -679,8 +834,8 @@ pub fn type_text_batched(pid: i32, text: &str) -> anyhow::Result<()> {
         post_keyboard_event(pid, &down);
         key_gap_sleep();
         post_keyboard_event(pid, &up);
-        key_gap_sleep();
         sent += chars;
+        sleep_within_type_budget(key_gap(), sent)?;
     }
     Ok(())
 }
@@ -710,16 +865,22 @@ fn type_text_chars_to_pid(
     text: &str,
     inter_char_delay_ms: u64,
 ) -> anyhow::Result<()> {
+    let total = text.chars().count();
     for (sent, ch) in text.chars().enumerate() {
+        check_type_budget(sent)?;
         let (down, up) =
             char_key_events(source, ch).map_err(|error| key_construction_error(error, sent))?;
         post_keyboard_event(pid, &down);
         key_gap_sleep();
         post_keyboard_event(pid, &up);
-        if inter_char_delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
-        } else {
-            key_gap_sleep();
+        let delivered = sent + 1;
+        if delivered < total {
+            let pause = if inter_char_delay_ms > 0 {
+                std::time::Duration::from_millis(inter_char_delay_ms)
+            } else {
+                key_gap()
+            };
+            sleep_within_type_budget(pause, delivered)?;
         }
     }
     Ok(())
@@ -776,7 +937,9 @@ pub(crate) fn offset_posted(mut error: anyhow::Error, prior: usize) -> anyhow::E
     if prior == 0 {
         return error;
     }
-    if let Some(uncertain) = error.downcast_mut::<KeyDeliveryUncertain>() {
+    if let Some(budget) = error.downcast_mut::<TypeBudgetExhausted>() {
+        budget.chars_delivered += prior;
+    } else if let Some(uncertain) = error.downcast_mut::<KeyDeliveryUncertain>() {
         uncertain.posted += prior;
     } else if let Some(abort) = error.downcast_mut::<DesktopSequenceAbort>() {
         abort.posted += prior;
@@ -809,6 +972,7 @@ pub(crate) fn type_text_while_with_paste(
     let mut sent = 0;
     if inter_char_delay_ms == 0 {
         for chunk in plan_chunks(text) {
+            check_type_budget(sent)?;
             let (down, up, chars) = match chunk {
                 TypingChunk::Text(run) => {
                     let (down, up) = key_events(&source, 0, Some(run))
@@ -828,8 +992,8 @@ pub(crate) fn type_text_while_with_paste(
             submit_down();
             key_gap_sleep();
             post_keyboard_event(pid, &up);
-            key_gap_sleep();
             sent += chars;
+            sleep_within_type_budget(key_gap(), sent)?;
         }
         return Ok(sent);
     }
@@ -844,7 +1008,7 @@ pub(crate) fn type_text_while_with_paste(
     };
     let result = deliver_text_runs(
         text,
-        || allow_paste && !text_target_may_be_secret(Some(pid)),
+        || allow_paste && active_type_budget().is_none() && !text_target_may_be_secret(Some(pid)),
         |run| {
             if !guard.borrow_mut()() {
                 return Err(stopped());
@@ -875,7 +1039,9 @@ pub(crate) fn type_text_while_with_paste(
             Ok(())
         },
         |run| {
-            for ch in run.chars() {
+            let total = run.chars().count();
+            for (idx, ch) in run.chars().enumerate() {
+                check_type_budget(posted.get())?;
                 let (down, up) = char_key_events(&source, ch)
                     .map_err(|error| key_construction_error(error, posted.get()))?;
                 let submit_down = prepare_keyboard_event(pid, &down);
@@ -886,11 +1052,17 @@ pub(crate) fn type_text_while_with_paste(
                 key_gap_sleep();
                 post_keyboard_event(pid, &up);
                 posted.set(posted.get() + 1);
-                std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
+                if idx + 1 < total {
+                    sleep_within_type_budget(
+                        std::time::Duration::from_millis(inter_char_delay_ms),
+                        posted.get(),
+                    )?;
+                }
             }
             Ok(())
         },
         |ch| {
+            check_type_budget(posted.get())?;
             let (down, up) = char_key_events(&source, ch)
                 .map_err(|error| key_construction_error(error, posted.get()))?;
             let submit_down = prepare_keyboard_event(pid, &down);
@@ -1427,7 +1599,7 @@ pub fn type_text_global_with_guard(
     let guard = std::cell::RefCell::new(guard);
     deliver_text_runs(
         text,
-        || !text_target_may_be_secret(None),
+        || active_type_budget().is_none() && !text_target_may_be_secret(None),
         |run_text| {
             check_abort()?;
             if !guard.borrow_mut()() {
@@ -1467,8 +1639,10 @@ pub fn type_text_global_with_guard(
             Ok(())
         },
         |run_text| {
-            for ch in run_text.chars() {
+            let total = run_text.chars().count();
+            for (idx, ch) in run_text.chars().enumerate() {
                 check_abort()?;
+                check_type_budget(posted.load(std::sync::atomic::Ordering::SeqCst))?;
                 if !guard.borrow_mut()() {
                     return Err(anyhow::Error::new(DesktopSequenceAbort {
                         posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1485,22 +1659,51 @@ pub fn type_text_global_with_guard(
                 post_hid_key(&down);
                 let woke_early = !run.sleep(key_gap());
                 post_hid_key(&up);
-                posted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if woke_early
-                    || !run.sleep(
-                        std::time::Duration::from_millis(inter_char_delay_ms).max(key_gap()),
-                    )
-                {
+                let delivered = posted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if woke_early {
                     return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                        inserted: posted.load(std::sync::atomic::Ordering::SeqCst),
+                        inserted: delivered,
                         released: Vec::new(),
                     }));
+                }
+                if idx + 1 < total {
+                    check_type_budget(delivered)?;
+                    let pause =
+                        std::time::Duration::from_millis(inter_char_delay_ms).max(key_gap());
+                    if let Some(budget) = active_type_budget() {
+                        let now = std::time::Instant::now();
+                        let Some(rem) = budget.deadline.checked_duration_since(now) else {
+                            return Err(anyhow::Error::new(TypeBudgetExhausted {
+                                chars_delivered: delivered,
+                                budget_ms: budget.budget_ms,
+                            }));
+                        };
+                        if rem <= pause {
+                            if !rem.is_zero() && !run.sleep(rem) {
+                                return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                                    inserted: delivered,
+                                    released: Vec::new(),
+                                }));
+                            }
+                            return Err(anyhow::Error::new(TypeBudgetExhausted {
+                                chars_delivered: delivered,
+                                budget_ms: budget.budget_ms,
+                            }));
+                        }
+                    }
+                    if !run.sleep(pause) {
+                        return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
+                            inserted: delivered,
+                            released: Vec::new(),
+                        }));
+                    }
                 }
             }
             Ok(())
         },
         |ch| {
             check_abort()?;
+            check_type_budget(posted.load(std::sync::atomic::Ordering::SeqCst))?;
             if !guard.borrow_mut()() {
                 return Err(anyhow::Error::new(DesktopSequenceAbort {
                     posted: posted.load(std::sync::atomic::Ordering::SeqCst),
@@ -1552,11 +1755,13 @@ pub fn type_text_physical_global(
         .map(physical_text_events)
         .collect::<anyhow::Result<Vec<_>>>()?;
     let run = super::escape_abort::ForegroundRun::new();
-    let mut inserted = 0usize;
-    for events in event_groups {
+    let mut chars_delivered = 0usize;
+    let total_chars = event_groups.len();
+    for (char_idx, events) in event_groups.into_iter().enumerate() {
+        check_type_budget(chars_delivered)?;
         if run.aborted() {
             return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                inserted,
+                inserted: chars_delivered,
                 released: Vec::new(),
             }));
         }
@@ -1584,7 +1789,7 @@ pub fn type_text_physical_global(
                     }
                 }
                 return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                    inserted,
+                    inserted: chars_delivered,
                     released,
                 }));
             }
@@ -1593,7 +1798,6 @@ pub fn type_text_physical_global(
                 held_codes.push(code);
             }
             post_hid_key(&cg_event);
-            inserted += 1;
             if !down {
                 super::held_journal::note_up(super::held_journal::HeldInput::Key { code });
                 if let Some(pos) = held_codes.iter().rposition(|c| *c == code) {
@@ -1602,23 +1806,26 @@ pub fn type_text_physical_global(
             }
             if !run.sleep(key_gap()) && held_codes.is_empty() {
                 return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                    inserted,
+                    inserted: chars_delivered,
                     released: Vec::new(),
                 }));
             }
         }
+        chars_delivered += 1;
         if run.aborted() {
             return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                inserted,
+                inserted: chars_delivered,
                 released: Vec::new(),
             }));
         }
-        let extra = std::time::Duration::from_millis(inter_char_delay_ms).saturating_sub(key_gap());
-        if !extra.is_zero() && !run.sleep(extra) {
-            return Err(anyhow::Error::new(super::escape_abort::StrokeAborted {
-                inserted,
-                released: Vec::new(),
-            }));
+        if char_idx + 1 < total_chars {
+            let extra =
+                std::time::Duration::from_millis(inter_char_delay_ms).saturating_sub(key_gap());
+            if !extra.is_zero() {
+                sleep_within_type_budget(extra, chars_delivered)?;
+            } else {
+                check_type_budget(chars_delivered)?;
+            }
         }
     }
     Ok(())
@@ -3741,6 +3948,68 @@ mod chunk_tests {
     #[test]
     fn empty_text_is_no_chunks() {
         assert!(plan_chunks("").is_empty());
+    }
+
+    #[test]
+    fn type_budget_halts_mid_string_with_exact_chars_delivered() {
+        let start = std::time::Instant::now();
+        let elapsed_ms = std::cell::Cell::new(0u64);
+        let mut delivered = String::new();
+        let err = drive_budgeted_chars(
+            "abcdef",
+            50,
+            start,
+            || start + std::time::Duration::from_millis(elapsed_ms.get()),
+            |ch| {
+                delivered.push(ch);
+                elapsed_ms.set(elapsed_ms.get() + 20);
+            },
+        )
+        .expect_err("budget must expire mid-string");
+        // Sent at t=0 ('a'), t=20 ('b'), t=40 ('c'); at t=60 >= 50 -> stops before 'd'.
+        assert_eq!(delivered, "abc");
+        assert_eq!(
+            err,
+            TypeBudgetExhausted {
+                chars_delivered: 3,
+                budget_ms: 50,
+            }
+        );
+    }
+
+    #[test]
+    fn with_type_budget_restores_previous_scope_and_offset_accumulates() {
+        assert!(active_type_budget().is_none());
+        with_type_budget(Some(250), || {
+            assert_eq!(active_type_budget().map(|b| b.budget_ms), Some(250));
+            with_type_budget(None, || {
+                assert!(active_type_budget().is_none());
+            });
+            assert_eq!(active_type_budget().map(|b| b.budget_ms), Some(250));
+        });
+        assert!(active_type_budget().is_none());
+
+        let err = offset_posted(
+            anyhow::Error::new(TypeBudgetExhausted {
+                chars_delivered: 4,
+                budget_ms: 100,
+            }),
+            7,
+        );
+        let exhausted = err
+            .downcast_ref::<TypeBudgetExhausted>()
+            .expect("TypeBudgetExhausted preserved");
+        assert_eq!(exhausted.chars_delivered, 11);
+        assert_eq!(exhausted.budget_ms, 100);
+    }
+
+    #[test]
+    fn secure_input_test_seam_drives_gate_without_live_carbon_call() {
+        assert!(!secure_event_input_active());
+        with_test_secure_input(true, || {
+            assert!(secure_event_input_active());
+        });
+        assert!(!secure_event_input_active());
     }
 }
 

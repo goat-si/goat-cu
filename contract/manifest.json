@@ -7954,6 +7954,11 @@
           },
           "text": {
             "type": "string"
+          },
+          "type_budget_ms": {
+            "description": "Optional wall-clock typing budget in milliseconds. When exhausted mid-string, typing\nhalts immediately and returns a partial result with the exact delivered character count.",
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [

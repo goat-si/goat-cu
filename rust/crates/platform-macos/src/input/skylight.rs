@@ -335,6 +335,11 @@ fn hand_back_outcome(posts: Option<RecordPosts>, confirmed: impl FnOnce() -> boo
 /// environment is [`LiveKeyEnv`]; tests drive the same code with a fake.
 trait KeyEnv {
     fn post_spi_available(&self) -> bool;
+    /// Physical-keydown collision guard evaluated before and after key-window
+    /// priming. Defaults to `Ok(())` for existing unit-test fakes.
+    fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
+        Ok(())
+    }
     /// Whether `pid` requires an `AXFocusedUIElement` window match before
     /// `AXFocusedWindow == target` can skip key-window record priming.
     /// Defaults to `true` (strict VCL/CUA-1767 semantics) for existing fakes.
@@ -450,6 +455,9 @@ fn take_key_post_since(pid: pid_t, since: std::time::Instant) -> Option<std::tim
 impl KeyEnv for LiveKeyEnv {
     fn post_spi_available(&self) -> bool {
         is_available()
+    }
+    fn check_user_typing(&self) -> Result<(), crate::focus_arbiter::UserActivelyTyping> {
+        crate::focus_arbiter::check_user_actively_typing()
     }
     fn requires_element_prime(&self, pid: pid_t) -> bool {
         pid_requires_element_prime(pid)
@@ -1529,6 +1537,48 @@ pub struct ScopeEntryError {
     pub hand_back: Option<HandBack>,
 }
 
+/// Richer failure type for key-window scope entry that preserves structured
+/// pre-dispatch refusals (`user_actively_typing`, `off_space_would_front_refused`)
+/// without altering [`ScopeEntryError`]'s existing field layout.
+#[derive(Debug)]
+pub enum KeyScopeFailure {
+    Entry(ScopeEntryError),
+    UserTyping {
+        refusal: crate::focus_arbiter::UserActivelyTyping,
+        entry: KeyEntry,
+        hand_back: Option<HandBack>,
+    },
+    OffSpaceWouldFront {
+        pid: pid_t,
+        window_id: u32,
+    },
+}
+
+impl KeyScopeFailure {
+    pub fn into_entry_error(self) -> ScopeEntryError {
+        match self {
+            Self::Entry(error) => error,
+            Self::UserTyping {
+                refusal,
+                entry,
+                hand_back,
+            } => ScopeEntryError {
+                reason: refusal.to_string(),
+                entry,
+                hand_back,
+            },
+            Self::OffSpaceWouldFront { pid, window_id } => ScopeEntryError {
+                reason: format!(
+                    "window {window_id} of pid {pid} is on another Space; background key-window \
+                     priming refused because it would involuntarily front or switch Spaces"
+                ),
+                entry: KeyEntry::default(),
+                hand_back: None,
+            },
+        }
+    }
+}
+
 pub(crate) const KEY_POST_SPI_UNAVAILABLE: &str =
     "SLEventPostToPid is unavailable; no keys were sent";
 
@@ -1541,6 +1591,34 @@ pub fn enter_exact_window_key_inline_detailed(
     enter_scope(pid, target_wid)
 }
 
+/// Enter an exact key-window scope, returning structured [`KeyScopeFailure`]
+/// refusals for active user typing or off-Space protection.
+pub fn enter_exact_window_key_checked(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
+    enter_scope_with_checked(
+        &LiveKeyEnv,
+        LIVE_SCOPE_OPS,
+        pid,
+        target_wid,
+        FastPathEligibility::Ineligible,
+    )
+}
+
+pub(crate) fn enter_untargeted_key_scope_checked(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
+    enter_scope_with_checked(
+        &LiveKeyEnv,
+        LIVE_SCOPE_OPS,
+        pid,
+        target_wid,
+        FastPathEligibility::Eligible,
+    )
+}
+
 fn untouched(reason: String) -> ScopeEntryError {
     ScopeEntryError {
         reason,
@@ -1550,32 +1628,20 @@ fn untouched(reason: String) -> ScopeEntryError {
 }
 
 fn enter_scope(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, ScopeEntryError> {
-    enter_scope_with(
+    enter_scope_with_checked(
         &LiveKeyEnv,
         LIVE_SCOPE_OPS,
         pid,
         target_wid,
         FastPathEligibility::Ineligible,
     )
+    .map_err(KeyScopeFailure::into_entry_error)
 }
 
 #[derive(Clone, Copy)]
 enum FastPathEligibility {
     Ineligible,
     Eligible,
-}
-
-pub(crate) fn enter_untargeted_key_scope(
-    pid: pid_t,
-    target_wid: u32,
-) -> Result<WindowKeyScope, ScopeEntryError> {
-    enter_scope_with(
-        &LiveKeyEnv,
-        LIVE_SCOPE_OPS,
-        pid,
-        target_wid,
-        FastPathEligibility::Eligible,
-    )
 }
 
 pub(crate) fn invalidate_key_belief(pid: pid_t) {
@@ -1585,6 +1651,7 @@ pub(crate) fn invalidate_key_belief(pid: pid_t) {
     }
 }
 
+#[cfg(test)]
 fn enter_scope_with(
     env: &dyn KeyEnv,
     ops: ScopeOps,
@@ -1592,18 +1659,40 @@ fn enter_scope_with(
     target_wid: u32,
     eligibility: FastPathEligibility,
 ) -> Result<WindowKeyScope, ScopeEntryError> {
+    enter_scope_with_checked(env, ops, pid, target_wid, eligibility)
+        .map_err(KeyScopeFailure::into_entry_error)
+}
+
+fn enter_scope_with_checked(
+    env: &dyn KeyEnv,
+    ops: ScopeOps,
+    pid: pid_t,
+    target_wid: u32,
+    eligibility: FastPathEligibility,
+) -> Result<WindowKeyScope, KeyScopeFailure> {
     // The posting function uses the same OnceLock, so availability cannot
     // disappear between this check and a later post.
     if !env.post_spi_available() {
-        return Err(untouched(KEY_POST_SPI_UNAVAILABLE.to_owned()));
+        return Err(KeyScopeFailure::Entry(untouched(
+            KEY_POST_SPI_UNAVAILABLE.to_owned(),
+        )));
     }
     // A hand-back in this app can move its key window. Wait for it;
     // refuse (nothing sent) if it does not finish.
     if !await_key_restores_for_pid(Some(pid), std::time::Duration::from_secs(2)) {
-        return Err(untouched(format!(
+        return Err(KeyScopeFailure::Entry(untouched(format!(
             "window {target_wid}: the previous key hand-back in this app did not finish within \
              2 s, so no keys were sent"
-        )));
+        ))));
+    }
+    // Pre-spoof physical keydown collision guard: never spoof key-window state
+    // while the user is actively typing.
+    if let Err(refusal) = env.check_user_typing() {
+        return Err(KeyScopeFailure::UserTyping {
+            refusal,
+            entry: KeyEntry::default(),
+            hand_back: None,
+        });
     }
     // The app being frontmost changes nothing here: it already owns key
     // focus, so a window that is key is used as it is and any other window
@@ -1751,7 +1840,7 @@ fn enter_scope_with(
                 }
             });
             let disclosure = scope_disclosure(noted, hand_back);
-            return Err(ScopeEntryError {
+            return Err(KeyScopeFailure::Entry(ScopeEntryError {
                 reason: if disclosure.is_empty() {
                     error
                 } else {
@@ -1759,9 +1848,29 @@ fn enter_scope_with(
                 },
                 entry: noted,
                 hand_back,
-            });
+            }));
         }
     };
+    // Mid-spoof re-check: if a physical keydown began while priming key focus,
+    // immediately restore the prior key window and refuse before posting keys.
+    if primed != KeyPrime::AlreadyKey {
+        if let Err(refusal) = env.check_user_typing() {
+            note_focus_change();
+            let noted = entry.get();
+            let hand_back =
+                match restore_target(target_wid, previous, &order_before, &env.window_order(pid)) {
+                    Some(prev) => {
+                        Some(spawn_hand_back(ops, pid, target_wid, primed, prev, None, None))
+                    }
+                    None => Some(HandBack::NoTarget),
+                };
+            return Err(KeyScopeFailure::UserTyping {
+                refusal,
+                entry: noted,
+                hand_back,
+            });
+        }
+    }
     let pending_belief = ticket
         .filter(|ticket| {
             matches!(eligibility, FastPathEligibility::Eligible)
@@ -3173,41 +3282,61 @@ pub fn with_foreground_assist(
     body: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let _turn = foreground_turn()?;
-    let set_front = match set_front_process_fn() {
-        Some(f) => f,
-        None => {
-            // SPIs unavailable — run body anyway without activation.
-            body()?;
-            return Ok(false);
-        }
-    };
+    with_foreground_assist_with(
+        crate::focus_arbiter::check_user_actively_typing,
+        || {
+            let set_front = set_front_process_fn()?;
+            let mut prev_psn = [0u8; 8];
+            let prev_ok = get_front_process_fn()
+                .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
+                .unwrap_or(false);
+            let mut target_psn = [0u8; 8];
+            if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
+                return None;
+            }
+            unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
+            // `set_front` moves WindowServer's front process but does not make the
+            // target's NSWindow key, and AppKit installs a first responder only for a
+            // key window. Without this the app is "frontmost" to WindowServer while
+            // remaining, from AppKit's point of view, unfocused — so the AXFocused
+            // write in the body has no responder chain to attach to.
+            make_exact_window_key(target_pid, target_wid);
+            await_window_focused(target_pid, target_wid);
+            Some((set_front, prev_ok, prev_psn))
+        },
+        |(set_front, prev_ok, prev_psn)| {
+            if prev_ok {
+                unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
+            }
+        },
+        body,
+    )
+}
 
-    let mut prev_psn = [0u8; 8];
-    let prev_ok = get_front_process_fn()
-        .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
-        .unwrap_or(false);
+fn with_foreground_assist_with<S>(
+    mut check_typing: impl FnMut() -> Result<(), crate::focus_arbiter::UserActivelyTyping>,
+    front: impl FnOnce() -> Option<S>,
+    restore: impl FnOnce(S),
+    body: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    // Pre-assist guard: refuse before altering frontmost/key-window state.
+    check_typing().map_err(anyhow::Error::new)?;
 
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
+    let Some(saved) = front() else {
+        // SPIs unavailable or target PSN unresolvable — run body without activation.
         body()?;
         return Ok(false);
-    }
+    };
 
-    unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
-    // `set_front` moves WindowServer's front process but does not make the
-    // target's NSWindow key, and AppKit installs a first responder only for a
-    // key window. Without this the app is "frontmost" to WindowServer while
-    // remaining, from AppKit's point of view, unfocused — so the AXFocused
-    // write in the body has no responder chain to attach to.
-    make_exact_window_key(target_pid, target_wid);
-    await_window_focused(target_pid, target_wid);
+    // Mid-assist re-check: if a human keydown began during fronting/settle,
+    // restore the prior front process immediately and refuse without posting.
+    if let Err(typing) = check_typing() {
+        restore(saved);
+        return Err(anyhow::Error::new(typing));
+    }
 
     let result = body();
-
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
-
+    restore(saved);
     result?;
     Ok(true)
 }
@@ -4575,6 +4704,81 @@ mod wp2_scope_tests {
                 called: true
             }
         );
+    }
+
+    #[test]
+    fn foreground_assist_refuses_before_fronting_when_user_is_actively_typing() {
+        use std::cell::Cell;
+        let fronted = Cell::new(false);
+        let restored = Cell::new(false);
+        let body_ran = Cell::new(false);
+        let err = super::with_foreground_assist_with(
+            || {
+                Err(crate::focus_arbiter::UserActivelyTyping {
+                    idle_ms: 150,
+                    threshold_ms: 1_000,
+                    retry_after_ms: 850,
+                })
+            },
+            || {
+                fronted.set(true);
+                Some(())
+            },
+            |()| restored.set(true),
+            || {
+                body_ran.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("must refuse when user is actively typing");
+        assert!(!fronted.get(), "must not front window before refusal");
+        assert!(!restored.get(), "nothing to restore");
+        assert!(!body_ran.get(), "body must not dispatch");
+        let typing = err
+            .downcast_ref::<crate::focus_arbiter::UserActivelyTyping>()
+            .expect("UserActivelyTyping error");
+        assert_eq!(typing.retry_after_ms, 850);
+    }
+
+    #[test]
+    fn foreground_assist_restores_immediately_if_human_keydown_begins_mid_assist() {
+        use std::cell::Cell;
+        let checks = Cell::new(0usize);
+        let fronted = Cell::new(false);
+        let restored = Cell::new(false);
+        let body_ran = Cell::new(false);
+        let err = super::with_foreground_assist_with(
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                if n == 0 {
+                    Ok(())
+                } else {
+                    Err(crate::focus_arbiter::UserActivelyTyping {
+                        idle_ms: 40,
+                        threshold_ms: 1_000,
+                        retry_after_ms: 960,
+                    })
+                }
+            },
+            || {
+                fronted.set(true);
+                Some(())
+            },
+            |()| restored.set(true),
+            || {
+                body_ran.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("must refuse when keydown begins mid-assist");
+        assert!(fronted.get());
+        assert!(restored.get(), "prior front process must be restored immediately");
+        assert!(!body_ran.get(), "body must not dispatch after mid-assist collision");
+        let typing = err
+            .downcast_ref::<crate::focus_arbiter::UserActivelyTyping>()
+            .expect("UserActivelyTyping error");
+        assert_eq!(typing.retry_after_ms, 960);
     }
 }
 

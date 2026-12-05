@@ -380,7 +380,7 @@ impl Tool for HotkeyTool {
             };
             let (key, modifiers) = match crate::input::keyboard::resolve_key_press(&raw_key, &modifiers) {
                 Ok(resolved) => resolved,
-                Err(_) => (raw_key, modifiers),
+                Err(error) => return super::press_key::invalid_key(error),
             };
             {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();

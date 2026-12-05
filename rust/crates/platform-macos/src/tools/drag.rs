@@ -58,6 +58,13 @@ fn drag_failure_text(failure: &crate::input::gesture::GestureFailure) -> String 
     text
 }
 
+fn is_valid_drag_modifier(modifier: &str) -> bool {
+    matches!(
+        modifier.trim().to_ascii_lowercase().as_str(),
+        "cmd" | "command" | "meta" | "super" | "shift" | "option" | "alt" | "ctrl" | "control"
+    )
+}
+
 fn format_drag_failure(prefix: &str, error: &anyhow::Error) -> String {
     match error.downcast_ref::<crate::input::gesture::GestureFailure>() {
         Some(failure) => format!("{prefix}: {}", drag_failure_text(failure)),
@@ -203,6 +210,27 @@ impl DragTool {
                 Err(result) => return result,
             };
             let (from_x, from_y, to_x, to_y) = (input.from_x, input.from_y, input.to_x, input.to_y);
+            if !from_x.is_finite()
+                || !from_y.is_finite()
+                || !to_x.is_finite()
+                || !to_y.is_finite()
+            {
+                return super::invalid_arguments(
+                    "drag coordinates from_x, from_y, to_x, to_y must be finite numbers.",
+                );
+            }
+            if let Some(ref modifiers) = input.modifier {
+                for modifier in modifiers {
+                    if !is_valid_drag_modifier(modifier) {
+                        return super::invalid_arguments(format!(
+                            "Unknown drag modifier \"{modifier}\" — expected cmd, shift, option, or ctrl."
+                        ));
+                    }
+                }
+            }
+            if let Err(refusal) = super::refuse_if_secure_input_active("drag") {
+                return refusal;
+            }
             let converted = [
                 super::desktop_screenshot_point(from_x, from_y),
                 super::desktop_screenshot_point(to_x, to_y),
@@ -348,10 +376,47 @@ impl DragTool {
             Some(v) => v,
             None => return super::invalid_arguments("Missing required parameter: to_y"),
         };
+        if !from_x.is_finite()
+            || !from_y.is_finite()
+            || !to_x.is_finite()
+            || !to_y.is_finite()
+        {
+            return super::invalid_arguments(
+                "drag coordinates from_x, from_y, to_x, to_y must be finite numbers.",
+            );
+        }
+        let button_str = args.str_or("button", "left");
+        let modifiers: Vec<String> = args.str_array("modifier");
+        let button = match button_str.to_lowercase().as_str() {
+            "left" => DragButton::Left,
+            "right" => DragButton::Right,
+            "middle" => DragButton::Middle,
+            other => {
+                return super::invalid_arguments(format!(
+                    "Unknown button \"{other}\" — expected left, right, or middle."
+                ))
+            }
+        };
+        for modifier in &modifiers {
+            if !is_valid_drag_modifier(modifier) {
+                return super::invalid_arguments(format!(
+                    "Unknown drag modifier \"{modifier}\" — expected cmd, shift, option, or ctrl."
+                ));
+            }
+        }
+        let from_zoom = args.bool_or("from_zoom", false);
+        if from_zoom && matches!(space, super::window_points::PointSpace::WindowPoints(_)) {
+            return super::invalid_arguments(
+                "coordinate_space window_points cannot be combined with from_zoom.",
+            );
+        }
 
         let Some(wid) = args.opt_u64("window_id").map(|v| v as u32) else {
             return window_id_required(fg);
         };
+        if let Err(refusal) = super::refuse_if_secure_input_active("drag") {
+            return refusal;
+        }
         let window_id = Some(wid);
         if let Err(refusal) = crate::save_panel::guard_target_action(
             pid,
@@ -368,26 +433,6 @@ impl DragTool {
         }
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);
-        let from_zoom = args.bool_or("from_zoom", false);
-        let button_str = args.str_or("button", "left");
-        let modifiers: Vec<String> = args.str_array("modifier");
-
-        let button = match button_str.to_lowercase().as_str() {
-            "left" => DragButton::Left,
-            "right" => DragButton::Right,
-            "middle" => DragButton::Middle,
-            other => {
-                return super::invalid_arguments(format!(
-                    "Unknown button \"{other}\" — expected left, right, or middle."
-                ))
-            }
-        };
-
-        if from_zoom && matches!(space, super::window_points::PointSpace::WindowPoints(_)) {
-            return super::invalid_arguments(
-                "coordinate_space window_points cannot be combined with from_zoom.",
-            );
-        }
         let mut validated_frame: Option<super::px_frame::WindowPxFrame> = None;
         // from_zoom: translate from last zoom crop context.
         if from_zoom {
