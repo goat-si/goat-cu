@@ -1783,25 +1783,40 @@ mod tests {
                 "include_screenshot":{"type":"boolean"}
             }}
         }]}));
-        let mut output = Vec::new();
-        run_proxy_io(
-            BufReader::new(input.as_slice()),
-            &mut output,
-            socket.to_str().unwrap(),
-            &inventory,
-            "text-only-test",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut client_read = BufReader::new(client_read);
+        let socket_path = socket.to_str().unwrap().to_owned();
+        let run = tokio::spawn(async move {
+            run_proxy_io(
+                BufReader::new(server_read),
+                server_write,
+                &socket_path,
+                &inventory,
+                "text-only-test",
+                false,
+                true,
+            )
+            .await
+        });
+
+        client_write.write_all(&input).await.unwrap();
+        let init_reply = next_response(&mut client_read).await;
+        assert_eq!(init_reply["id"], 1);
+        let reply = next_response(&mut client_read).await;
+        assert_eq!(reply["id"], 2);
+        client_write.shutdown().await.unwrap();
+        drop(client_write);
+        run.await.unwrap().unwrap();
 
         let forwarded = daemon.await.expect("test daemon");
         assert_eq!(forwarded["args"]["include_screenshot"], false);
-        let output = String::from_utf8(output).unwrap();
-        assert!(!output.contains("SCREENSHOTDATA"), "{output}");
-        let reply: serde_json::Value =
-            serde_json::from_str(output.lines().nth(1).expect("tool reply")).unwrap();
+        let serialized_reply = reply.to_string();
+        assert!(
+            !serialized_reply.contains("SCREENSHOTDATA"),
+            "{serialized_reply}"
+        );
         let content = reply["result"]["content"].as_array().unwrap();
         assert_eq!(content[0]["text"], "snapshot_id=s1");
         assert_eq!(
