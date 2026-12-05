@@ -361,7 +361,11 @@ impl Tool for RunStepsTool {
                         "type": "object",
                         "description": "Optional end-of-batch observation: arguments for ONE get_window_state call. `pid` and `window_id` default to those of the last step that names both. Defaults to since=\"latest\" (only what changed since your last read of that window with the same query/max_elements/max_depth; a full read when there is none), include_screenshot=false and max_elements=250; pass include_screenshot=true to see the window, or since=null for a full read. Omit to read nothing. {} observes the last window."
                     },
-                    "app_scope": crate::batch_scope::input_schema()
+                    "app_scope": crate::batch_scope::input_schema(),
+                    "return_compact_summary": {
+                        "type": "boolean",
+                        "description": "When true, append compact_summary: { changed, now, snapshot_id, outcome_note } distinguishing 0-action failures (\"not tried; changed nothing\") from >= 1-action failures (\"acted; inspect before retrying\"). Default false."
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -420,6 +424,16 @@ impl Tool for RunStepsTool {
                             });
                             if let Some(scope) = &plan.scope {
                                 structured["app_scope"] = scope.to_json();
+                            }
+                            if plan.return_compact_summary {
+                                structured["compact_summary"] = build_compact_summary(
+                                    &structured,
+                                    true,
+                                    false,
+                                    Some(index),
+                                    plan.steps.len(),
+                                    None,
+                                );
                             }
                             return ToolResult::error(message)
                                 .with_structured(structured)
@@ -485,6 +499,8 @@ struct Plan {
     session: Option<String>,
     /// App and delivery limit checked on every call the batch dispatches.
     scope: Option<std::sync::Arc<crate::batch_scope::BatchScope>>,
+    /// Append additive `compact_summary: { changed, now, snapshot_id, outcome_note }`.
+    return_compact_summary: bool,
     #[cfg(test)]
     step_deadline: Option<StepDeadline>,
     #[cfg(test)]
@@ -832,6 +848,15 @@ impl Plan {
                 ));
             }
         };
+        let return_compact_summary = match object.get("return_compact_summary") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(PlanError::batch(
+                    "`return_compact_summary` must be true or false",
+                ));
+            }
+        };
 
         let checkpoint = match object.get("verify") {
             None | Some(Value::Null) => false,
@@ -1017,6 +1042,7 @@ impl Plan {
             foreground_fallback,
             session,
             scope,
+            return_compact_summary,
             #[cfg(test)]
             step_deadline: None,
             #[cfg(test)]
@@ -1481,6 +1507,17 @@ impl Plan {
         content.append(&mut observation_content);
         content.append(&mut tail_content);
         let failed = failed_step.is_some() || scope_refused.is_some();
+        let any_action_dispatched = action_dispatched.load(Ordering::SeqCst);
+        if self.return_compact_summary {
+            structured["compact_summary"] = build_compact_summary(
+                &structured,
+                failed,
+                any_action_dispatched,
+                failed_step,
+                total,
+                last_window.as_ref(),
+            );
+        }
         if failed {
             fit_error_text(&mut content, ERROR_TEXT_BUDGET);
         }
@@ -1488,16 +1525,126 @@ impl Plan {
             content,
             is_error: failed.then_some(true),
             structured_content: Some(structured),
-            disposition: failed.then(|| {
-                if action_dispatched.load(Ordering::SeqCst) {
-                    cua_driver_contract::ErrorDisposition::DELIVERED
-                } else {
-                    cua_driver_contract::ErrorDisposition::NOT_DELIVERED
-                }
+            disposition: failed.then_some(if any_action_dispatched {
+                cua_driver_contract::ErrorDisposition::DELIVERED
+            } else {
+                cua_driver_contract::ErrorDisposition::NOT_DELIVERED
             }),
             ..Default::default()
         }
     }
+}
+
+/// Deterministic `outcome_note` for a 0-action batch failure.
+pub const COMPACT_OUTCOME_NOT_TRIED: &str = "not tried; changed nothing";
+/// Deterministic `outcome_note` for a batch failure after `>= 1` action ran.
+pub const COMPACT_OUTCOME_ACTED_INSPECT: &str = "acted; inspect before retrying";
+/// Deterministic `outcome_note` for a successful batch.
+pub const COMPACT_OUTCOME_OK: &str = "completed";
+
+fn build_compact_summary(
+    structured: &Value,
+    failed: bool,
+    action_dispatched: bool,
+    failed_step: Option<usize>,
+    total: usize,
+    last_window: Option<&Window>,
+) -> Value {
+    let steps = structured
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut acted_tools: Vec<&str> = Vec::new();
+    for step in steps {
+        let Some(tool) = step.get("tool").and_then(Value::as_str) else {
+            continue;
+        };
+        let normalized = if tool == "type_text_chars" {
+            "type_text"
+        } else {
+            tool
+        };
+        if !BATCHABLE_TOOLS.contains(&normalized) {
+            continue;
+        }
+        let step_ok = step.get("ok").and_then(Value::as_bool) == Some(true);
+        let step_refused = step.get("effect").and_then(Value::as_str) == Some("refused");
+        if step_ok || (action_dispatched && !step_refused) {
+            acted_tools.push(normalized);
+        }
+    }
+
+    let changed = if !action_dispatched || acted_tools.is_empty() {
+        "none".to_owned()
+    } else {
+        format!("{} action(s): {}", acted_tools.len(), acted_tools.join(", "))
+    };
+
+    let snapshot_id = structured
+        .pointer("/observation/state/snapshot_id")
+        .or_else(|| structured.pointer("/observation/state/window/snapshot_id"))
+        .and_then(Value::as_str)
+        .map(|id| Value::String(id.to_owned()))
+        .unwrap_or(Value::Null);
+
+    let now = structured
+        .pointer("/observation/summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            structured
+                .pointer("/observation/state/window/title")
+                .or_else(|| structured.pointer("/observation/state/title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(|title| format!("window: {title}"))
+        })
+        .unwrap_or_else(|| {
+            if failed {
+                let code = structured
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("step_failed");
+                match failed_step {
+                    Some(index) => {
+                        let tool = steps
+                            .get(index)
+                            .and_then(|step| step.get("tool"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("step");
+                        format!("step {} ({tool}) failed: {code}", index + 1)
+                    }
+                    None => format!("failed: {code}"),
+                }
+            } else if let Some(window) = last_window {
+                format!(
+                    "window pid={} id={}: {total}/{total} steps ok",
+                    window.pid, window.window_id
+                )
+            } else {
+                format!("{total}/{total} steps ok")
+            }
+        });
+
+    let outcome_note = if !failed {
+        COMPACT_OUTCOME_OK
+    } else if action_dispatched {
+        COMPACT_OUTCOME_ACTED_INSPECT
+    } else {
+        COMPACT_OUTCOME_NOT_TRIED
+    };
+
+    json!({
+        "changed": changed,
+        "now": now,
+        "snapshot_id": snapshot_id,
+        "outcome_note": outcome_note,
+    })
 }
 
 /// The batch scope's refusal code on a result, if it is one.
@@ -4143,5 +4290,116 @@ mod timeout_tests {
             2,
             "click step drains first holder; batch completion drains trailing holder"
         );
+    }
+
+    #[tokio::test]
+    async fn return_compact_summary_distinguishes_zero_action_and_partial_failures_and_defaults_off()
+    {
+        let mut registry = ToolRegistry::new();
+        register_probe(&mut registry, "click", || {
+            ToolResult::text("clicked").with_structured(json!({"effect": "confirmed"}))
+        });
+        register_probe(&mut registry, "type_text", || {
+            ToolResult::error("refused pre-dispatch")
+                .with_structured(json!({"code": "confirmation_required", "effect": "refused"}))
+                .with_disposition(cua_driver_contract::ErrorDisposition::NOT_DELIVERED)
+        });
+        register_probe(&mut registry, "get_window_state", || {
+            ToolResult::text("window state").with_structured(json!({
+                "pid": 77421,
+                "window_id": 7742,
+                "snapshot_id": "snap-compact-42",
+                "title": "Inbox",
+                "elements": [],
+                "tree_markdown": "- AXWindow \"Inbox\""
+            }))
+        });
+        let registry = Arc::new(registry);
+        registry.init_self_weak();
+
+        // Default off: omit `compact_summary`.
+        let default_plan = Plan::parse(
+            &registry,
+            &json!({
+                "steps": [
+                    {"tool": "click", "args": {"pid": 77421, "window_id": 7742, "x": 10, "y": 10}}
+                ]
+            }),
+        )
+        .unwrap_or_else(|e| panic!("plan parse: {}", e.message));
+        let default_res = default_plan.run(registry.clone(), None).await;
+        assert!(default_res
+            .structured_content
+            .as_ref()
+            .unwrap()
+            .get("compact_summary")
+            .is_none());
+
+        // 0-action failure: step 1 refuses pre-dispatch -> "not tried; changed nothing".
+        let zero_action_plan = Plan::parse(
+            &registry,
+            &json!({
+                "return_compact_summary": true,
+                "steps": [
+                    {"tool": "type_text", "args": {"pid": 77421, "window_id": 7742, "text": "send\n"}}
+                ],
+                "observe": {"pid": 77421, "window_id": 7742}
+            }),
+        )
+        .unwrap_or_else(|e| panic!("plan parse: {}", e.message));
+        let zero_res = zero_action_plan.run(registry.clone(), None).await;
+        assert_eq!(zero_res.is_error, Some(true));
+        let zero_summary = &zero_res.structured_content.as_ref().unwrap()["compact_summary"];
+        assert_eq!(zero_summary["changed"], "none");
+        assert_eq!(
+            zero_summary["snapshot_id"],
+            "snap-compact-42",
+            "structured={:?}",
+            zero_res.structured_content
+        );
+        assert_eq!(zero_summary["outcome_note"], COMPACT_OUTCOME_NOT_TRIED);
+        assert!(zero_summary["now"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // >= 1-action failure: step 1 succeeds, step 2 fails -> "acted; inspect before retrying".
+        let partial_plan = Plan::parse(
+            &registry,
+            &json!({
+                "return_compact_summary": true,
+                "steps": [
+                    {"tool": "click", "args": {"pid": 77421, "window_id": 7742, "x": 10, "y": 10}},
+                    {"tool": "type_text", "args": {"pid": 77421, "window_id": 7742, "text": "send\n"}}
+                ],
+                "observe": {"pid": 77421, "window_id": 7742}
+            }),
+        )
+        .unwrap_or_else(|e| panic!("plan parse: {}", e.message));
+        let partial_res = partial_plan.run(registry.clone(), None).await;
+        assert_eq!(partial_res.is_error, Some(true));
+        let partial_summary = &partial_res.structured_content.as_ref().unwrap()["compact_summary"];
+        assert_eq!(partial_summary["changed"], "1 action(s): click");
+        assert_eq!(partial_summary["snapshot_id"], "snap-compact-42");
+        assert_eq!(
+            partial_summary["outcome_note"],
+            COMPACT_OUTCOME_ACTED_INSPECT
+        );
+
+        // Success with observe reports deterministic changed/now/snapshot_id.
+        let ok_plan = Plan::parse(
+            &registry,
+            &json!({
+                "return_compact_summary": true,
+                "steps": [
+                    {"tool": "click", "args": {"pid": 77421, "window_id": 7742, "x": 10, "y": 10}}
+                ],
+                "observe": {"pid": 77421, "window_id": 7742}
+            }),
+        )
+        .unwrap_or_else(|e| panic!("plan parse: {}", e.message));
+        let ok_res = ok_plan.run(registry, None).await;
+        assert_ne!(ok_res.is_error, Some(true));
+        let ok_summary = &ok_res.structured_content.as_ref().unwrap()["compact_summary"];
+        assert_eq!(ok_summary["changed"], "1 action(s): click");
+        assert_eq!(ok_summary["snapshot_id"], "snap-compact-42");
+        assert_eq!(ok_summary["outcome_note"], COMPACT_OUTCOME_OK);
     }
 }

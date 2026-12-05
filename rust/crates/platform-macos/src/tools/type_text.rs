@@ -118,7 +118,11 @@ fn def() -> &'static ToolDef {
                     "enum": ["background", "foreground"],
                     "description": "Default \"background\": AX insert, then CGEvent keys, no focus steal. \"foreground\": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land."
                 },
-                "locked_input": super::locked_input_schema()
+                "locked_input": super::locked_input_schema(),
+                "guard_affirmative_submit": {
+                    "type": "boolean",
+                    "description": "When true, refuse text containing newline/carriage-return on an active modal sheet's default/affirmative button or a host-designated messaging composer (code:\"confirmation_required\", recovery_action:\"ask_user\"). Default false."
+                }
             },
             "additionalProperties": false
         }),
@@ -179,6 +183,11 @@ impl Tool for TypeTextTool {
         if let Err(refusal) = crate::lockscreen::refuse_if_locked() {
             return refusal;
         }
+        let guard_affirmative_submit = match super::press_key::parse_guard_affirmative_submit(&args)
+        {
+            Ok(flag) => flag,
+            Err(refusal) => return refusal,
+        };
         let replace = args.bool_or("replace", false);
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
@@ -203,6 +212,16 @@ impl Tool for TypeTextTool {
                 crate::save_panel::SavePanelAction::TypeText { text: &text },
             ) {
                 return refusal;
+            }
+            if guard_affirmative_submit {
+                if let Err(refusal) = super::press_key::guard_affirmative_submit_text(
+                    "type_text",
+                    &text,
+                    crate::apps::frontmost_pid(),
+                    None,
+                ) {
+                    return refusal;
+                }
             }
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
             if let Some(refusal) = synthesis_preflight(
@@ -448,6 +467,16 @@ impl Tool for TypeTextTool {
             return super::invalid_arguments(
                 "type_text replace:true requires window_id and an exact editable element.",
             );
+        }
+        if guard_affirmative_submit {
+            if let Err(refusal) = super::press_key::guard_affirmative_submit_text(
+                "type_text",
+                &text,
+                Some(pid),
+                window_id,
+            ) {
+                return refusal;
+            }
         }
         if let Err(refusal) = crate::save_panel::guard_target_action(
             pid,
@@ -7324,5 +7353,72 @@ mod key_scope_outcome_tests {
             .unwrap()
             .get("sensitive_field_event")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn type_text_guard_affirmative_submit_refuses_newline_on_sheet_and_composer() {
+        use super::super::press_key::{
+            guard_affirmative_submit_text, with_test_affirmative_submit_context,
+            AffirmativeSubmitContext,
+        };
+        use super::{ToolState, TypeTextTool};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let _unlocked = crate::lockscreen::fixture::ScreenLocked::unlocked();
+        let _panel = crate::save_panel::fixture::PanelShown::unreadable_folder().install();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = TypeTextTool::new(state);
+
+        // Newline on modal sheet with opt-in guard refuses pre-dispatch.
+        let sheet_ctx = AffirmativeSubmitContext {
+            active_modal_sheet_default_button: Some("Confirm".into()),
+            messaging_composer: None,
+        };
+        let refused = with_test_affirmative_submit_context(sheet_ctx.clone(), || {
+            tool.invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "text": "hello\n",
+                "guard_affirmative_submit": true
+            }))
+        })
+        .await;
+        assert_eq!(refused.is_error, Some(true));
+        let structured = refused.structured_content.expect("structured refusal");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["code"], "confirmation_required");
+        assert_eq!(structured["recovery_action"], "ask_user");
+
+        // Text without newline passes the affirmative-submit guard cleanly.
+        with_test_affirmative_submit_context(sheet_ctx, || async {
+            assert!(
+                guard_affirmative_submit_text("type_text", "hello", Some(1), Some(1)).is_ok()
+            );
+        })
+        .await;
+
+        // Messaging composer refuses newline when opt-in guard is true.
+        let composer_ctx = AffirmativeSubmitContext {
+            active_modal_sheet_default_button: None,
+            messaging_composer: Some("com.example.chat".into()),
+        };
+        let composer_refused = with_test_affirmative_submit_context(composer_ctx, || {
+            tool.invoke(serde_json::json!({
+                "pid": crate::save_panel::fixture::PANEL_PID,
+                "window_id": 1,
+                "text": "ship it\n",
+                "guard_affirmative_submit": true
+            }))
+        })
+        .await;
+        assert_eq!(composer_refused.is_error, Some(true));
+        let composer_structured = composer_refused
+            .structured_content
+            .expect("composer refusal");
+        assert_eq!(composer_structured["code"], "confirmation_required");
+        assert_eq!(composer_structured["recovery_action"], "ask_user");
+        assert_eq!(composer_structured["dispatched"], false);
     }
 }
