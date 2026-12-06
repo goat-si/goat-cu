@@ -4970,6 +4970,12 @@ fn web_area_occluded() -> cua_driver_core::actionability::Hit {
     })
 }
 
+type WebAreaAncestry<N> = (
+    bool,
+    Vec<(N, Option<String>)>,
+    Option<cua_driver_core::actionability::Rect>,
+);
+
 /// Inspect `target`'s ancestry up to `WEB_AREA_MAX_ANCESTORS` and return
 /// `(in_web_area, ancestors_within_web_area, clipped_rect)` when `window` is
 /// reached.
@@ -4977,11 +4983,7 @@ fn inspect_web_area_ancestry<I: WebAreaHitInspector>(
     inspector: &mut I,
     target: &I::Node,
     window: &I::Node,
-) -> (
-    bool,
-    Vec<(I::Node, Option<String>)>,
-    Option<cua_driver_core::actionability::Rect>,
-) {
+) -> WebAreaAncestry<I::Node> {
     let mut in_web_area = false;
     let mut ancestors_in_web: Vec<(I::Node, Option<String>)> = Vec::new();
     let mut clip = inspector.frame(target).filter(|r| valid_rect(*r));

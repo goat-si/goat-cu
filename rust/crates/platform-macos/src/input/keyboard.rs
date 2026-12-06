@@ -3724,8 +3724,10 @@ mod tests {
         use crate::ax::content_attrs::{AttrStatus, AttributeListing};
         use crate::ax::label_reader::fake::FakeReader;
         for reject_batch in [false, true] {
-            let mut failed_subrole = FakeReader::default();
-            failed_subrole.reject_batch = reject_batch;
+            let mut failed_subrole = FakeReader {
+                reject_batch,
+                ..Default::default()
+            };
             failed_subrole.set(0, "AXRole", "AXTextField");
             failed_subrole.statuses.insert(
                 (0, "AXSubrole".into()),
@@ -3742,8 +3744,10 @@ mod tests {
             assert!(focus_may_take_a_secret(false, meta.as_ref()));
 
             // Explicitly absent AXSubrole on a native AXTextField is permitted.
-            let mut clean_absent = FakeReader::default();
-            clean_absent.reject_batch = reject_batch;
+            let mut clean_absent = FakeReader {
+                reject_batch,
+                ..Default::default()
+            };
             clean_absent.set(0, "AXRole", "AXTextField");
             let meta = focused_field_meta_with(&mut clean_absent, 0)
                 .expect("answered batch with absent subrole");

@@ -250,6 +250,7 @@ jobs:
         run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input --target ${{ matrix.target }}
       - name: Audit ELF glibc version floor and dynamic dependencies
         working-directory: rust
+        shell: bash
         run: |
           set -euo pipefail
           OUT="target/${{ matrix.target }}/release"

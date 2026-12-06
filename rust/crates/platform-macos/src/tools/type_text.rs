@@ -4921,9 +4921,9 @@ fn type_text_in_key_window(
             PATH_KEY_EVENTS
         },
         verified: verified && !before_withheld,
-        delivered_chars: if before_withheld {
-            None
-        } else if !verified && delay_ms == 0 && delivered_chars != Some(0) {
+        delivered_chars: if before_withheld
+            || (!verified && delay_ms == 0 && delivered_chars != Some(0))
+        {
             None
         } else {
             delivered_chars
