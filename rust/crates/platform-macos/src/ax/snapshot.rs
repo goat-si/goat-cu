@@ -39,22 +39,31 @@ impl ObservedIdentity {
         subrole: Option<String>,
         read_title_element: impl FnOnce() -> Option<String>,
     ) -> Option<Self> {
-        let title = super::tree::title_or_title_element(
-            title.as_deref(),
-            description.as_deref(),
-            read_title_element,
-        );
         let role = role?;
-        let title = normalized_label(title);
-        let description = normalized_label(description);
-        let description = super::tree::window_chrome_button_description(
+        let raw_title = normalized_label(title);
+        let raw_description = normalized_label(description);
+        // Window chrome buttons (`AXCloseButton`, `AXMinimizeButton`, etc.) get
+        // their canonical label from `AXSubrole` when title and description are
+        // absent. Skip querying `AXTitleUIElement` for them so an AX error on
+        // `AXTitleUIElement` cannot falsely invalidate a live chrome button
+        // token as `stale_element_token`.
+        let chrome_description = super::tree::window_chrome_button_description(
             &role,
-            title.as_deref().unwrap_or(""),
-            description.as_deref().unwrap_or(""),
+            raw_title.as_deref().unwrap_or(""),
+            raw_description.as_deref().unwrap_or(""),
             || subrole,
         )
-        .map(str::to_owned)
-        .or(description);
+        .map(str::to_owned);
+        let title = if chrome_description.is_some() {
+            raw_title
+        } else {
+            normalized_label(super::tree::title_or_title_element(
+                raw_title.as_deref(),
+                raw_description.as_deref(),
+                read_title_element,
+            ))
+        };
+        let description = chrome_description.or(raw_description);
         Some(Self {
             role,
             title,
@@ -260,15 +269,23 @@ mod tests {
             ("AXZoomButton", "zoom button"),
             ("AXFullScreenButton", "full screen button"),
         ] {
+            let mut title_element_reads = 0usize;
             let from_raw = ObservedIdentity::from_raw_attrs(
                 Some("AXButton".into()),
                 None,
                 None,
                 None,
                 Some(subrole.into()),
-                || None,
+                || {
+                    title_element_reads += 1;
+                    None
+                },
             )
             .expect("chrome button identity");
+            assert_eq!(
+                title_element_reads, 0,
+                "{subrole} must not query AXTitleUIElement"
+            );
             assert_eq!(from_raw.role, "AXButton");
             assert_eq!(from_raw.title, None);
             assert_eq!(from_raw.description.as_deref(), Some(expected_desc));

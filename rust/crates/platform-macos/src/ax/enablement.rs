@@ -26,8 +26,10 @@ use std::time::{Duration, Instant};
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use super::bindings::{
-    copy_children, copy_element_attr, copy_string_attr, element_at_screen_position,
-    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn,
+    copy_ax_windows, copy_children, copy_element_attr, copy_string_attr,
+    element_at_screen_position, element_screen_rect, enable_chromium_accessibility,
+    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    AccessibilityOptIn,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -236,11 +238,46 @@ unsafe fn find_populated_web_area(element: AXUIElementRef, depth: u32, visits: &
 
 unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
     let mut visits = WEB_AREA_PROBE_NODES;
-    let nodes = find_populated_web_area(app_element, WEB_AREA_MAX_DEPTH, &mut visits);
+    // Check `AXWindows` FIRST: macOS AppKit omits background windows from an
+    // application's `AXChildren`, so probing only `AXChildren` caused
+    // background Electron apps to time out for 4 seconds and cache a 30s
+    // `Wait::TimedOut` (P-D04).
+    let windows = copy_ax_windows(app_element);
+    let mut nodes = 0u32;
+    for win in windows {
+        if nodes == 0 && visits > 0 {
+            nodes = find_populated_web_area(win, WEB_AREA_MAX_DEPTH, &mut visits);
+        }
+        CFRelease(win as CFTypeRef);
+    }
+    if nodes == 0 && visits > 0 {
+        nodes = find_populated_web_area(app_element, WEB_AREA_MAX_DEPTH, &mut visits);
+    }
     if nodes > 0 {
         WebContent::Present { nodes }
     } else {
         WebContent::Absent
+    }
+}
+
+/// Eagerly opt an Electron app into `AXManualAccessibility = true` during
+/// bind/window-discovery (`P-D04`) so the subsequent `get_window_state` walk
+/// sees a populated `AXWebArea` instead of a 0-byte empty tree.
+///
+/// Safe to call repeatedly: cached per process start lifetime in
+/// `ENABLEMENT_STATE` and immediately returns for non-Electron processes.
+pub fn warm_electron_accessibility(pid: i32) {
+    if pid <= 0 || !crate::apps::bundles_electron(pid) {
+        return;
+    }
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        ensure_chromium_ax_enabled(pid, app);
+        CFRelease(app as CFTypeRef);
     }
 }
 

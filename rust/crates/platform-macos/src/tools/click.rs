@@ -1367,6 +1367,50 @@ mod titlebar_pixel_guard_tests {
             Some("AXCloseButton")
         ));
     }
+
+    #[test]
+    fn traffic_light_semantic_helpers_verify_exact_window_and_close_readback() {
+        // Mismatched owning window ID must refuse to write AXMinimized.
+        let mut wrote = false;
+        assert!(!super::minimize_owning_window_with(
+            Some(999),
+            100,
+            || {
+                wrote = true;
+                true
+            },
+            || Some(false),
+        ));
+        assert!(!wrote);
+
+        // Matching window ID sets AXMinimized and confirms via readback.
+        let minimized = std::cell::Cell::new(false);
+        assert!(super::minimize_owning_window_with(
+            Some(100),
+            100,
+            || {
+                minimized.set(true);
+                true
+            },
+            || Some(minimized.get()),
+        ));
+        assert!(minimized.get());
+
+        // Matching window ID where readback stays false does not claim success.
+        assert!(!super::minimize_owning_window_with(
+            Some(100),
+            100,
+            || true,
+            || Some(false),
+        ));
+
+        // Close-button AX error resolves cleanly only when the window was open
+        // before press and closed afterward.
+        assert!(super::close_button_error_resolved_by_close(true, true, || true));
+        assert!(!super::close_button_error_resolved_by_close(true, true, || false));
+        assert!(!super::close_button_error_resolved_by_close(false, true, || true));
+        assert!(!super::close_button_error_resolved_by_close(true, false, || true));
+    }
 }
 
 /// The public `hit` record of an element a pointer route hit: its role,
@@ -2191,15 +2235,33 @@ impl ClickTool {
             let ax_identifier = element_guard
                 .as_ref()
                 .and_then(|g| crate::save_panel::element_ax_identifier(g.as_ptr()));
-            let action = if button_str == "right" {
-                crate::save_panel::SavePanelAction::RightClick
+            let guard_res = if button_str == "right" {
+                crate::save_panel::guard_target_action(
+                    pid,
+                    window_id,
+                    crate::save_panel::SavePanelAction::RightClick,
+                )
             } else {
-                crate::save_panel::SavePanelAction::Click {
-                    ax_identifier: ax_identifier.as_deref(),
-                    is_double_click: count >= 2,
-                }
+                // For coordinate clicks inside a file panel (DF-306), pass the
+                // screen point only when coordinates are already in screen space
+                // or convertible from the window's bounds so safe buttons like
+                // `NewDocumentButton` / `CancelButton` are recognized lazily
+                // only when a panel is actually detected.
+                let panel_screen_point = match (element_guard.is_none(), x, y, space) {
+                    (true, Some(px), Some(py), super::window_points::PointSpace::WindowPoints(basis)) => {
+                        Some((basis.x + px, basis.y + py))
+                    }
+                    _ => None,
+                };
+                crate::save_panel::guard_target_click(
+                    pid,
+                    window_id,
+                    ax_identifier.as_deref(),
+                    panel_screen_point,
+                    count >= 2,
+                )
             };
-            if let Err(refusal) = crate::save_panel::guard_target_action(pid, window_id, action) {
+            if let Err(refusal) = guard_res {
                 return refusal;
             }
         }
@@ -7949,6 +8011,68 @@ fn element_click_failure(error: &anyhow::Error) -> ToolResult {
 /// action (`effect: "unverifiable"`, not an error result), so the caller
 /// reads the window before repeating it instead of sending a second click
 /// (cua-driver#21).
+/// Check whether `element`'s owning `AXWindow` (strictly matching `window_id`)
+/// currently reports `AXMinimized == true`.
+unsafe fn ax_owning_window_minimized(element: AXUIElementRef, window_id: u32) -> Option<bool> {
+    let win = copy_element_attr(element, "AXWindow")?;
+    let matches = crate::ax::bindings::ax_get_window_id(win) == Some(window_id);
+    let minimized = matches
+        .then(|| crate::ax::bindings::copy_bool_attr(win, "AXMinimized"))
+        .flatten();
+    CFRelease(win as _);
+    minimized
+}
+
+/// Pure decision for whether a traffic-light `AXMinimizeButton` semantic
+/// fallback succeeded: requires the owning window ID to match `expected_wid`
+/// and `AXMinimized` to read back `true` after writing.
+fn minimize_owning_window_with(
+    actual_wid: Option<u32>,
+    expected_wid: u32,
+    mut set_minimized: impl FnMut() -> bool,
+    mut read_minimized: impl FnMut() -> Option<bool>,
+) -> bool {
+    if actual_wid != Some(expected_wid) {
+        return false;
+    }
+    if read_minimized() == Some(true) {
+        return true;
+    }
+    let _ = set_minimized();
+    read_minimized() == Some(true)
+}
+
+/// Set `AXMinimized = true` on `element`'s exact owning `AXWindow` (strictly
+/// verified against `window_id`) and confirm via readback.
+unsafe fn try_minimize_owning_ax_window(element: AXUIElementRef, window_id: u32) -> bool {
+    let Some(win) = copy_element_attr(element, "AXWindow") else {
+        return false;
+    };
+    let actual_wid = crate::ax::bindings::ax_get_window_id(win);
+    let confirmed = minimize_owning_window_with(
+        actual_wid,
+        window_id,
+        || {
+            crate::ax::bindings::set_bool_attr_true(win, "AXMinimized")
+                == crate::ax::bindings::kAXErrorSuccess
+        },
+        || crate::ax::bindings::copy_bool_attr(win, "AXMinimized"),
+    );
+    CFRelease(win as _);
+    confirmed
+}
+
+/// Pure decision helper: whether an AX error returned by pressing
+/// `AXCloseButton` is resolved because the target window actually closed.
+#[cfg(test)]
+fn close_button_error_resolved_by_close(
+    window_open_before: bool,
+    is_close_button: bool,
+    window_now_closed: impl FnOnce() -> bool,
+) -> bool {
+    is_close_button && press_closed_its_window(window_open_before, window_now_closed)
+}
+
 fn unresolved_perform_error(
     ax_action: &str,
     err: crate::ax::bindings::AXError,
@@ -8299,6 +8423,11 @@ fn perform_ax_click(
     // Capture advertised actions BEFORE dispatching so we can detect silent no-ops
     // (AX returns success even when the element doesn't advertise the action).
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    let subrole = (role == "AXButton")
+        .then(|| unsafe { copy_string_attr(element, "AXSubrole") })
+        .flatten();
+    let is_close_button = subrole.as_deref() == Some("AXCloseButton");
+    let is_minimize_button = subrole.as_deref() == Some("AXMinimizeButton");
     // The name shown in the result: an untitled control (KakaoTalk's tabs)
     // is named by its description, help or identifier instead of "".
     let title = ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier"]
@@ -8642,6 +8771,49 @@ fn perform_ax_click(
         err,
     );
     if err != crate::ax::bindings::kAXErrorSuccess {
+        // A close button (or dialog button) that closes its own window
+        // synchronously inside AppKit often returns `kAXErrorInvalidUIElement`,
+        // `kAXErrorCannotComplete`, or `kAXErrorActionUnsupported` because the
+        // window disappears before the AX reply completes. Check this BEFORE
+        // failing on `StopNotDelivered` / `FallThrough` (KT-BUG-04).
+        if ax_action == "AXPress"
+            && is_close_button
+            && press_closed_its_window(window_open_before_press, || {
+                window_closes_within(
+                    || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+                    SELECTION_READBACK_TIMEOUT,
+                    SELECTION_READBACK_POLL,
+                )
+            })
+        {
+            return Ok(AxClickStep::Done((
+                format!(
+                    "✅ Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {window_id} \
+                     closed (app returned AX error {err} as the window tore down)."
+                ),
+                false,
+                None,
+                false,
+            )));
+        }
+        // A background AXMinimizeButton whose AXPress fails (e.g. AppKit
+        // refusing background traffic-light press) can safely set
+        // `AXMinimized = true` on its exact owning `AXWindow` without
+        // activating the app or sending a pixel click (KT-BUG-04 / P-D02).
+        if ax_action == "AXPress"
+            && is_minimize_button
+            && unsafe { try_minimize_owning_ax_window(element, window_id) }
+        {
+            return Ok(AxClickStep::Done((
+                format!(
+                    "✅ Minimized window {window_id} via AXMinimized=true after [{idx}] {role} \
+                     \"{title}\" returned AX error {err}; AXMinimized read-back confirmed."
+                ),
+                false,
+                None,
+                false,
+            )));
+        }
         // Checked before the row-selection fallback, which writes AXSelected
         // on an ancestor: a press that landed (a toggle, a navigation) needs
         // no other write. Same evidence and input rules as a success.
@@ -8730,6 +8902,60 @@ fn perform_ax_click(
 
     let _chain = cua_driver_core::mutation::ChainResult::from_recorded(vec![outcome], prior)
         .expect("one write");
+    // Background traffic-light buttons (`AXCloseButton` / `AXMinimizeButton`)
+    // on AppKit secondary windows/NSPanels (e.g. KakaoTalk Settings) can return
+    // `kAXErrorSuccess` from `AXPress` without acting until the exact window
+    // holds key focus or `AXMinimized = true` is written directly.
+    if ax_action == "AXPress" && is_minimize_button {
+        let already_minimized = unsafe { ax_owning_window_minimized(element, window_id) };
+        if already_minimized != Some(true)
+            && unsafe { try_minimize_owning_ax_window(element, window_id) }
+        {
+            return Ok(AxClickStep::Done((
+                format!(
+                    "✅ Performed {ax_action} on [{idx}] {role} \"{title}\" and confirmed \
+                     AXMinimized=true on window {window_id}."
+                ),
+                false,
+                None,
+                false,
+            )));
+        }
+    }
+    if ax_action == "AXPress" && !foreground && is_close_button && window_open_before_press {
+        let closed_first_try = window_closes_within(
+            || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+            std::time::Duration::from_millis(150),
+            SELECTION_READBACK_POLL,
+        );
+        if !closed_first_try
+            && unsafe { crate::ax::bindings::copy_bool_attr(element, "AXEnabled") } != Some(false)
+        {
+            if let Ok(scope) = crate::input::skylight::enter_exact_window_key_checked(
+                pid as libc::pid_t,
+                window_id,
+            ) {
+                let _ = unsafe { crate::ax::bindings::perform_action(element, ax_action) };
+                let closed_retry = window_closes_within(
+                    || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+                    SELECTION_READBACK_TIMEOUT,
+                    SELECTION_READBACK_POLL,
+                );
+                let _ = scope.finish();
+                if closed_retry {
+                    return Ok(AxClickStep::Done((
+                        format!(
+                            "✅ Performed {ax_action} on [{idx}] {role} \"{title}\" with exact \
+                             window key scope; verified window {window_id} closed."
+                        ),
+                        false,
+                        None,
+                        false,
+                    )));
+                }
+            }
+        }
+    }
     let mut summary = format!("✅ Performed {ax_action} on [{idx}] {role} \"{title}\".");
     let evidence = probe.observe();
     if let Some(evidence) = evidence {

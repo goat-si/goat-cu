@@ -1927,7 +1927,9 @@ fn should_retry_chromium_web_wake(
     chromium_target
         && !tree.truncated
         && tree.window_scope.as_ref().is_none_or(|s| s.is_matched())
-        && (tree.nodes.is_empty() || crate::ax::tree::has_empty_web_area(&tree.nodes))
+        && (tree.nodes.is_empty()
+            || crate::ax::tree::has_empty_web_area(&tree.nodes)
+            || !tree.nodes.iter().any(|n| n.role == "AXWebArea"))
 }
 
 /// Apply stateful post-redaction tree diffing (or record a full baseline) onto
@@ -5641,6 +5643,28 @@ mod canonical_output_tests {
         };
         assert!(should_retry_chromium_web_wake(&tree, true));
         assert!(!should_retry_chromium_web_wake(&tree, false));
+
+        // Electron/Chromium chrome-only walk (AXWindow + buttons, no AXWebArea yet)
+        // also warrants one wake retry (`P-D04`), whereas a populated AXWebArea does not.
+        let mut window_only = tree.nodes[0].clone();
+        window_only.role = "AXWindow".to_owned();
+        let chrome_only_tree = crate::ax::tree::TreeWalkResult {
+            nodes: vec![window_only.clone()],
+            ..tree
+        };
+        assert!(should_retry_chromium_web_wake(&chrome_only_tree, true));
+
+        let mut web_root = window_only.clone();
+        web_root.role = "AXWebArea".to_owned();
+        web_root.depth = 1;
+        let mut web_child = window_only;
+        web_child.role = "AXStaticText".to_owned();
+        web_child.depth = 2;
+        let populated_tree = crate::ax::tree::TreeWalkResult {
+            nodes: vec![web_root, web_child],
+            ..chrome_only_tree
+        };
+        assert!(!should_retry_chromium_web_wake(&populated_tree, true));
     }
 
     #[test]

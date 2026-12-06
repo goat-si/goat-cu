@@ -1186,6 +1186,272 @@ fn document_path_of_window(pid: i32, window_id: u32) -> Option<std::path::PathBu
     }
 }
 
+/// Window-scoped native AX chrome fallback for standard window lifecycle menu
+/// commands (`File > Close`, `Window > Minimize`, `Cmd+W`, `Cmd+M`) when macOS
+/// disables the menu bar item in a background app or an `NSPanel` cannot hold
+/// `AXMainWindow` (KT-BUG-04 / P-D02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowControlFallback {
+    Close,
+    Minimize,
+}
+
+fn is_plain_cmd_key_equivalent(combo: &str, key: char) -> bool {
+    let parts: Vec<String> = combo
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let has_cmd = matches!(parts[0].as_str(), "cmd" | "command" | "super" | "super_l" | "meta");
+    has_cmd && parts[1].len() == 1 && parts[1].starts_with(key)
+}
+
+fn window_control_fallback_for_menu(
+    path: &[String],
+    request: &MenuRequest,
+) -> Option<WindowControlFallback> {
+    if let MenuRequest::KeyEquivalent(combo) = request {
+        if is_plain_cmd_key_equivalent(combo, 'w') {
+            return Some(WindowControlFallback::Close);
+        }
+        if is_plain_cmd_key_equivalent(combo, 'm') {
+            return Some(WindowControlFallback::Minimize);
+        }
+    }
+    if path.len() != 2 {
+        return None;
+    }
+    let top = path[0].trim().to_ascii_lowercase();
+    let item = path[1].trim().to_ascii_lowercase();
+    let is_file_or_window = matches!(
+        top.as_str(),
+        "file" | "window" | "파일" | "윈도우" | "창"
+    );
+    if is_file_or_window
+        && matches!(
+            item.as_str(),
+            "close" | "close window" | "닫기" | "윈도우 닫기" | "창 닫기"
+        )
+    {
+        return Some(WindowControlFallback::Close);
+    }
+    let is_window_menu = matches!(top.as_str(), "window" | "윈도우" | "창");
+    if is_window_menu
+        && matches!(item.as_str(), "minimize" | "minimize window" | "최소화")
+    {
+        return Some(WindowControlFallback::Minimize);
+    }
+    None
+}
+
+/// Three-way result of a background AX window-control fallback so callers
+/// never report `dispatched: false` / `effect: "refused"` after an AX press
+/// or `AXMinimized=true` write has already been sent.
+#[derive(Debug)]
+enum WindowControlFallbackOutcome {
+    /// No AX mutation was posted (window/button unavailable, button disabled,
+    /// off-Space, or checked key-scope entry refused before posting).
+    NotAttempted,
+    /// Mutation was posted and confirmed by readback.
+    Confirmed(Box<ToolResult>),
+    /// An AX mutation was posted, but readback did not confirm completion
+    /// within the bounded wait (e.g. an unsaved-changes sheet opened on Close).
+    DispatchedUnconfirmed { detail: String },
+}
+
+fn should_attempt_window_control_fallback(
+    fallback: Option<WindowControlFallback>,
+    off_space: bool,
+) -> Option<WindowControlFallback> {
+    if off_space {
+        None
+    } else {
+        fallback
+    }
+}
+
+fn resolve_window_control_fallback_outcome(
+    outcome: Result<WindowControlFallbackOutcome, String>,
+    preface: &str,
+    path: &[String],
+    refusal_result: impl FnOnce() -> ToolResult,
+) -> ToolResult {
+    match outcome {
+        Ok(WindowControlFallbackOutcome::Confirmed(result)) => *result,
+        Ok(WindowControlFallbackOutcome::NotAttempted) => refusal_result(),
+        Ok(WindowControlFallbackOutcome::DispatchedUnconfirmed { detail }) => uncertain_dispatch(
+            preface,
+            path,
+            &detail,
+            Dispatch::Sent,
+            ActionTransport::MacosAxAction,
+        ),
+        Err(join_error) => uncertain_dispatch(
+            preface,
+            path,
+            &format!("the window-control fallback task ended without a result ({join_error})"),
+            Dispatch::Possible,
+            ActionTransport::MacosAxAction,
+        ),
+    }
+}
+
+/// Execute a window-scoped Close or Minimize fallback strictly against the
+/// exact `AXWindow` matching `window_id` without activating the app.
+///
+/// Never nests a second `WindowKeyScope` when `outer_scope_held` is already
+/// `true`; when acquiring a fresh scope for `Close`, uses
+/// `enter_exact_window_key_checked` so `UserTyping` / `OffSpaceWouldFront`
+/// abort cleanly as `NotAttempted` before posting `AXPress`.
+unsafe fn run_background_window_control_fallback(
+    pid: i32,
+    window_id: u32,
+    kind: WindowControlFallback,
+    outer_scope_held: bool,
+    preface: &str,
+    path: &[String],
+) -> WindowControlFallbackOutcome {
+    if crate::windows::window_on_current_space_by_id(window_id) == Some(false) {
+        return WindowControlFallbackOutcome::NotAttempted;
+    }
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return WindowControlFallbackOutcome::NotAttempted;
+    }
+    set_messaging_timeout(app);
+    let mut target_window: Option<AXUIElementRef> = None;
+    for window in copy_ax_windows_including(app, pid, window_id) {
+        if target_window.is_none() && ax_get_window_id(window) == Some(window_id) {
+            target_window = Some(window);
+        } else {
+            CFRelease(window as CFTypeRef);
+        }
+    }
+    CFRelease(app as CFTypeRef);
+    let Some(window) = target_window else {
+        return WindowControlFallbackOutcome::NotAttempted;
+    };
+    set_messaging_timeout(window);
+
+    let result = match kind {
+        WindowControlFallback::Close => {
+            let Some(btn) = copy_element_attr(window, "AXCloseButton") else {
+                CFRelease(window as CFTypeRef);
+                return WindowControlFallbackOutcome::NotAttempted;
+            };
+            set_messaging_timeout(btn);
+            if copy_bool_attr(btn, "AXEnabled") == Some(false) {
+                CFRelease(btn as CFTypeRef);
+                CFRelease(window as CFTypeRef);
+                return WindowControlFallbackOutcome::NotAttempted;
+            }
+            let local_scope = if outer_scope_held {
+                None
+            } else {
+                match crate::input::skylight::enter_exact_window_key_checked(
+                    pid as libc::pid_t,
+                    window_id,
+                ) {
+                    Ok(scope) => Some(scope),
+                    Err(_) => {
+                        CFRelease(btn as CFTypeRef);
+                        CFRelease(window as CFTypeRef);
+                        return WindowControlFallbackOutcome::NotAttempted;
+                    }
+                }
+            };
+            let ax_err = perform_action(btn, "AXPress");
+            let deadline = std::time::Instant::now() + Duration::from_millis(400);
+            let mut gone = false;
+            while std::time::Instant::now() < deadline {
+                if crate::windows::describe_window(window_id).is_none() {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if let Some(scope) = local_scope {
+                let _ = scope.finish();
+            }
+            CFRelease(btn as CFTypeRef);
+            if gone {
+                WindowControlFallbackOutcome::Confirmed(Box::new(background_success(
+                    format!(
+                        "{preface}{} was unavailable in the background, so window {window_id} \
+                         was closed directly via its native AXCloseButton without activating \
+                         the app. Verified: window {window_id} is closed.",
+                        path.join(" > ")
+                    ),
+                    ActionEffect::Confirmed,
+                    ActionTransport::MacosAxAction,
+                    "Window disappeared from WindowServer after pressing its exact AXCloseButton",
+                )))
+            } else {
+                WindowControlFallbackOutcome::DispatchedUnconfirmed {
+                    detail: format!(
+                        "AXPress was sent to AXCloseButton on window {window_id} (AX status \
+                         {ax_err}), but the window remained open after 400 ms (for example, an \
+                         unsaved-changes sheet may have opened)"
+                    ),
+                }
+            }
+        }
+        WindowControlFallback::Minimize => {
+            let mut posted = false;
+            if let Some(btn) = copy_element_attr(window, "AXMinimizeButton") {
+                set_messaging_timeout(btn);
+                if copy_bool_attr(btn, "AXEnabled") != Some(false) {
+                    let _ = perform_action(btn, "AXPress");
+                    posted = true;
+                }
+                CFRelease(btn as CFTypeRef);
+            }
+            if copy_bool_attr(window, "AXMinimized") != Some(true) {
+                let _ = set_bool_attr_true(window, "AXMinimized");
+                posted = true;
+            }
+            if !posted {
+                CFRelease(window as CFTypeRef);
+                return WindowControlFallbackOutcome::NotAttempted;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(400);
+            let mut minimized = false;
+            while std::time::Instant::now() < deadline {
+                if copy_bool_attr(window, "AXMinimized") == Some(true) {
+                    minimized = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if minimized {
+                WindowControlFallbackOutcome::Confirmed(Box::new(background_success(
+                    format!(
+                        "{preface}{} was unavailable in the background, so window {window_id} \
+                         was minimized directly via accessibility (AXMinimized=true) without \
+                         activating the app. Verified: AXMinimized is true.",
+                        path.join(" > ")
+                    ),
+                    ActionEffect::Confirmed,
+                    ActionTransport::MacosAxAction,
+                    "AXMinimized read back true on the exact target window",
+                )))
+            } else {
+                WindowControlFallbackOutcome::DispatchedUnconfirmed {
+                    detail: format!(
+                        "AXMinimizeButton / AXMinimized=true was sent to window {window_id}, \
+                         but AXMinimized did not read back true within 400 ms"
+                    ),
+                }
+            }
+        }
+    };
+    CFRelease(window as CFTypeRef);
+    result
+}
+
 /// How a background menu command was asked for, so the result can say it.
 #[derive(Debug, Clone)]
 pub(super) enum MenuRequest {
@@ -1291,6 +1557,7 @@ pub(super) async fn run_in_background_with_lease(
         let entry = scope.entry();
         entry.records_posted > 0 || entry.records_uncertain || entry.ax_write
     }) || validation.is_some_and(RouteValidation::posted_anything);
+    let fallback_control = window_control_fallback_for_menu(&path, &request);
     let mut result = match outcome {
         Ok(Ok(PressedItem { is_save: true, .. })) if document.is_some() => {
             let file = document.clone().expect("checked");
@@ -1400,7 +1667,28 @@ pub(super) async fn run_in_background_with_lease(
             menu_validation_failure(&preface, &path, &message, dispatch)
         }
         Ok(Err(BackgroundPressError::Disabled { message, .. })) => {
-            background_unavailable(format!("{preface}{message}"), inputs_posted)
+            let outer_scope_held = scope.is_some();
+            if let Some(kind) = fallback_control {
+                let fb_preface = preface.clone();
+                let fb_path = path.clone();
+                let outcome = latency::spawn_action_blocking(move || unsafe {
+                    run_background_window_control_fallback(
+                        pid,
+                        window_id,
+                        kind,
+                        outer_scope_held,
+                        &fb_preface,
+                        &fb_path,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string());
+                resolve_window_control_fallback_outcome(outcome, &preface, &path, || {
+                    background_unavailable(format!("{preface}{message}"), inputs_posted)
+                })
+            } else {
+                background_unavailable(format!("{preface}{message}"), inputs_posted)
+            }
         }
         Ok(Err(BackgroundPressError::UnboundWindow {
             requested,
@@ -1412,7 +1700,29 @@ pub(super) async fn run_in_background_with_lease(
             })
             .await
             .unwrap_or(false);
-            unbound_menu_window(pid, requested, focused, main, off_space)
+            let outer_scope_held = scope.is_some();
+            if let Some(kind) = should_attempt_window_control_fallback(fallback_control, off_space)
+            {
+                let fb_preface = preface.clone();
+                let fb_path = path.clone();
+                let outcome = latency::spawn_action_blocking(move || unsafe {
+                    run_background_window_control_fallback(
+                        pid,
+                        window_id,
+                        kind,
+                        outer_scope_held,
+                        &fb_preface,
+                        &fb_path,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string());
+                resolve_window_control_fallback_outcome(outcome, &preface, &path, || {
+                    unbound_menu_window(pid, requested, focused, main, off_space)
+                })
+            } else {
+                unbound_menu_window(pid, requested, focused, main, off_space)
+            }
         }
         Ok(Err(BackgroundPressError::Other(error))) => refusal(error),
         Ok(Err(BackgroundPressError::SentWithError(error))) => uncertain_dispatch(
@@ -1433,22 +1743,50 @@ pub(super) async fn run_in_background_with_lease(
             ActionTransport::MacosAxAction,
         ),
         Ok(Err(BackgroundPressError::KeyNotHeld(reason))) => {
-            let mut refused = super::background_refusal_result(
-                pid,
-                window_id,
-                &cua_driver_core::background_input::BackgroundRefusal {
-                    code: super::WINDOW_NOT_KEY,
-                    reason: format!(
-                        "invoke_menu: window {window_id} could not be held as the app's key \
-                         window ({reason}); no menu action was dispatched"
-                    ),
-                    advice: Some("foreground"),
-                },
-            );
-            if let Some(structured) = refused.structured_content.as_mut() {
-                structured["hint"] = serde_json::Value::String(UNBOUND_MENU_HINT.to_owned());
+            let off_space = latency::spawn_action_blocking(move || {
+                crate::windows::window_on_current_space_by_id(window_id) == Some(false)
+            })
+            .await
+            .unwrap_or(false);
+            let outer_scope_held = scope.is_some();
+            let make_key_refusal = || {
+                let mut refused = super::background_refusal_result(
+                    pid,
+                    window_id,
+                    &cua_driver_core::background_input::BackgroundRefusal {
+                        code: super::WINDOW_NOT_KEY,
+                        reason: format!(
+                            "invoke_menu: window {window_id} could not be held as the app's key \
+                             window ({reason}); no menu action was dispatched"
+                        ),
+                        advice: (!off_space).then_some("foreground"),
+                    },
+                );
+                if let Some(structured) = refused.structured_content.as_mut() {
+                    structured["hint"] = serde_json::Value::String(UNBOUND_MENU_HINT.to_owned());
+                }
+                refused
+            };
+            if let Some(kind) = should_attempt_window_control_fallback(fallback_control, off_space)
+            {
+                let fb_preface = preface.clone();
+                let fb_path = path.clone();
+                let outcome = latency::spawn_action_blocking(move || unsafe {
+                    run_background_window_control_fallback(
+                        pid,
+                        window_id,
+                        kind,
+                        outer_scope_held,
+                        &fb_preface,
+                        &fb_path,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string());
+                resolve_window_control_fallback_outcome(outcome, &preface, &path, make_key_refusal)
+            } else {
+                make_key_refusal()
             }
-            refused
         }
         Ok(Err(BackgroundPressError::EnablementUnknown(message))) => {
             let message = format!("{preface}{message}. The menu action was not dispatched.");
@@ -2965,5 +3303,120 @@ mod tests {
         let structured = result.structured_content.expect("structured refusal");
         assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
         assert_eq!(structured["effect_started"], false);
+    }
+
+    #[test]
+    fn window_control_fallback_matches_only_exact_close_and_minimize_commands() {
+        let path = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+        for (p, expected) in [
+            (path("File", "Close"), Some(WindowControlFallback::Close)),
+            (
+                path("File", "Close Window"),
+                Some(WindowControlFallback::Close),
+            ),
+            (path("Window", "Close"), Some(WindowControlFallback::Close)),
+            (path("파일", "닫기"), Some(WindowControlFallback::Close)),
+            (
+                path("Window", "Minimize"),
+                Some(WindowControlFallback::Minimize),
+            ),
+            (
+                path("Window", "Minimize Window"),
+                Some(WindowControlFallback::Minimize),
+            ),
+            (path("윈도우", "최소화"), Some(WindowControlFallback::Minimize)),
+            (path("File", "Save"), None),
+            (path("Edit", "Copy"), None),
+            (path("Window", "Zoom"), None),
+            (path("File", "Close All"), None),
+        ] {
+            assert_eq!(
+                window_control_fallback_for_menu(&p, &MenuRequest::Path),
+                expected,
+                "path={p:?}"
+            );
+        }
+        assert_eq!(
+            window_control_fallback_for_menu(
+                &path("File", "Close"),
+                &MenuRequest::KeyEquivalent("cmd+w".into())
+            ),
+            Some(WindowControlFallback::Close)
+        );
+        assert_eq!(
+            window_control_fallback_for_menu(
+                &path("Window", "Minimize"),
+                &MenuRequest::KeyEquivalent("Super_L+m".into())
+            ),
+            Some(WindowControlFallback::Minimize)
+        );
+        assert_eq!(
+            window_control_fallback_for_menu(
+                &path("File", "Close All"),
+                &MenuRequest::KeyEquivalent("cmd+shift+w".into())
+            ),
+            None
+        );
+        assert_eq!(
+            window_control_fallback_for_menu(
+                &path("KakaoTalk", "Quit"),
+                &MenuRequest::KeyEquivalent("cmd+q".into())
+            ),
+            None
+        );
+
+        // Off-Space windows must skip window-control fallback completely.
+        assert_eq!(
+            should_attempt_window_control_fallback(Some(WindowControlFallback::Close), true),
+            None
+        );
+        assert_eq!(
+            should_attempt_window_control_fallback(Some(WindowControlFallback::Minimize), true),
+            None
+        );
+        assert_eq!(
+            should_attempt_window_control_fallback(Some(WindowControlFallback::Close), false),
+            Some(WindowControlFallback::Close)
+        );
+
+        // Dispatch honesty: `NotAttempted` preserves the original refusal
+        // (`dispatched: false`, `effect: "refused"`), whereas
+        // `DispatchedUnconfirmed` MUST emit `unverifiable` (`dispatched: true`),
+        // never `dispatched: false` / `effect: "refused"`.
+        let close_path = path("File", "Close");
+        let not_attempted = resolve_window_control_fallback_outcome(
+            Ok(WindowControlFallbackOutcome::NotAttempted),
+            "",
+            &close_path,
+            || background_unavailable("menu disabled".into(), false),
+        );
+        let na_data = not_attempted.structured_content.expect("structured");
+        assert_eq!(na_data["effect"], "refused");
+        assert_eq!(na_data["dispatched"], false);
+
+        let unconfirmed = resolve_window_control_fallback_outcome(
+            Ok(WindowControlFallbackOutcome::DispatchedUnconfirmed {
+                detail: "unsaved-changes sheet opened".into(),
+            }),
+            "",
+            &close_path,
+            || background_unavailable("menu disabled".into(), false),
+        );
+        let unc_data = unconfirmed.structured_content.expect("structured");
+        assert_eq!(unc_data["status"], "unverifiable");
+        assert_eq!(unc_data["effect"], "unverifiable");
+        assert_eq!(unc_data["dispatched"], true);
+        assert_ne!(unc_data["effect"], "refused");
+
+        let join_err = resolve_window_control_fallback_outcome(
+            Err("worker cancelled".into()),
+            "",
+            &close_path,
+            || background_unavailable("menu disabled".into(), false),
+        );
+        let join_data = join_err.structured_content.expect("structured");
+        assert_eq!(join_data["status"], "unverifiable");
+        assert_eq!(join_data["effect"], "unverifiable");
+        assert!(join_data.get("dispatched").is_none());
     }
 }

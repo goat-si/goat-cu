@@ -488,10 +488,10 @@ pub(super) const ENTRIES: &[Entry] = &[
         file: "tools/list_windows.rs",
         item: "ListWindowsTool::invoke",
         primitive: "tokio::task::spawn_blocking",
-        fingerprint: 3072457153962588097,
+        fingerprint: 7341405646054970849,
         occurrence: 1,
         category: Category::Read,
-        reason: "window listing and bracketed process-instance labels",
+        reason: "window listing, Electron AXManualAccessibility opt-in, and bracketed process-instance labels",
     },
     Entry {
         file: "tools/mod.rs",

@@ -3599,6 +3599,58 @@ pub fn get_process_psn_for_window(window_id: u32, pid: libc::pid_t, out_psn: &mu
     false
 }
 
+/// Window-level frontmost classification for collaborative background input
+/// gating (`DF-405`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontWindowScope {
+    /// Another application is frontmost.
+    DifferentApp,
+    /// The target application is frontmost, and the user is focused on a
+    /// different window of that application (`focused_window_id != target_wid`).
+    DifferentWindow { focused_window_id: u32 },
+    /// The target application is frontmost and `target_wid` is its key/focused
+    /// window.
+    SameWindow,
+    /// The target application is frontmost, but its focused window ID could not
+    /// be determined.
+    AppFrontWindowUnknown,
+    /// WindowServer front process state could not be read.
+    Unknown,
+}
+
+/// Pure classifier combining process-level frontmost match with the app's
+/// currently focused/key window ID.
+pub(crate) fn classify_front_window_scope(
+    front_process_matches: Option<bool>,
+    focused_window_id: Option<u32>,
+    target_wid: u32,
+) -> FrontWindowScope {
+    match front_process_matches {
+        Some(false) => FrontWindowScope::DifferentApp,
+        None => FrontWindowScope::Unknown,
+        Some(true) => match focused_window_id {
+            Some(wid) if wid == target_wid => FrontWindowScope::SameWindow,
+            Some(other) => FrontWindowScope::DifferentWindow {
+                focused_window_id: other,
+            },
+            None => FrontWindowScope::AppFrontWindowUnknown,
+        },
+    }
+}
+
+/// Window-level counterpart to [`front_process_matches`]: distinguishes
+/// another app, a sibling window of the same app, and the exact target window.
+pub fn front_window_scope(target_pid: libc::pid_t, target_wid: u32) -> FrontWindowScope {
+    let front_match = front_process_matches(target_pid, target_wid);
+    if front_match != Some(true) {
+        return classify_front_window_scope(front_match, None, target_wid);
+    }
+    let focused_wid = key_focus_of_pid(target_pid)
+        .window
+        .or_else(|| crate::ax::bindings::focused_window_id_of_pid(target_pid));
+    classify_front_window_scope(front_match, focused_wid, target_wid)
+}
+
 /// Return whether WindowServer currently considers the exact window's process
 /// frontmost. Unlike `NSWorkspace.frontmostApplication`, this query does not
 /// depend on the caller's AppKit run loop processing an activation update.
@@ -6113,5 +6165,31 @@ mod repin_tests {
         assert!(await_key_restores_for_pid(Some(-99_203), Duration::from_secs(2)));
         assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 3);
         drop(direct);
+    }
+
+    #[test]
+    fn front_window_scope_distinguishes_app_sibling_window_and_target_window() {
+        assert_eq!(
+            classify_front_window_scope(Some(false), Some(20), 20),
+            FrontWindowScope::DifferentApp
+        );
+        assert_eq!(
+            classify_front_window_scope(None, Some(20), 20),
+            FrontWindowScope::Unknown
+        );
+        assert_eq!(
+            classify_front_window_scope(Some(true), Some(20), 20),
+            FrontWindowScope::SameWindow
+        );
+        assert_eq!(
+            classify_front_window_scope(Some(true), Some(99), 20),
+            FrontWindowScope::DifferentWindow {
+                focused_window_id: 99
+            }
+        );
+        assert_eq!(
+            classify_front_window_scope(Some(true), None, 20),
+            FrontWindowScope::AppFrontWindowUnknown
+        );
     }
 }

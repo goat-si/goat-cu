@@ -63,6 +63,12 @@ impl Tool for ListWindowsTool {
         // The listing reads WindowServer, AX and process state: off the
         // async runtime (#299 review).
         let listing = tokio::task::spawn_blocking(move || {
+            // P-D04: when binding/listing a specific Electron app by pid,
+            // enable `AXManualAccessibility = true` up front so the first
+            // `get_window_state` walk sees its populated web tree.
+            if let Some(pid) = pid_filter {
+                crate::ax::enablement::warm_electron_accessibility(pid);
+            }
             // #299: a pid is labelled only when it names the same process
             // start before and after the listing.
             let before = crate::process_identity::labels_before(&match pid_filter {

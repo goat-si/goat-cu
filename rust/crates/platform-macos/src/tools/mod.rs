@@ -498,6 +498,57 @@ pub(crate) fn physical_key_down_idle_ms() -> Option<u64> {
     idle_ms_of(&[10]) // kCGEventKeyDown
 }
 
+/// Milliseconds since the last physical keyboard event (key down/up/modifier).
+pub(crate) fn physical_keyboard_idle_ms() -> Option<u64> {
+    min_readable_idle_ms(&[
+        10, // kCGEventKeyDown
+        11, // kCGEventKeyUp
+        12, // kCGEventFlagsChanged
+    ])
+}
+
+/// Milliseconds since the last physical pointer/scroll event.
+pub(crate) fn physical_pointer_idle_ms() -> Option<u64> {
+    min_readable_idle_ms(&[
+        1,  // kCGEventLeftMouseDown
+        2,  // kCGEventLeftMouseUp
+        3,  // kCGEventRightMouseDown
+        4,  // kCGEventRightMouseUp
+        5,  // kCGEventMouseMoved
+        6,  // kCGEventLeftMouseDragged
+        7,  // kCGEventRightMouseDragged
+        22, // kCGEventScrollWheel
+    ])
+}
+
+fn min_readable_idle_ms(kinds: &[u32]) -> Option<u64> {
+    const HID_SYSTEM_STATE: i32 = 1;
+    kinds
+        .iter()
+        .filter_map(|&kind| {
+            let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) };
+            (secs.is_finite() && secs >= 0.0).then_some((secs * 1_000.0) as u64)
+        })
+        .min()
+}
+
+fn cursor_inside_window(window_id: u32) -> Option<bool> {
+    use core_graphics::{
+        event::CGEvent,
+        event_source::{CGEventSource, CGEventSourceStateID},
+    };
+    let bounds = crate::windows::window_bounds_by_id(window_id)?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+    let event = CGEvent::new(source).ok()?;
+    let loc = event.location();
+    Some(
+        loc.x >= bounds.x
+            && loc.x < bounds.x + bounds.width
+            && loc.y >= bounds.y
+            && loc.y < bounds.y + bounds.height,
+    )
+}
+
 /// The shortest time since any of `kinds` arrived from hardware, `None`
 /// when any of them is unreadable.
 fn idle_ms_of(kinds: &[u32]) -> Option<u64> {
@@ -569,6 +620,7 @@ pub(crate) fn gate_foreground_physical_idle(
 /// Whether the person is working in the app an action targets: its app is
 /// frontmost and their last physical input is within `threshold_ms`. Pure, so
 /// the rule is tested without a desktop. `Some(idle_ms)` means refuse.
+#[cfg(test)]
 pub(crate) fn user_takeover_idle(
     target_is_front: Option<bool>,
     observed_idle_ms: Option<u64>,
@@ -580,10 +632,132 @@ pub(crate) fn user_takeover_idle(
     observed_idle_ms.filter(|idle| *idle < threshold_ms)
 }
 
-/// Refuse a background action while the person is using the target app: the
-/// app is frontmost and they typed or moved the pointer a moment ago. Nothing
-/// is sent. An app that is not frontmost (the person is elsewhere) is never
-/// refused, and neither is an unreadable state.
+/// Inputs for window-level background collaboration gating (`DF-405`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowCollaborationSample {
+    pub(crate) scope: crate::input::skylight::FrontWindowScope,
+    pub(crate) keyboard_idle_ms: Option<u64>,
+    pub(crate) pointer_idle_ms: Option<u64>,
+    pub(crate) pointer_in_target_window: Option<bool>,
+    pub(crate) threshold_ms: u64,
+}
+
+/// Decision of the window-level collaboration gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowCollaborationDecision {
+    /// Background AX action may proceed without yielding.
+    Continue,
+    /// User is actively interacting with the same target window/focused control;
+    /// yield without dispatching the mutation.
+    Yield {
+        idle_ms: u64,
+        window_scope: &'static str,
+    },
+}
+
+/// Pure window-level collaboration evaluator (`DF-405`):
+/// - Another app frontmost or unknown state → `Continue`.
+/// - Same app, different focused window → `Continue` unless the pointer is
+///   actively inside the target window itself.
+/// - Same target window (or frontmost app with unknown focused window):
+///   - Recent keyboard input → `Yield`.
+///   - Recent pointer input strictly outside the target window bounds (e.g.
+///     hovering/clicking the Dock while Calculator is frontmost) with no recent
+///     keyboard input → `Continue`.
+///   - Recent pointer input inside the target window (or unreadable bounds) →
+///     `Yield`.
+pub(crate) fn evaluate_window_collaboration(
+    sample: WindowCollaborationSample,
+) -> WindowCollaborationDecision {
+    use crate::input::skylight::FrontWindowScope;
+
+    if sample.threshold_ms == 0 {
+        return WindowCollaborationDecision::Continue;
+    }
+    let key_active = sample
+        .keyboard_idle_ms
+        .filter(|idle| *idle < sample.threshold_ms);
+    let pointer_active = sample
+        .pointer_idle_ms
+        .filter(|idle| *idle < sample.threshold_ms);
+
+    match sample.scope {
+        FrontWindowScope::DifferentApp | FrontWindowScope::Unknown => {
+            WindowCollaborationDecision::Continue
+        }
+        FrontWindowScope::DifferentWindow { .. } => {
+            if sample.pointer_in_target_window == Some(true) {
+                if let Some(idle_ms) = pointer_active {
+                    return WindowCollaborationDecision::Yield {
+                        idle_ms,
+                        window_scope: "same_window_pointer",
+                    };
+                }
+            }
+            WindowCollaborationDecision::Continue
+        }
+        FrontWindowScope::SameWindow | FrontWindowScope::AppFrontWindowUnknown => {
+            let window_scope = match sample.scope {
+                FrontWindowScope::SameWindow => "same_window",
+                _ => "app_focused",
+            };
+            if let Some(idle_ms) = key_active {
+                let earliest = pointer_active
+                    .filter(|_| sample.pointer_in_target_window != Some(false))
+                    .map_or(idle_ms, |p| idle_ms.min(p));
+                return WindowCollaborationDecision::Yield {
+                    idle_ms: earliest,
+                    window_scope,
+                };
+            }
+            if let Some(idle_ms) = pointer_active {
+                if sample.pointer_in_target_window == Some(false) {
+                    return WindowCollaborationDecision::Continue;
+                }
+                return WindowCollaborationDecision::Yield {
+                    idle_ms,
+                    window_scope,
+                };
+            }
+            WindowCollaborationDecision::Continue
+        }
+    }
+}
+
+/// Build the structured `user_interacting` / `human_yield` refusal payload
+/// preserving `driverCode`, `frontmost`, `window_scope`, `idle_ms`, and
+/// `retry_after_ms` without dispatching any mutation (`DF-405`).
+pub(crate) fn build_user_interacting_yield(
+    pid: i32,
+    window_id: Option<u32>,
+    idle_ms: u64,
+    threshold_ms: u64,
+    window_scope: &'static str,
+) -> cua_driver_core::protocol::ToolResult {
+    let retry_after_ms = threshold_ms.saturating_sub(idle_ms).max(1);
+    let fields = serde_json::json!({
+        "pid": pid,
+        "window_id": window_id,
+        "driverCode": cua_driver_core::delivery::USER_INTERACTING_CODE,
+        "frontmost": true,
+        "window_scope": window_scope,
+        "human_yield": {
+            "paused": true,
+            "notice": crate::focus_arbiter::HUMAN_YIELD_NOTICE,
+            "driverCode": cua_driver_core::delivery::USER_INTERACTING_CODE,
+            "frontmost": true,
+            "window_scope": window_scope,
+            "idle_ms": idle_ms,
+            "retry_after_ms": retry_after_ms,
+        }
+    });
+    cua_driver_core::delivery::user_interacting_result(idle_ms, threshold_ms, fields)
+}
+
+/// Refuse a background action only while the person is actively interacting
+/// with the same target window (or focused control): different apps, sibling
+/// windows of the same app, and unrelated pointer movement outside the target
+/// window continue cleanly (`DF-405`). Nothing is sent on yield.
 pub(crate) fn gate_user_takeover(
     pid: i32,
     window_id: Option<u32>,
@@ -593,21 +767,52 @@ pub(crate) fn gate_user_takeover(
         return Ok(());
     }
     let idle = physical_input_idle_ms();
-    // The front app is read only when there was recent input to refuse for.
+    // Read front window and pointer location only when there was recent input.
     if idle.is_none_or(|idle| idle >= threshold) {
         return Ok(());
     }
-    let front = match window_id {
-        Some(wid) => crate::input::skylight::front_process_matches(pid as libc::pid_t, wid),
-        None => Some(crate::apps::frontmost_pid() == Some(pid)),
+    let scope = match window_id {
+        Some(wid) => crate::input::skylight::front_window_scope(pid as libc::pid_t, wid),
+        None => match crate::apps::frontmost_pid() {
+            Some(front_pid) if front_pid == pid => {
+                crate::input::skylight::FrontWindowScope::AppFrontWindowUnknown
+            }
+            Some(_) => crate::input::skylight::FrontWindowScope::DifferentApp,
+            None => crate::input::skylight::FrontWindowScope::Unknown,
+        },
     };
-    match user_takeover_idle(front, idle, threshold) {
-        Some(idle_ms) => Err(cua_driver_core::delivery::user_interacting_result(
+    if matches!(
+        scope,
+        crate::input::skylight::FrontWindowScope::DifferentApp
+            | crate::input::skylight::FrontWindowScope::Unknown
+    ) {
+        return Ok(());
+    }
+    let keyboard_idle_ms = physical_keyboard_idle_ms();
+    let pointer_idle_ms = physical_pointer_idle_ms();
+    let pointer_in_target_window = if pointer_idle_ms.is_some_and(|p| p < threshold) {
+        window_id.and_then(cursor_inside_window)
+    } else {
+        None
+    };
+    match evaluate_window_collaboration(WindowCollaborationSample {
+        scope,
+        keyboard_idle_ms,
+        pointer_idle_ms,
+        pointer_in_target_window,
+        threshold_ms: threshold,
+    }) {
+        WindowCollaborationDecision::Continue => Ok(()),
+        WindowCollaborationDecision::Yield {
+            idle_ms,
+            window_scope,
+        } => Err(build_user_interacting_yield(
+            pid,
+            window_id,
             idle_ms,
             threshold,
-            serde_json::json!({ "pid": pid, "window_id": window_id }),
+            window_scope,
         )),
-        None => Ok(()),
     }
 }
 
@@ -3536,6 +3741,122 @@ mod user_takeover_tests {
         assert_eq!(user_takeover_idle(Some(true), None, 750), None);
         // A zero threshold turns the refusal off.
         assert_eq!(user_takeover_idle(Some(true), Some(0), 0), None);
+    }
+
+    #[test]
+    fn window_level_collaboration_continues_for_sibling_windows_and_outside_pointer() {
+        use super::{
+            build_user_interacting_yield, evaluate_window_collaboration,
+            WindowCollaborationDecision, WindowCollaborationSample,
+        };
+        use crate::input::skylight::FrontWindowScope;
+
+        // 1. Different app: always CONTINUE.
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::DifferentApp,
+                keyboard_idle_ms: Some(10),
+                pointer_idle_ms: Some(10),
+                pointer_in_target_window: Some(true),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Continue
+        );
+
+        // 2. Same app, DIFFERENT focused window, pointer outside target: CONTINUE!
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::DifferentWindow {
+                    focused_window_id: 99,
+                },
+                keyboard_idle_ms: Some(50),
+                pointer_idle_ms: Some(40),
+                pointer_in_target_window: Some(false),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Continue
+        );
+
+        // 3. Same app, DIFFERENT focused window, pointer directly INSIDE target window: YIELD!
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::DifferentWindow {
+                    focused_window_id: 99,
+                },
+                keyboard_idle_ms: Some(2_000),
+                pointer_idle_ms: Some(80),
+                pointer_in_target_window: Some(true),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Yield {
+                idle_ms: 80,
+                window_scope: "same_window_pointer",
+            }
+        );
+
+        // 4. Same target window frontmost, but recent input is ONLY unrelated mouse
+        //    movement outside the target window (e.g. hovering Dock — DF-405): CONTINUE!
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::SameWindow,
+                keyboard_idle_ms: Some(5_000),
+                pointer_idle_ms: Some(30),
+                pointer_in_target_window: Some(false),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Continue
+        );
+
+        // 5. Same target window frontmost, user actively typing (even if pointer is
+        //    outside the window): YIELD!
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::SameWindow,
+                keyboard_idle_ms: Some(120),
+                pointer_idle_ms: Some(30),
+                pointer_in_target_window: Some(false),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Yield {
+                idle_ms: 120,
+                window_scope: "same_window",
+            }
+        );
+
+        // 6. Same target window frontmost, pointer inside target window: YIELD!
+        assert_eq!(
+            evaluate_window_collaboration(WindowCollaborationSample {
+                scope: FrontWindowScope::SameWindow,
+                keyboard_idle_ms: Some(5_000),
+                pointer_idle_ms: Some(150),
+                pointer_in_target_window: Some(true),
+                threshold_ms: 750,
+            }),
+            WindowCollaborationDecision::Yield {
+                idle_ms: 150,
+                window_scope: "same_window",
+            }
+        );
+
+        // 7. Structured human_yield refusal preserves driverCode, frontmost,
+        //    window_scope, idle_ms, retry_after_ms without sending mutation.
+        let result = build_user_interacting_yield(42, Some(700), 200, 750, "same_window");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured");
+        assert_eq!(structured["code"], "user_interacting");
+        assert_eq!(structured["driverCode"], "user_interacting");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["frontmost"], true);
+        assert_eq!(structured["window_scope"], "same_window");
+        assert_eq!(structured["idle_ms"], 200);
+        assert_eq!(structured["retry_after_ms"], 550);
+        assert_eq!(structured["human_yield"]["paused"], true);
+        assert_eq!(structured["human_yield"]["driverCode"], "user_interacting");
+        assert_eq!(structured["human_yield"]["frontmost"], true);
+        assert_eq!(structured["human_yield"]["window_scope"], "same_window");
+        assert_eq!(structured["human_yield"]["idle_ms"], 200);
+        assert_eq!(structured["human_yield"]["retry_after_ms"], 550);
     }
 }
 #[cfg(test)]

@@ -50,8 +50,42 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
 
 const K_CORE_EVENT_CLASS: u32 = fourcc(b"aevt"); // kCoreEventClass
 const K_AE_OPEN_APPLICATION: u32 = fourcc(b"oapp"); // kAEOpenApplication
+const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp"); // kAEReopenApplication
 const K_AUTO_GENERATE_RETURN_ID: i16 = -1; // kAutoGenerateReturnID
 const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
+
+/// Which LaunchServices AppleEvent to attach to an `NSWorkspace` launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAppleEvent {
+    /// Cold launch, new instance, or already-running app with visible windows.
+    Open,
+    /// Resident already-running app with 0 visible windows (e.g. KakaoTalk
+    /// after closing its main window): `aevt/rapp` triggers AppKit's
+    /// `applicationShouldHandleReopen:hasVisibleWindows:NO` while keeping
+    /// `activates = false`.
+    Reopen,
+}
+
+fn select_launch_apple_event(
+    creates_new_instance: bool,
+    already_running: bool,
+    has_visible_windows: bool,
+) -> LaunchAppleEvent {
+    if !creates_new_instance && already_running && !has_visible_windows {
+        LaunchAppleEvent::Reopen
+    } else {
+        LaunchAppleEvent::Open
+    }
+}
+
+fn pids_have_visible_window(pids: &HashSet<i32>) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    crate::windows::visible_windows().into_iter().any(|w| {
+        pids.contains(&w.pid) && w.layer == 0 && w.bounds.width > 1.0 && w.bounds.height > 1.0
+    })
+}
 
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
@@ -124,8 +158,17 @@ pub fn open_application(
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let config = build_configuration(cfg);
     let reconciliation = Reconciliation::new(cfg);
+    let already_running = !reconciliation.pids_before_request.is_empty();
+    let has_visible_windows = already_running
+        && !cfg.creates_new_instance
+        && pids_have_visible_window(&reconciliation.pids_before_request);
+    let launch_event = select_launch_apple_event(
+        cfg.creates_new_instance,
+        already_running,
+        has_visible_windows,
+    );
+    let config = build_configuration(cfg, launch_event);
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
@@ -179,7 +222,7 @@ pub fn open_urls_with_application(
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let config = build_configuration(cfg);
+    let config = build_configuration(cfg, LaunchAppleEvent::Open);
     let reconciliation = Reconciliation::new(cfg);
 
     let ns_urls: Vec<Retained<NSURL>> = urls
@@ -218,7 +261,10 @@ pub fn open_urls_with_application(
 /// Always sets `activates = false` and `addsToRecentItems = false` to match
 /// Swift's background-launch invariant, and always sets an explicit
 /// environment for the launched app.
-fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguration> {
+fn build_configuration(
+    cfg: &OpenConfig,
+    launch_event: LaunchAppleEvent,
+) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
         config.setActivates(false);
@@ -254,7 +300,10 @@ fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguratio
 
         if let Some(bid) = &cfg.apple_event_bundle_id {
             if !bid.is_empty() {
-                let event = apple_event::open_application_event(bid);
+                let event = match launch_event {
+                    LaunchAppleEvent::Open => apple_event::open_application_event(bid),
+                    LaunchAppleEvent::Reopen => apple_event::reopen_application_event(bid),
+                };
                 config.setAppleEvent(Some(&event));
             }
         }
@@ -552,19 +601,34 @@ mod tests {
         );
     }
     #[test]
-    fn running_existing_app_keeps_background_open_event() {
+    fn running_existing_app_with_visible_windows_keeps_background_open_event() {
         let production = include_str!("nsworkspace.rs")
             .split("#[cfg(test)]")
             .next()
             .unwrap();
         assert!(production.contains("config.setActivates(false)"));
-        assert!(!production.contains("K_AE_REOPEN_APPLICATION"));
-        assert!(!production.contains("b\"rapp\""));
+        assert_eq!(
+            super::select_launch_apple_event(false, true, true),
+            super::LaunchAppleEvent::Open
+        );
+    }
+
+    #[test]
+    fn running_resident_app_with_zero_visible_windows_uses_safe_reopen_event() {
+        assert_eq!(super::K_AE_REOPEN_APPLICATION, super::fourcc(b"rapp"));
+        assert_eq!(
+            super::select_launch_apple_event(false, true, false),
+            super::LaunchAppleEvent::Reopen
+        );
     }
 
     #[test]
     fn not_running_app_uses_open_event() {
         assert_eq!(super::K_AE_OPEN_APPLICATION, super::fourcc(b"oapp"));
+        assert_eq!(
+            super::select_launch_apple_event(false, false, false),
+            super::LaunchAppleEvent::Open
+        );
     }
 
     #[test]
@@ -576,6 +640,14 @@ mod tests {
         assert!(production
             .contains("config.setCreatesNewApplicationInstance(cfg.creates_new_instance)"));
         assert!(production.contains("apple_event::open_application_event(bid)"));
+        assert_eq!(
+            super::select_launch_apple_event(true, true, false),
+            super::LaunchAppleEvent::Open
+        );
+        assert_eq!(
+            super::select_launch_apple_event(true, true, true),
+            super::LaunchAppleEvent::Open
+        );
     }
 }
 
@@ -585,15 +657,14 @@ mod tests {
 /// is not exposed by `objc2-foundation 0.2.2`.
 mod apple_event {
     use super::{
-        NSAppleEventDescriptor, NSString, Retained, K_AE_OPEN_APPLICATION, K_ANY_TRANSACTION_ID,
-        K_AUTO_GENERATE_RETURN_ID, K_CORE_EVENT_CLASS,
+        NSAppleEventDescriptor, NSString, Retained, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
+        K_ANY_TRANSACTION_ID, K_AUTO_GENERATE_RETURN_ID, K_CORE_EVENT_CLASS,
     };
     use objc2::msg_send_id;
     use objc2::rc::Allocated;
     use objc2::ClassType;
 
-    /// Build an `aevt/oapp` AppleEvent addressed to the bundle id `bid`.
-    pub fn open_application_event(bid: &str) -> Retained<NSAppleEventDescriptor> {
+    fn application_event(bid: &str, event_id: u32) -> Retained<NSAppleEventDescriptor> {
         let target_string = NSString::from_str(bid);
         let target: Retained<NSAppleEventDescriptor> =
             unsafe { NSAppleEventDescriptor::descriptorWithBundleIdentifier(&target_string) };
@@ -604,12 +675,22 @@ mod apple_event {
             let event: Retained<NSAppleEventDescriptor> = msg_send_id![
                 alloc,
                 initWithEventClass: K_CORE_EVENT_CLASS,
-                eventID: K_AE_OPEN_APPLICATION,
+                eventID: event_id,
                 targetDescriptor: &*target,
                 returnID: K_AUTO_GENERATE_RETURN_ID,
                 transactionID: K_ANY_TRANSACTION_ID,
             ];
             event
         }
+    }
+
+    /// Build an `aevt/oapp` AppleEvent addressed to the bundle id `bid`.
+    pub fn open_application_event(bid: &str) -> Retained<NSAppleEventDescriptor> {
+        application_event(bid, K_AE_OPEN_APPLICATION)
+    }
+
+    /// Build an `aevt/rapp` (`kAEReopenApplication`) AppleEvent addressed to `bid`.
+    pub fn reopen_application_event(bid: &str) -> Retained<NSAppleEventDescriptor> {
+        application_event(bid, K_AE_REOPEN_APPLICATION)
     }
 }
