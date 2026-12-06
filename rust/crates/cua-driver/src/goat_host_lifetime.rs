@@ -45,7 +45,7 @@ impl StartupParent {
             let host = std::env::var(cua_driver_sdk::worker::PRIVATE_WORKER_HOST_PID_ENV)
                 .ok()
                 .and_then(|value| value.parse::<libc::pid_t>().ok());
-            unix::install_with(self.pid, unix::ParentWatch::Process { host })?;
+            unix::install_with(self.pid, host)?;
         }
         Ok(())
     }
@@ -63,19 +63,33 @@ mod unix {
     static LIFETIME_GROUP: OnceLock<cua_driver_core::goat_process_group::ProcessGroupLifetime> =
         OnceLock::new();
 
-    /// What ends a host-owned runtime on Linux. macOS always watches the
-    /// parent process with kqueue.
-    #[derive(Clone, Copy)]
-    pub(super) enum ParentWatch {
-        /// `PR_SET_PDEATHSIG`, which fires when the thread that spawned the
-        /// driver exits. Embedded hosts keep that thread for the driver's life.
-        #[cfg_attr(target_os = "macos", allow(dead_code))]
-        CreatingThread,
-        /// The parent process itself (a pidfd). The SDK spawns its private
-        /// worker on whichever thread constructs the driver, which may exit
-        /// while the host and the driver live on. `host` is the pid the SDK
-        /// says spawned the worker.
-        Process { host: Option<libc::pid_t> },
+    /// How a failed `pidfd_open(parent, 0)` on Linux should be handled.
+    ///
+    /// We intentionally watch the parent **process** (pidfd with `getppid`
+    /// polling fallback), never `PR_SET_PDEATHSIG`. On Linux `PR_SET_PDEATHSIG`
+    /// binds to the spawning OS thread rather than the parent process, so an
+    /// embedded host that spawns `cua-driver` from a short-lived worker thread
+    /// (e.g. Tokio blocking pool or libuv worker) would trigger spurious
+    /// `SIGTERM` as soon as that thread exits.
+    #[cfg(any(target_os = "linux", test))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum PidfdOpenFallback {
+        /// The parent process already exited (`ESRCH`).
+        ParentExited,
+        /// Kernel lacks `pidfd_open` (`ENOSYS`) or seccomp blocks it (`EPERM`):
+        /// fall back to polling `getppid()` (still process-bound, never thread-bound).
+        PollParentPid,
+        /// Unexpected OS failure; fail closed rather than running unsupervised.
+        Fatal,
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn classify_pidfd_open_error(errno: i32) -> PidfdOpenFallback {
+        match errno {
+            libc::ESRCH => PidfdOpenFallback::ParentExited,
+            libc::ENOSYS | libc::EPERM => PidfdOpenFallback::PollParentPid,
+            _ => PidfdOpenFallback::Fatal,
+        }
     }
 
     /// Whether the startup parent shows the runtime was orphaned before it
@@ -89,10 +103,13 @@ mod unix {
     }
 
     pub(super) fn install(parent: libc::pid_t) -> anyhow::Result<()> {
-        install_with(parent, ParentWatch::CreatingThread)
+        install_with(parent, None)
     }
 
-    pub(super) fn install_with(parent: libc::pid_t, watch: ParentWatch) -> anyhow::Result<()> {
+    pub(super) fn install_with(
+        parent: libc::pid_t,
+        host: Option<libc::pid_t>,
+    ) -> anyhow::Result<()> {
         let pid = unsafe { libc::getpid() };
         if unsafe { libc::setpgid(0, 0) } != 0 && unsafe { libc::getpgrp() } != pid {
             return Err(io::Error::last_os_error().into());
@@ -100,28 +117,9 @@ mod unix {
         LIFETIME_GROUP
             .set(cua_driver_core::goat_process_group::ProcessGroupLifetime::new(pid)?)
             .map_err(|_| io::Error::other("embedded lifetime already installed"))?;
-        let host = match watch {
-            ParentWatch::Process { host } => host,
-            ParentWatch::CreatingThread => None,
-        };
         if orphaned_at_startup(parent, host) || unsafe { libc::getppid() } != parent {
             terminate_group();
         }
-        #[cfg(target_os = "linux")]
-        if matches!(watch, ParentWatch::Process { .. }) {
-            match watch_parent_process(parent) {
-                // Kernels before 5.3 have no pidfd. Still watch the process,
-                // never the spawning thread: poll for reparenting.
-                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
-                    watch_parent_by_polling(parent)?;
-                }
-                Err(error) => return Err(error.into()),
-                Ok(()) => {}
-            }
-            return Ok(());
-        }
-        #[cfg(target_os = "macos")]
-        let _ = watch;
         watch_parent(parent)?;
         Ok(())
     }
@@ -130,6 +128,18 @@ mod unix {
         unsafe {
             libc::kill(-libc::getpid(), libc::SIGKILL);
             libc::_exit(1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_parent(parent: libc::pid_t) -> io::Result<()> {
+        match watch_parent_process(parent) {
+            Ok(()) => Ok(()),
+            Err(error) => match error.raw_os_error().map(classify_pidfd_open_error) {
+                Some(PidfdOpenFallback::ParentExited) => terminate_group(),
+                Some(PidfdOpenFallback::PollParentPid) => watch_parent_by_polling(parent),
+                Some(PidfdOpenFallback::Fatal) | None => Err(error),
+            },
         }
     }
 
@@ -148,8 +158,9 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn watch_parent_process(parent: libc::pid_t) -> io::Result<()> {
-        // pidfd_open returns a close-on-exec descriptor that becomes readable
-        // once the process exits.
+        // pidfd_open returns a close-on-exec descriptor bound to the parent
+        // process (TGID) that becomes readable once the parent process exits,
+        // immune to ephemeral spawning-thread exits and inherited SIGTERM masks.
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, parent, 0) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
@@ -174,35 +185,6 @@ mod unix {
                 // Parent exit, or a failed watch: both are terminal, as on macOS.
                 terminate_group();
             })?;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn watch_parent(parent: libc::pid_t) -> io::Result<()> {
-        // Hosts can inherit blocked/ignored SIGTERM. PDEATHSIG must remain
-        // terminal in these explicitly host-owned modes.
-        unsafe {
-            let mut action = std::mem::zeroed::<libc::sigaction>();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut action.sa_mask);
-            if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut signals = std::mem::zeroed::<libc::sigset_t>();
-            libc::sigemptyset(&mut signals);
-            libc::sigaddset(&mut signals, libc::SIGTERM);
-            let error = libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
-            if error != 0 {
-                return Err(io::Error::from_raw_os_error(error));
-            }
-        }
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Death before prctl does not generate a signal retroactively.
-        if unsafe { libc::getppid() } != parent {
-            terminate_group();
-        }
         Ok(())
     }
 
@@ -264,7 +246,7 @@ mod unix {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    use super::unix::orphaned_at_startup;
+    use super::unix::{classify_pidfd_open_error, orphaned_at_startup, PidfdOpenFallback};
 
     #[test]
     fn a_named_host_may_be_pid_one_and_an_unnamed_parent_may_not() {
@@ -277,5 +259,25 @@ mod tests {
         // Reparented to init (or a subreaper) before startup: orphaned.
         assert!(orphaned_at_startup(1, Some(4242)));
         assert!(orphaned_at_startup(77, Some(4242)));
+    }
+
+    #[test]
+    fn pidfd_open_error_classification_avoids_thread_bound_pdeathsig() {
+        assert_eq!(
+            classify_pidfd_open_error(libc::ESRCH),
+            PidfdOpenFallback::ParentExited
+        );
+        assert_eq!(
+            classify_pidfd_open_error(libc::ENOSYS),
+            PidfdOpenFallback::PollParentPid
+        );
+        assert_eq!(
+            classify_pidfd_open_error(libc::EPERM),
+            PidfdOpenFallback::PollParentPid
+        );
+        assert_eq!(
+            classify_pidfd_open_error(libc::EMFILE),
+            PidfdOpenFallback::Fatal
+        );
     }
 }

@@ -1474,6 +1474,7 @@ fn claim_socket(socket_path: &str) -> anyhow::Result<Option<std::fs::File>> {
     // arbitrary pre-existing path between the host's safety check and bind.
     #[cfg(unix)]
     {
+        validate_unix_socket_path_len(socket_path)?;
         prepare_embedded_socket_path(socket_path, embedded)
     }
     #[cfg(target_os = "windows")]
@@ -2775,6 +2776,20 @@ async fn serve_claimed_socket(
 }
 
 #[cfg(unix)]
+fn validate_unix_socket_path_len(socket_path: &str) -> anyhow::Result<()> {
+    // SAFETY: zeroed sockaddr_un is only inspected for the static length of its sun_path array.
+    let sun_path_cap = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len();
+    let max_bytes = sun_path_cap.saturating_sub(1);
+    if socket_path.len() > max_bytes {
+        anyhow::bail!(
+            "Unix socket path {socket_path} is {} bytes, exceeding this OS's {max_bytes}-byte sun_path limit; set a private $XDG_RUNTIME_DIR or pass a shorter private --socket path",
+            socket_path.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn serve_claimed_socket_with_host_cursor(
     sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
     socket_path: &str,
@@ -2796,6 +2811,7 @@ async fn serve_claimed_socket_with_host_cursor(
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();
 
+    validate_unix_socket_path_len(socket_path)?;
     // Create parent directory.
     if let Some(dir) = std::path::Path::new(socket_path).parent() {
         std::fs::create_dir_all(dir)?;
@@ -7253,5 +7269,16 @@ mod host_cursor_rpc_tests {
         .expect("shutdown");
         assert!(shutdown.ok);
         server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_unix_socket_path_len_rejects_paths_exceeding_sun_path() {
+        assert!(super::validate_unix_socket_path_len("/tmp/cua-driver.sock").is_ok());
+        let overlong = format!("/tmp/{}.sock", "x".repeat(120));
+        let err = super::validate_unix_socket_path_len(&overlong).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("sun_path"), "{message}");
+        assert!(message.contains("XDG_RUNTIME_DIR"), "{message}");
     }
 }

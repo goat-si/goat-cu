@@ -13,7 +13,7 @@ use cua_driver_core::tool::ToolRegistry;
 mod actionability;
 #[cfg(target_os = "windows")]
 mod bring_to_front;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod check_permissions;
 #[cfg(target_os = "windows")]
 mod click;

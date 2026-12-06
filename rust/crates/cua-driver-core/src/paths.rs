@@ -25,6 +25,9 @@ pub const LEASE_ROOT_UNAVAILABLE_CODE: &str = "lease_root_unavailable";
 pub const RELEASE_NAMESPACE: &str = "cua-driver";
 /// Namespace of the explicitly installed source build.
 pub const LOCAL_NAMESPACE: &str = "cua-driver-local";
+/// Maximum byte length of a portable Unix domain socket path (`sun_path` is
+/// 104 bytes including NUL on BSD/macOS and 108 bytes on Linux).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 
 /// Overrides every product-home location that honors it.
 const DRIVER_HOME_OVERRIDE: &str = "CUA_DRIVER_RS_HOME";
@@ -83,7 +86,7 @@ impl AppPaths {
             .as_ref()
             .map(|user_home| user_home.join(format!(".{namespace}")));
         let cache_dir = cache_dir(namespace, env);
-        let socket = socket(namespace, &cache_dir);
+        let socket = socket(namespace, &cache_dir, env);
         let pid_file = pid_file(namespace, &cache_dir);
         let state_dir = state_dir(namespace, env);
         let history_root = env(DRIVER_HOME_OVERRIDE)
@@ -150,21 +153,108 @@ fn cache_dir(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> String 
     }
 }
 
-fn socket(namespace: &str, cache_dir: &str) -> String {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn socket(namespace: &str, cache_dir: &str, env: &dyn Fn(&str) -> Option<OsString>) -> String {
+    #[cfg(target_os = "macos")]
     {
+        let _ = env;
         format!("{cache_dir}/{namespace}.sock")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let primary = format!("{cache_dir}/{namespace}.sock");
+        if primary.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return primary;
+        }
+        // Only probe runtime directories when the primary path overflows
+        // `sun_path`, and accept only validated private (0700, euid-owned,
+        // non-symlink, non-/tmp) directories.
+        let euid = unsafe { libc::geteuid() };
+        let private_xdg = var_string(env, "XDG_RUNTIME_DIR")
+            .filter(|dir| validate_private_dir_for_uid(Path::new(dir), euid).is_ok());
+        let run_user_candidate = format!("/run/user/{euid}");
+        let private_run_user = validate_private_dir_for_uid(Path::new(&run_user_candidate), euid)
+            .ok()
+            .map(|()| run_user_candidate);
+        resolve_linux_unix_socket_path(
+            namespace,
+            cache_dir,
+            private_xdg.as_deref(),
+            private_run_user.as_deref(),
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = cache_dir;
+        let _ = (cache_dir, env);
         format!(r"\\.\pipe\{namespace}")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = cache_dir;
+        let _ = (cache_dir, env);
         format!("/tmp/{namespace}.sock")
     }
+}
+
+/// Resolve the Linux daemon Unix domain socket path, keeping
+/// `{cache_dir}/{namespace}.sock` when it fits within
+/// [`MAX_UNIX_SOCKET_PATH_BYTES`] (103 bytes, leaving room for the trailing
+/// NUL in portable 104-byte `sun_path`) and deterministically falling back to
+/// `$XDG_RUNTIME_DIR` or a validated private `/run/user/<euid>` directory with
+/// a short hash of the primary path when `{cache_dir}/{namespace}.sock` would
+/// overflow `sun_path`.
+///
+/// Never falls back into world-writable `/tmp` or `/var/tmp` (which would
+/// allow local IPC hijacking or lock-file DoS by another user): if no private
+/// short runtime directory is available, returns the original `primary` path
+/// so daemon startup and connect fail closed with a clear `sun_path` error.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub fn resolve_linux_unix_socket_path(
+    namespace: &str,
+    cache_dir: &str,
+    xdg_runtime_dir: Option<&str>,
+    private_run_user_dir: Option<&str>,
+) -> String {
+    let primary = format!("{cache_dir}/{namespace}.sock");
+    if primary.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return primary;
+    }
+
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(primary.as_bytes());
+    let tag = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+
+    let try_private_dir = |dir: &str| -> Option<String> {
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() || !trimmed.starts_with('/') || is_world_tmp_path(Path::new(trimmed))
+        {
+            return None;
+        }
+        let named = format!("{trimmed}/{namespace}-{tag}.sock");
+        if named.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Some(named);
+        }
+        let compact = format!("{trimmed}/cua-{tag}.sock");
+        if compact.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Some(compact);
+        }
+        None
+    };
+
+    if let Some(xdg) = xdg_runtime_dir {
+        if let Some(short) = try_private_dir(xdg) {
+            return short;
+        }
+    }
+    if let Some(run_user) = private_run_user_dir {
+        if let Some(short) = try_private_dir(run_user) {
+            return short;
+        }
+    }
+    // Fail closed rather than placing a deterministic IPC socket/lock in
+    // world-writable `/tmp`.
+    primary
 }
 
 fn pid_file(namespace: &str, cache_dir: &str) -> String {
@@ -651,5 +741,98 @@ mod lease_root_tests {
         .expect("valid XDG_RUNTIME_DIR");
         assert_eq!(resolved, good_xdg.join(RELEASE_NAMESPACE));
         validate_private_dir_for_uid(&resolved, euid).unwrap();
+    }
+
+    #[test]
+    fn linux_socket_path_keeps_short_cache_path_and_falls_back_when_overlong() {
+        // Normal short path stays unchanged under cache_dir.
+        let short = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            "/home/alice/.cache/cua-driver",
+            Some("/run/user/1000"),
+            Some("/run/user/1000"),
+        );
+        assert_eq!(short, "/home/alice/.cache/cua-driver/cua-driver.sock");
+        assert!(short.len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+
+        // Overlong cache_dir (> 103 bytes total) falls back deterministically to XDG_RUNTIME_DIR.
+        let long_cache = format!("/home/{}/.cache/cua-driver", "a".repeat(80));
+        let long_primary = format!("{long_cache}/{RELEASE_NAMESPACE}.sock");
+        assert!(long_primary.len() > MAX_UNIX_SOCKET_PATH_BYTES);
+
+        let xdg_fallback = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            &long_cache,
+            Some("/run/user/1000/"),
+            None,
+        );
+        assert!(xdg_fallback.starts_with("/run/user/1000/cua-driver-"));
+        assert!(xdg_fallback.ends_with(".sock"));
+        assert!(xdg_fallback.len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        // Deterministic across daemon and client invocations.
+        assert_eq!(
+            xdg_fallback,
+            resolve_linux_unix_socket_path(
+                RELEASE_NAMESPACE,
+                &long_cache,
+                Some("/run/user/1000"),
+                None,
+            )
+        );
+
+        // Distinct long homes get distinct fallback paths (no collision).
+        let other_long_cache = format!("/home/{}/.cache/cua-driver", "b".repeat(80));
+        let other_fallback = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            &other_long_cache,
+            Some("/run/user/1000"),
+            None,
+        );
+        assert_ne!(xdg_fallback, other_fallback);
+
+        // Unset or relative XDG_RUNTIME_DIR uses validated private /run/user/<euid>.
+        let run_user_fallback = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            &long_cache,
+            Some("relative/dir"),
+            Some("/run/user/1000"),
+        );
+        assert_eq!(run_user_fallback, xdg_fallback);
+
+        // World-writable /tmp XDG_RUNTIME_DIR is rejected, falling back to private /run/user/<euid>.
+        let rejected_tmp_xdg = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            &long_cache,
+            Some("/tmp"),
+            Some("/run/user/1000"),
+        );
+        assert_eq!(rejected_tmp_xdg, xdg_fallback);
+
+        // Overlong namespace still fits in private /run/user/<euid> via compact `cua-<tag>.sock`.
+        let huge_ns = "n".repeat(100);
+        let bounded = resolve_linux_unix_socket_path(
+            &huge_ns,
+            &long_cache,
+            Some("/run/user/1000"),
+            None,
+        );
+        assert!(bounded.starts_with("/run/user/1000/cua-"));
+        assert!(bounded.len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+
+        // When no private runtime dir fits or is available, never fall back to world-writable /tmp:
+        // return the overlong primary path so serve/connect fail closed with a clear diagnostic.
+        let fail_closed =
+            resolve_linux_unix_socket_path(RELEASE_NAMESPACE, &long_cache, None, None);
+        assert_eq!(fail_closed, long_primary);
+        assert!(!fail_closed.starts_with("/tmp"));
+
+        let huge_xdg = format!("/run/user/{}", "x".repeat(95));
+        let fail_closed_huge_xdg = resolve_linux_unix_socket_path(
+            RELEASE_NAMESPACE,
+            &long_cache,
+            Some(&huge_xdg),
+            None,
+        );
+        assert_eq!(fail_closed_huge_xdg, long_primary);
     }
 }

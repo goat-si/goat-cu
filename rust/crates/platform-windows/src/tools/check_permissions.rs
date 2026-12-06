@@ -1,18 +1,105 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+#[cfg(target_os = "windows")]
 use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::{json, Value};
+use cua_driver_core::protocol::ToolResult;
+#[cfg(target_os = "windows")]
+use cua_driver_core::tool::{Tool, ToolDef};
+use serde_json::json;
+#[cfg(target_os = "windows")]
+use serde_json::Value;
 
 // ── check_permissions ─────────────────────────────────────────────────────────
 
+/// Minimum Windows mandatory integrity RID that grants High integrity
+/// (elevated) access (`SECURITY_MANDATORY_HIGH_RID`).
+pub(crate) const HIGH_IL_RID: u32 = 0x3000;
+
+/// Raw facts read from the current process's primary access token via Win32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelfTokenIntegrity {
+    pub integrity_level_rid: u32,
+    /// Informational `TokenElevation.TokenIsElevated` flag, if queried.
+    /// Not used to override `integrity_level_rid >= HIGH_IL_RID` because
+    /// RID-500 Administrator and Task-Scheduler RunLevel=Highest processes run
+    /// at High IL (`0x3000`) while `TokenIsElevated` can be `false`.
+    pub token_is_elevated: Option<bool>,
+}
+
+pub(crate) fn integrity_level_name(rid: u32) -> &'static str {
+    match rid {
+        0x0000 => "Untrusted",
+        0x1000 => "Low",
+        0x2000 => "Medium",
+        0x2100 => "Medium+",
+        0x3000 => "High",
+        0x4000 => "System",
+        _ => "Unknown",
+    }
+}
+
+/// Format the `check_permissions` tool result from a native Win32 token query.
+///
+/// Errors **never** fail open as `"elevated": false`: when the token query
+/// fails, `"elevated"` is `null`, `"elevation_known"` is `false`, and
+/// `"query_error"` carries the failure detail.
+pub(crate) fn build_check_permissions_result(
+    probe: Result<SelfTokenIntegrity, String>,
+) -> ToolResult {
+    match probe {
+        Ok(info) => {
+            let rid = info.integrity_level_rid;
+            let is_elevated = rid >= HIGH_IL_RID;
+            let il_name = integrity_level_name(rid);
+            let status_text = format!(
+                "Process integrity level: {il_name} (RID 0x{rid:04X}, {})\n\
+                 UIA accessibility: available (no special permission needed)\n\
+                 PostMessage injection: available",
+                if is_elevated {
+                    "elevated"
+                } else {
+                    "non-elevated"
+                }
+            );
+            ToolResult::text(status_text).with_structured(json!({
+                "elevated": is_elevated,
+                "elevation_known": true,
+                "integrity_level": il_name,
+                "integrity_level_rid": rid,
+                "token_is_elevated": info.token_is_elevated,
+                "source": "win32_token",
+                "uia": true,
+                "post_message": true
+            }))
+        }
+        Err(error) => {
+            let status_text = format!(
+                "Process integrity level: Unavailable (native Win32 token query failed: {error}; elevation unknown)\n\
+                 UIA accessibility: available (no special permission needed)\n\
+                 PostMessage injection: available"
+            );
+            ToolResult::text(status_text).with_structured(json!({
+                "elevated": null,
+                "elevation_known": false,
+                "integrity_level": "Unavailable",
+                "integrity_level_rid": null,
+                "token_is_elevated": null,
+                "source": "win32_token_error",
+                "query_error": error,
+                "uia": true,
+                "post_message": true
+            }))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub struct CheckPermissionsTool;
+#[cfg(target_os = "windows")]
 static PERMS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "windows")]
 #[async_trait]
 impl Tool for CheckPermissionsTool {
     fn def(&self) -> &ToolDef {
@@ -26,6 +113,7 @@ impl Tool for CheckPermissionsTool {
             open_world: false,
         })
     }
+
     async fn invoke(&self, _args: Value) -> ToolResult {
         // `elevated` reports the daemon's actual token integrity level, NOT the
         // legacy `TokenIsElevated` UAC-elevation flag. The two diverge in two
@@ -39,140 +127,200 @@ impl Tool for CheckPermissionsTool {
         //   2. Task-Scheduler-spawned processes registered at RunLevel=Highest
         //      and triggered by AtLogon — Task Scheduler hands out the user's
         //      full admin token without going through the UAC prompt path, so
-        //      `TokenIsElevated` returns false while IL is High. This is the
-        //      common case for cua-driver's autostart task on non-RID-500
-        //      admin users — the daemon IS at High IL (cross-AppContainer UIA
-        //      works, Calculator-class UWP apps drive cleanly) but the legacy
-        //      flag reports it as a "standard user", which confused everyone
-        //      tracking #1602 / #1601. See issue #1640.
+        //      `TokenIsElevated` returns false while IL is High.
         //
-        // #1646 / dogfood-iteration-3: PR #1647's in-process windows-rs
-        // implementation of TokenIntegrityLevel STILL misreported the IL.
-        // Verified externally on the cuademo dogfood VM: a daemon at
-        // demonstrably High IL (RID 0x3000 by direct PowerShell-C# Win32
-        // read against the daemon's pid) was reported by the daemon's own
-        // check_permissions as Medium IL (RID 0x2000). Both code paths used
-        // identical Win32 APIs (OpenProcess + OpenProcessToken +
-        // GetTokenInformation(TokenIntegrityLevel=25)), yet they disagreed.
-        // Root cause unclear — possibly a subtle interaction between the
-        // windows-rs crate's bindings and the named-pipe server's thread
-        // security context, possibly a Vec-buffer alignment issue that
-        // doesn't reproduce in standalone testing. RevertToSelf +
-        // OpenProcess(GetCurrentProcessId()) didn't help.
-        //
-        // Pragmatic workaround: shell out to PowerShell and run the same
-        // C# Win32 helper that's verified to return the correct IL. Cost
-        // is one PowerShell spawn (~100-200ms) per check_permissions call,
-        // which is acceptable — check_permissions is a low-frequency,
-        // user-initiated diagnostic, not a hot path.
-        const HIGH_IL_RID: u32 = 0x3000;
-
-        let il_rid: Option<u32> = read_self_integrity_level_via_powershell();
-
-        let is_elevated = il_rid.map(|r| r >= HIGH_IL_RID).unwrap_or(false);
-        let il_name = match il_rid {
-            Some(0x0000) => "Untrusted",
-            Some(0x1000) => "Low",
-            Some(0x2000) => "Medium",
-            Some(0x2100) => "Medium+",
-            Some(0x3000) => "High",
-            Some(0x4000) => "System",
-            Some(_) => "Unknown",
-            None => "Unavailable",
-        };
-        // Distinguish the unavailable case from a real measurement — don't
-        // render a fake RID 0x0000 or a fake elevation status when the lookup
-        // failed. See CodeRabbit review on PR #1641.
-        let status_text = match il_rid {
-            Some(rid) => format!(
-                "Process integrity level: {il_name} (RID 0x{rid:04X}, {})\n\
-                 UIA accessibility: available (no special permission needed)\n\
-                 PostMessage injection: available",
-                if is_elevated {
-                    "elevated"
-                } else {
-                    "non-elevated"
-                }
-            ),
-            None => format!(
-                "Process integrity level: {il_name} (token query failed)\n\
-                 UIA accessibility: available (no special permission needed)\n\
-                 PostMessage injection: available"
-            ),
-        };
-        ToolResult::text(status_text).with_structured(json!({
-            "elevated": is_elevated,
-            "integrity_level": il_name,
-            "integrity_level_rid": il_rid,
-            "uia": true,
-            "post_message": true
-        }))
+        // Query the current process's primary token directly via native Win32
+        // APIs (`OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY)` +
+        // `GetTokenInformation(TokenIntegrityLevel)` into an 8-byte-aligned
+        // `Vec<u64>` buffer). Unlike shelling out to `powershell.exe` +
+        // `Add-Type`, this has zero subprocess/CLM/WDAC failure modes, cannot
+        // be confused by named-pipe thread impersonation, and never fails open
+        // as `elevated: false`.
+        build_check_permissions_result(query_self_token_integrity())
     }
 }
 
-/// Read the current process's token integrity level (RID) by shelling out
-/// to PowerShell and running a P/Invoke-based C# helper. See the long
-/// comment in `CheckPermissionsTool::invoke` for why the in-process
-/// windows-rs approach was abandoned (issue #1646 / dogfood iteration 3).
-///
-/// Returns `Some(rid)` on success (e.g. `0x3000` for High), `None` if
-/// PowerShell exits non-zero or stdout isn't a u32. Spawns one short-lived
-/// `powershell.exe` process per call; only used from `check_permissions`,
-/// which is a low-frequency, user-initiated diagnostic.
-fn read_self_integrity_level_via_powershell() -> Option<u32> {
-    let pid = std::process::id();
-    // Inline the same C# helper we verified externally on the dogfood VM.
-    // Heredoc-wrap (`@" ... "@`) avoids shell-escape acrobatics around the
-    // C# braces / double-quotes. The `Write-Output` at the end is parsed
-    // as a plain integer.
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class IL {{
-    [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int a, bool i, int p);
-    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
-    [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(IntPtr p, int a, out IntPtr t);
-    [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(IntPtr t, int c, IntPtr i, int l, out int n);
-    [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthority(IntPtr s, int i);
-    [DllImport("advapi32.dll")] public static extern IntPtr GetSidSubAuthorityCount(IntPtr s);
-    public static uint? Rid(int pid) {{
-        var h = OpenProcess(0x1000, false, pid); if (h == IntPtr.Zero) return null;
-        try {{ IntPtr t; if (!OpenProcessToken(h, 0x8, out t)) return null;
-            try {{ int n; GetTokenInformation(t, 25, IntPtr.Zero, 0, out n); if (n == 0) return null;
-                var b = Marshal.AllocHGlobal(n); try {{ if (!GetTokenInformation(t, 25, b, n, out n)) return null;
-                    var s = Marshal.ReadIntPtr(b); var c = Marshal.ReadByte(GetSidSubAuthorityCount(s));
-                    return (uint)Marshal.ReadInt32(GetSidSubAuthority(s, c - 1)); }}
-                finally {{ Marshal.FreeHGlobal(b); }} }}
-            finally {{ CloseHandle(t); }} }}
-        finally {{ CloseHandle(h); }}
-    }}
-}}
-"@
-$rid = [IL]::Rid({pid})
-if ($null -ne $rid) {{ Write-Output ([int]$rid) }}
-"#,
-        pid = pid
-    );
-    use std::os::windows::process::CommandExt as _;
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-    let out = std::process::Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Query the current process's primary token integrity level (and best-effort
+/// `TokenElevation` flag) directly via Win32 APIs.
+#[cfg(target_os = "windows")]
+fn query_self_token_integrity() -> Result<SelfTokenIntegrity, String> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+        TokenElevation, TokenIntegrityLevel, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.trim().parse::<u32>().ok()
+
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)
+            .map_err(|error| format!("OpenProcessToken(GetCurrentProcess): {error}"))?;
+        let token = OwnedHandle(raw_token);
+
+        let mut needed = 0u32;
+        match GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed) {
+            Err(error)
+                if error.code().0 as u32 == (0x8007_0000 | ERROR_INSUFFICIENT_BUFFER.0)
+                    && (needed as usize) >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>() => {}
+            Err(error) => {
+                return Err(format!(
+                    "GetTokenInformation(TokenIntegrityLevel, size probe): {error}"
+                ));
+            }
+            Ok(()) => {
+                return Err(
+                    "GetTokenInformation(TokenIntegrityLevel, size probe): unexpected empty buffer"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // `Vec<u64>` guarantees 8-byte alignment for `TOKEN_MANDATORY_LABEL`
+        // and its embedded `PSID` pointer.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(|error| format!("GetTokenInformation(TokenIntegrityLevel): {error}"))?;
+
+        let label = &*(buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        let sid = label.Label.Sid;
+        if sid.is_invalid() || !IsValidSid(sid).as_bool() {
+            return Err("TokenIntegrityLevel returned an invalid SID".to_owned());
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return Err("TokenIntegrityLevel SID has zero sub-authorities".to_owned());
+        }
+        let rid_ptr = GetSidSubAuthority(sid, u32::from(*count_ptr) - 1);
+        if rid_ptr.is_null() {
+            return Err("TokenIntegrityLevel SID missing final RID sub-authority".to_owned());
+        }
+        let integrity_level_rid = *rid_ptr;
+
+        // Best-effort informational read of `TokenElevation`; failure here must
+        // not discard a valid integrity level measurement.
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut elev_needed = 0u32;
+        let token_is_elevated = GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut elev_needed,
+        )
+        .ok()
+        .map(|()| elevation.TokenIsElevated != 0);
+
+        Ok(SelfTokenIntegrity {
+            integrity_level_rid,
+            token_is_elevated,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_and_system_integrity_levels_report_elevated_true() {
+        // RID-500 Administrator / Task Scheduler RunLevel=Highest: High IL
+        // even when TokenIsElevated is false.
+        let high = build_check_permissions_result(Ok(SelfTokenIntegrity {
+            integrity_level_rid: 0x3000,
+            token_is_elevated: Some(false),
+        }));
+        let sc = high.structured_content.expect("structured content");
+        assert_eq!(sc["elevated"], json!(true));
+        assert_eq!(sc["elevation_known"], json!(true));
+        assert_eq!(sc["integrity_level"], json!("High"));
+        assert_eq!(sc["integrity_level_rid"], json!(0x3000));
+        assert_eq!(sc["token_is_elevated"], json!(false));
+        assert_eq!(sc["source"], json!("win32_token"));
+        assert_eq!(sc["uia"], json!(true));
+        assert_eq!(sc["post_message"], json!(true));
+
+        let system = build_check_permissions_result(Ok(SelfTokenIntegrity {
+            integrity_level_rid: 0x4000,
+            token_is_elevated: Some(true),
+        }));
+        let sc = system.structured_content.expect("structured content");
+        assert_eq!(sc["elevated"], json!(true));
+        assert_eq!(sc["integrity_level"], json!("System"));
+        assert_eq!(sc["integrity_level_rid"], json!(0x4000));
+    }
+
+    #[test]
+    fn medium_and_lower_integrity_levels_report_elevated_false() {
+        for (rid, expected_name) in [
+            (0x0000, "Untrusted"),
+            (0x1000, "Low"),
+            (0x2000, "Medium"),
+            (0x2100, "Medium+"),
+        ] {
+            let result = build_check_permissions_result(Ok(SelfTokenIntegrity {
+                integrity_level_rid: rid,
+                token_is_elevated: Some(false),
+            }));
+            let sc = result.structured_content.expect("structured content");
+            assert_eq!(sc["elevated"], json!(false), "rid 0x{rid:04x}");
+            assert_eq!(sc["elevation_known"], json!(true), "rid 0x{rid:04x}");
+            assert_eq!(sc["integrity_level"], json!(expected_name));
+            assert_eq!(sc["integrity_level_rid"], json!(rid));
+            assert_eq!(sc["source"], json!("win32_token"));
+        }
+    }
+
+    #[test]
+    fn token_query_error_never_fails_open_as_elevated_false() {
+        let result = build_check_permissions_result(Err(
+            "OpenProcessToken(GetCurrentProcess): Access is denied".to_owned(),
+        ));
+        let sc = result.structured_content.expect("structured content");
+        assert!(
+            sc["elevated"].is_null(),
+            "failed token query must not claim elevated: false; got {sc:?}"
+        );
+        assert_ne!(sc["elevated"], json!(false));
+        assert_eq!(sc["elevation_known"], json!(false));
+        assert_eq!(sc["integrity_level"], json!("Unavailable"));
+        assert!(sc["integrity_level_rid"].is_null());
+        assert!(sc["token_is_elevated"].is_null());
+        assert_eq!(sc["source"], json!("win32_token_error"));
+        assert!(sc["query_error"]
+            .as_str()
+            .expect("query_error string")
+            .contains("Access is denied"));
+        assert_eq!(sc["uia"], json!(true));
+        assert_eq!(sc["post_message"], json!(true));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_win32_token_integrity_query_succeeds_for_current_process() {
+        let info = query_self_token_integrity().expect("current process token query must succeed");
+        assert!(
+            info.integrity_level_rid >= 0x1000,
+            "unexpected integrity RID: 0x{:04x}",
+            info.integrity_level_rid
+        );
+        let result = build_check_permissions_result(Ok(info));
+        let sc = result.structured_content.expect("structured content");
+        assert!(sc["elevated"].is_boolean());
+        assert_eq!(sc["source"], json!("win32_token"));
+    }
 }

@@ -150,8 +150,17 @@ jobs:
         include:
           - { arch: x86_64, target: x86_64-unknown-linux-gnu, runner: ubuntu-latest }
           - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
-    # Same floor as upstream's release build: linking against Debian 11's glibc 2.31 keeps the
-    # binary running on Debian 11+, Ubuntu 20.04+ and RHEL 8+.
+    # Links against Debian 11's glibc 2.31 (Debian 11+, Ubuntu 20.04+, RHEL 9+).
+    # Note (WL-202 / WL-204):
+    # - RHEL 8 / AlmaLinux 8 / Rocky Linux 8 ship glibc 2.28 (not 2.31). Moving this job's
+    #   container to a glibc 2.28 base (e.g. almalinux:8 / manylinux_2_28) also requires running
+    #   `goat/compat/check_protocol.py` outside the container on the host runner (the pinned
+    #   0.38.0-goat.3 baseline was linked on debian:11 / glibc 2.31) and ensuring Python >= 3.9
+    #   for `os.pidfd_open` in `goat/lifetime/test_parent_death.py`.
+    # - `portal-capture` (`libspa-sys 0.10.1`) requires PipeWire/SPA >= 0.3.39 headers at compile
+    #   time (newer than Debian 11's 0.3.19 and AlmaLinux 8's 0.3.6), even though `libpipewire`
+    #   is dlopen'd at runtime, and enabling it flips `manifest.features.portal_capture` from
+    #   false -> true (requiring a coordinated `goat/compat/allowed-changes.json` entry).
     container:
       image: debian:11
     env:
@@ -239,6 +248,30 @@ jobs:
       - name: Build
         working-directory: rust
         run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input --target ${{ matrix.target }}
+      - name: Audit ELF glibc version floor and dynamic dependencies
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          OUT="target/${{ matrix.target }}/release"
+          for bin in "$OUT/cua-driver" "$OUT/cua-cursor-theme" "$OUT/libcua_driver_sdk.so"; do
+            echo "=== ELF audit: $bin ==="
+            needed=$(readelf -d "$bin" | awk '/\(NEEDED\)/ {print $NF}')
+            echo "$needed"
+            if grep -q 'libpipewire' <<<"$needed"; then
+              echo "::error::$bin must not link libpipewire directly (must dlopen at runtime)"
+              exit 1
+            fi
+            max_glibc=$(readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tail -n 1 || true)
+            echo "max_glibc=${max_glibc:-none}"
+            if [ -z "$max_glibc" ]; then
+              echo "::error::could not determine GLIBC symbol version floor for $bin"
+              exit 1
+            fi
+            if [ "$(printf '%s\nGLIBC_2.31\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.31" ]; then
+              echo "::error::$bin requires $max_glibc, exceeding the Debian 11 GLIBC_2.31 container ceiling"
+              exit 1
+            fi
+          done
       - name: Headless embedded process lifetime
         run: |
           python3 goat/lifetime/test_parent_death.py "rust/target/${{ matrix.target }}/release/cua-driver"
@@ -585,6 +618,11 @@ jobs:
       - name: platform-linux unit tests
         working-directory: rust
         run: cargo test --locked -p platform-linux --lib
+      # Exercise portal-capture (PipeWire ScreenCast) unit tests and prove libpipewire is dlopen'd
+      # (never DT_NEEDED) on modern Linux runners that ship PipeWire >= 0.3.39 headers (WL-204).
+      - name: platform-linux portal-capture (PipeWire dlopen) unit tests
+        working-directory: rust
+        run: cargo test --locked -p platform-linux --features portal-libei --lib -- video_wayland::tests wayland::libpipewire::tests
       # Core's unit tests (snapshot store, window basis, batch, sessions) otherwise run only in the
       # slow lanes (goat-si/cua-driver#131).
       - name: cua-driver-core unit tests
@@ -945,9 +983,11 @@ jobs:
       - name: SDK library tests (GOAT addition; upstream runs them only on Windows)
         working-directory: rust
         run: cargo test -p cua-driver-sdk --lib --locked
-      - name: Compile portable GNOME/KDE portal input
+      - name: Compile portable GNOME/KDE portal input and PipeWire capture
         working-directory: rust
-        run: cargo check -p cua-driver --features portal-input --locked
+        run: |
+          cargo check -p cua-driver --features portal-input --locked
+          cargo check -p cua-driver --features portal-libei --locked
 
   test-macos:
     if: github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.slow_tests)
