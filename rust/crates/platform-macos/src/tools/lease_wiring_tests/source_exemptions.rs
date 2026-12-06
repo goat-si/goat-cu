@@ -324,9 +324,9 @@ pub(super) const ENTRIES: &[Entry] = &[
     },
     Entry {
         file: "key_focus_guard.rs",
-        item: "watch_order_after_action",
+        item: "watch_order_after_action_with",
         primitive: ".spawn",
-        fingerprint: 6557036499182123646,
+        fingerprint: 18369633495348384895,
         occurrence: 1,
         category: Category::Read,
         reason: "post-action z-order watcher must not hold WorkerHold flock across calls (DF-103)",

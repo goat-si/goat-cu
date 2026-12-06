@@ -1589,6 +1589,9 @@ pub(crate) fn primed_keys_for_test() -> Vec<PrimedKey> {
 /// without waiting) from the front check through the post, so no action on
 /// that app runs meanwhile; an app with an action in flight keeps its entry.
 fn sweep_primed_keys(keys: &mut Vec<PrimedKey>) {
+    if keys.is_empty() {
+        return;
+    }
     let now = std::time::Instant::now();
     let idle_ms = crate::tools::physical_input_idle_ms();
     keys.retain(|key| {

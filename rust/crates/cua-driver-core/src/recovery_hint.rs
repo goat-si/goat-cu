@@ -1344,10 +1344,12 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
     structured
         .entry("hint")
         .or_insert_with(|| Value::String(recovery.hint));
-    // Preserve exact-schema legacy refusal envelopes that already carry
-    // `recovery_action` (e.g. desktop background pointer pre-dispatch refusal
-    // contract in `tool.rs`); attach `tier` on all other refused payloads.
-    if refused && !structured.contains_key("recovery_action") {
+    // Preserve exact-schema tool output envelopes (`is_error != true`, validated
+    // against closed `cua-driver-contract` output schemas) and legacy refusal
+    // envelopes that already carry `recovery_action` (e.g. desktop background
+    // pointer pre-dispatch refusal contract in `tool.rs`); attach `tier` on
+    // `is_error == true` MCP refusal envelopes.
+    if is_error && !structured.contains_key("recovery_action") {
         structured
             .entry("tier")
             .or_insert_with(|| Value::String(recovery.tier.as_str().to_owned()));

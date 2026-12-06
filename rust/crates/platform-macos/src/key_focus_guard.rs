@@ -263,6 +263,24 @@ fn cancel_order_watch(target: i32) {
 /// monitor, and holding `WorkerHold` for `ORDER_WATCH` (2.5 s) leaked the
 /// exclusive `desktop-input.lock` OS flock across consecutive calls (DF-103).
 fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatch) {
+    watch_order_after_action_with(
+        target,
+        front,
+        order,
+        undo,
+        revert_self_activation,
+        restore_front_if_raised,
+    );
+}
+
+fn watch_order_after_action_with(
+    target: i32,
+    front: i32,
+    order: bool,
+    undo: UndoWatch,
+    revert: fn(i32, i32, &UndoWatch) -> bool,
+    restore: fn(i32, i32) -> bool,
+) {
     let watching = watching();
     let generation = WATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
     let watch = Watch {
@@ -298,14 +316,14 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                     return;
                 }
                 if reverts < MAX_RESTORES_PER_WATCH
-                    && revert_self_activation(target, current.front, &current.undo)
+                    && revert(target, current.front, &current.undo)
                 {
                     reverts += 1;
                 }
                 if current.order
                     && restores < MAX_RESTORES_PER_WATCH
                     && current.undo.epoch().is_current()
-                    && restore_front_if_raised(target, current.front)
+                    && restore(target, current.front)
                 {
                     restores += 1;
                 }
@@ -1050,7 +1068,14 @@ mod tests {
             async fn invoke(&self, _: Value) -> ToolResult {
                 // Spawn the 2.5s order watch while holding an active desktop
                 // lease dispatch context (simulating Lease::drop at end of click).
-                watch_order_after_action(self.target_pid, -99_901, false, UndoWatch::arm());
+                watch_order_after_action_with(
+                    self.target_pid,
+                    -99_901,
+                    false,
+                    UndoWatch::arm(),
+                    |_, _, _| false,
+                    |_, _| false,
+                );
                 ToolResult::text("ok")
             }
         }
@@ -1109,7 +1134,14 @@ mod tests {
     #[test]
     fn cancel_order_watch_cancels_and_supersedes_prior_generation() {
         let target_pid = -99_903;
-        watch_order_after_action(target_pid, -99_904, false, UndoWatch::arm());
+        watch_order_after_action_with(
+            target_pid,
+            -99_904,
+            false,
+            UndoWatch::arm(),
+            |_, _, _| false,
+            |_, _| false,
+        );
         let gen1 = watching()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1128,7 +1160,14 @@ mod tests {
         );
 
         // Superseding with a new watch records a strictly higher generation.
-        watch_order_after_action(target_pid, -99_904, false, UndoWatch::arm());
+        watch_order_after_action_with(
+            target_pid,
+            -99_904,
+            false,
+            UndoWatch::arm(),
+            |_, _, _| false,
+            |_, _| false,
+        );
         let gen2 = watching()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
