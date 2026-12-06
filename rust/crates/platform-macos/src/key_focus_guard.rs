@@ -233,33 +233,54 @@ struct Watch {
     order: bool,
     /// The action's right to undo the target's changes.
     undo: UndoWatch,
+    /// Monotonic generation for this watch; superseded when a new action
+    /// cancels or replaces the watch so stale threads exit without acting.
+    generation: u64,
+}
+
+fn watching() -> &'static Mutex<HashMap<i32, Watch>> {
+    static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
+    WATCHING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static WATCH_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Cancel any active post-action order watch for `target` when a new action
+/// starts so the prior watch's revert/restore pass cannot race the new action.
+fn cancel_order_watch(target: i32) {
+    watching()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&target);
 }
 
 /// Keep restoring the user's window above `target`, and undoing the target's
-/// self-activation, for a short while after the action. One watcher per
-/// target; a later action extends it.
+/// self-activation, for a short while after the action. One active watch
+/// generation per target; a new action cancels any prior generation.
+///
+/// Intentionally does NOT wrap the spawned watcher with
+/// `worker_context::wrap_blocking`: `cua-order-watch` is a non-input z-order
+/// monitor, and holding `WorkerHold` for `ORDER_WATCH` (2.5 s) leaked the
+/// exclusive `desktop-input.lock` OS flock across consecutive calls (DF-103).
 fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatch) {
-    static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
-    let watching = WATCHING.get_or_init(|| Mutex::new(HashMap::new()));
+    let watching = watching();
+    let generation = WATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
     let watch = Watch {
         until: Instant::now() + ORDER_WATCH,
         front,
         order,
         undo,
+        generation,
     };
     {
         let mut map = watching
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let running = map.contains_key(&target);
         map.insert(target, watch);
-        if running {
-            return;
-        }
     }
     let spawned = std::thread::Builder::new()
         .name("cua-order-watch".into())
-        .spawn(crate::input::worker_context::wrap_blocking(move || {
+        .spawn(move || {
             // Some apps re-raise right after each restore (a Chromium popup
             // that stays open); cap the restores so the user's app is not
             // re-activated in a loop.
@@ -273,6 +294,9 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                     .get(&target)
                     .cloned();
                 let Some(current) = current else { return };
+                if current.generation != generation {
+                    return;
+                }
                 if reverts < MAX_RESTORES_PER_WATCH
                     && revert_self_activation(target, current.front, &current.undo)
                 {
@@ -288,20 +312,27 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                 let mut map = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
-                    map.remove(&target);
-                    return;
+                match map.get(&target) {
+                    None => return,
+                    Some(watch) if watch.generation != generation => return,
+                    Some(watch) if Instant::now() >= watch.until => {
+                        map.remove(&target);
+                        return;
+                    }
+                    Some(_) => {}
                 }
             }
-        }));
+        });
     if spawned.is_err() {
-        watching
+        let mut map = watching
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&target);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&target)
+            .is_some_and(|w| w.generation == generation)
+        {
+            map.remove(&target);
+        }
     }
 }
 
@@ -453,6 +484,7 @@ impl Drop for Lease {
 /// unavailable; the action then runs exactly as before.
 pub fn protect(target_pid: i32) -> Option<Lease> {
     let _latency = latency::span(latency::Stage::Protect);
+    cancel_order_watch(target_pid);
     if std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_some() {
         return None;
     }
@@ -990,5 +1022,129 @@ mod tests {
         assert!(key_focus_settled_without_priming(focus, 42, false));
         assert!(!key_focus_settled_without_priming(focus, 42, true));
         assert!(!key_focus_settled_without_priming(focus, 99, false));
+    }
+
+    #[tokio::test]
+    async fn order_watch_does_not_leak_desktop_lease_worker_hold() {
+        use cua_driver_core::authorization::PermissionMode;
+        use cua_driver_core::desktop_lease::test_support::{TestBackend, TestClock};
+        use cua_driver_core::protocol::ToolResult;
+        use cua_driver_core::session_authorization::{
+            SessionAuthorizationRegistry, SessionModeCeiling,
+        };
+        use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
+        use serde_json::{json, Value};
+        use std::sync::Arc;
+
+        struct WatchSpawningTool {
+            def: ToolDef,
+            target_pid: i32,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for WatchSpawningTool {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+
+            async fn invoke(&self, _: Value) -> ToolResult {
+                // Spawn the 2.5s order watch while holding an active desktop
+                // lease dispatch context (simulating Lease::drop at end of click).
+                watch_order_after_action(self.target_pid, -99_901, false, UndoWatch::arm());
+                ToolResult::text("ok")
+            }
+        }
+
+        let target_pid = -99_902;
+        let backend = Arc::new(TestBackend::default());
+        let mut registry =
+            ToolRegistry::with_test_lease(backend.clone(), Arc::new(TestClock::default()));
+        registry.register(Box::new(WatchSpawningTool {
+            target_pid,
+            def: ToolDef {
+                name: "click".into(),
+                description: "df-103 lease release probe".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+        }));
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap();
+
+        let first = registry
+            .invoke_with_context("click", json!({}), context.clone())
+            .await;
+        assert_ne!(first.is_error, Some(true), "first call must succeed");
+
+        // Immediately after the first call returns, the exclusive desktop
+        // lease must already be released (not held for ORDER_WATCH = 2.5s).
+        let started = Instant::now();
+        let second = registry
+            .invoke_with_context("click", json!({}), context)
+            .await;
+        let elapsed = started.elapsed();
+        cancel_order_watch(target_pid);
+        assert_ne!(
+            second.is_error,
+            Some(true),
+            "second consecutive call must not fail with input_busy: {second:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "second call stalled for {elapsed:?} waiting on ORDER_WATCH"
+        );
+    }
+
+    #[test]
+    fn cancel_order_watch_cancels_and_supersedes_prior_generation() {
+        let target_pid = -99_903;
+        watch_order_after_action(target_pid, -99_904, false, UndoWatch::arm());
+        let gen1 = watching()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&target_pid)
+            .map(|w| w.generation)
+            .expect("gen1 registered");
+
+        // Starting a new action cancels the prior watch immediately.
+        cancel_order_watch(target_pid);
+        assert!(
+            !watching()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&target_pid),
+            "cancel_order_watch must clear active entry"
+        );
+
+        // Superseding with a new watch records a strictly higher generation.
+        watch_order_after_action(target_pid, -99_904, false, UndoWatch::arm());
+        let gen2 = watching()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&target_pid)
+            .map(|w| w.generation)
+            .expect("gen2 registered");
+        assert!(gen2 > gen1, "new watch generation must supersede old one");
+
+        // Let the gen1 thread wake at least once and confirm it does not remove gen2.
+        std::thread::sleep(ORDER_POLL * 2);
+        let still = watching()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&target_pid)
+            .map(|w| w.generation);
+        cancel_order_watch(target_pid);
+        assert_eq!(still, Some(gen2), "superseded thread must not delete gen2");
     }
 }

@@ -360,6 +360,22 @@ impl Tool for SetValueTool {
             .await;
         }
 
+        // DF-201: Make the addressed window the app's key window BEFORE
+        // `token_not_editable_receipt` writes `AXFocused = true`, so AppKit
+        // accepts focus in a non-key window (e.g., an inactive KakaoTalk chat
+        // window) instead of rejecting focus and aborting with `not_editable`.
+        let needs_token_key_scope = row_role
+            .as_deref()
+            .is_some_and(text_value_role_requires_exact_focus);
+        let token_key_scope = if needs_token_key_scope {
+            match super::acquire_key_scope(pid, Some(window_id), false).await {
+                Ok(scope) => scope,
+                Err(refusal) => return refusal,
+            }
+        } else {
+            None
+        };
+
         // TOKEN rule (handoff 3.7): after the gate and the rename routes,
         // attempt focus and refuse a text-role element with no editing
         // evidence instead of writing into it.
@@ -461,7 +477,12 @@ impl Tool for SetValueTool {
                     || async move {
                         latency::spawn_action_blocking(move || {
                             let lease = worker_lease;
-                            let key_scope = take_key_window(pid, window_id, &plan)?;
+                            let mut token_key_scope = token_key_scope;
+                            let key_scope = if token_key_scope.is_some() {
+                                None
+                            } else {
+                                take_key_window(pid, window_id, &plan)?
+                            };
                             let outcome = set_value_blocking_with_document(
                                 element_guard.as_ptr(),
                                 element_index,
@@ -472,6 +493,11 @@ impl Tool for SetValueTool {
                                 token_focus,
                                 document_key,
                             );
+                            if let Some(held) = token_key_scope.take() {
+                                if matches!(&outcome, Ok(o) if !o.not_applied) {
+                                    let _ = held.complete_ok();
+                                }
+                            }
                             drop(key_scope);
                             drop(lease);
                             Ok(outcome)

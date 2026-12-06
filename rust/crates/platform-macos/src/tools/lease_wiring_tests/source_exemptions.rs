@@ -297,7 +297,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     },
     Entry {
         file: "input/skylight.rs",
-        item: "note_primed_key",
+        item: "ensure_primed_key_watch_thread",
         primitive: ".spawn",
         fingerprint: 415761957938284256,
         occurrence: 1,
@@ -321,6 +321,15 @@ pub(super) const ENTRIES: &[Entry] = &[
         occurrence: 1,
         category: Category::Root,
         reason: "trusted native thread context root",
+    },
+    Entry {
+        file: "key_focus_guard.rs",
+        item: "watch_order_after_action",
+        primitive: ".spawn",
+        fingerprint: 6557036499182123646,
+        occurrence: 1,
+        category: Category::Read,
+        reason: "post-action z-order watcher must not hold WorkerHold flock across calls (DF-103)",
     },
     Entry {
         file: "key_focus_guard.rs",

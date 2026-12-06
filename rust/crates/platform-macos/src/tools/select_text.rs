@@ -100,6 +100,7 @@ struct CfRange {
 
 #[derive(Debug)]
 struct SelectError {
+    code: Option<&'static str>,
     message: String,
     post_dispatch: bool,
     disposition: Option<cua_driver_contract::ErrorDisposition>,
@@ -108,6 +109,16 @@ struct SelectError {
 impl SelectError {
     fn pre(message: impl Into<String>) -> Self {
         Self {
+            code: None,
+            message: message.into(),
+            post_dispatch: false,
+            disposition: Some(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
+        }
+    }
+
+    fn pre_with_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
             message: message.into(),
             post_dispatch: false,
             disposition: Some(cua_driver_contract::ErrorDisposition::NOT_DELIVERED),
@@ -116,6 +127,7 @@ impl SelectError {
 
     fn post(message: impl Into<String>) -> Self {
         Self {
+            code: None,
             message: message.into(),
             post_dispatch: true,
             disposition: Some(cua_driver_contract::ErrorDisposition::DELIVERED),
@@ -157,6 +169,18 @@ unsafe fn write_selected_text_range(
 trait SelectTextOps {
     fn exposure_allowed(&mut self) -> bool;
     fn settable(&mut self) -> bool;
+    /// Whether this control is a single-line text or search field
+    /// (`NSSearchField` / `AXTextField`) whose AppKit field editor only
+    /// exposes `AXSelectedTextRange` once focused (DF-803).
+    fn is_search_or_single_line_field(&mut self) -> bool {
+        false
+    }
+    /// Focus the control to attach AppKit's field editor when
+    /// `AXSelectedTextRange` is initially not settable. Only called after
+    /// `exposure_allowed()` has already confirmed the field is non-secure.
+    fn try_focus_for_selection(&mut self) -> bool {
+        false
+    }
     fn value(&mut self) -> Option<String>;
     fn write_range(&mut self, range: SelectedTextRange) -> Result<i32, SelectError>;
     fn selected_range(&mut self) -> Option<SelectedTextRange>;
@@ -171,6 +195,27 @@ impl SelectTextOps for NativeSelectTextOps {
     }
     fn settable(&mut self) -> bool {
         unsafe { is_attribute_settable(self.0, "AXSelectedTextRange") }
+    }
+    fn is_search_or_single_line_field(&mut self) -> bool {
+        unsafe {
+            let role = copy_string_attr(self.0, "AXRole");
+            let subrole = copy_string_attr(self.0, "AXSubrole");
+            matches!(role.as_deref(), Some("AXSearchField" | "AXTextField"))
+                || subrole.as_deref() == Some("AXSearchField")
+        }
+    }
+    fn try_focus_for_selection(&mut self) -> bool {
+        unsafe {
+            if !is_attribute_settable(self.0, "AXFocused") {
+                return false;
+            }
+            if crate::input::ax_actions::focus_element_raw(self.0 as usize) != kAXErrorSuccess {
+                return false;
+            }
+            // Give AppKit one runloop turn to attach the field editor on NSSearchField.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            true
+        }
     }
     fn value(&mut self) -> Option<String> {
         unsafe { copy_string_attr(self.0, "AXValue") }
@@ -201,7 +246,17 @@ fn select_text_with(
         );
     }
     if !ops.settable() {
-        return Err("AXSelectedTextRange is not settable on this element".into());
+        let single_line = ops.is_search_or_single_line_field();
+        if !(single_line && ops.try_focus_for_selection() && ops.settable()) {
+            return Err(SelectError::pre_with_code(
+                "control_unsupported",
+                if single_line {
+                    "AXSelectedTextRange is not supported on this search/text field; use set_value to replace its text"
+                } else {
+                    "AXSelectedTextRange is not settable on this element"
+                },
+            ));
+        }
     }
     let before = ops
         .value()
@@ -254,7 +309,10 @@ fn select_text_with(
     let chain = ChainResult::from_recorded(vec![outcome], PriorInput::None)
         .expect("a single native write is a valid chain");
     if outcome != WriteOutcome::Delivered {
+        let explicit_code = (code == kAXErrorAttributeUnsupported || code == kAXErrorNotImplemented)
+            .then_some("control_unsupported");
         return Err(SelectError {
+            code: explicit_code,
             message: format!("AXSelectedTextRange write failed with AXError {code}"),
             post_dispatch: !chain.no_input(),
             disposition: chain.error_disposition(Postcondition::Indeterminate, false),
@@ -294,8 +352,12 @@ fn select_text_with(
 }
 
 fn select_error_result(error: SelectError) -> ToolResult {
-    let code = if error.message.contains("secure") || error.message.contains("not settable") {
+    let code = if let Some(explicit) = error.code {
+        explicit
+    } else if error.message.contains("secure") {
         "cannot_select_text_for_element"
+    } else if error.message.contains("not settable") || error.message.contains("not supported") {
+        "control_unsupported"
     } else if error.message.contains("occurrence") {
         "text_occurrence_out_of_range"
     } else if error.message.contains("matches") {
@@ -379,6 +441,10 @@ impl Tool for SelectTextTool {
             Ok(lease) => lease,
             Err(error) => return error,
         };
+        let mut key_scope = match super::acquire_key_scope(pid, Some(window_id), false).await {
+            Ok(scope) => scope,
+            Err(refusal) => return refusal,
+        };
         let element = resolved.clone();
         let result = latency::spawn_action_blocking(move || {
             select_text_with(
@@ -392,23 +458,28 @@ impl Tool for SelectTextTool {
         })
         .await;
         match result {
-            Ok(Ok((selected_text, range, occurrence, match_count))) => ToolResult::text(format!(
-                "Selected occurrence {occurrence} in UTF-16 range {}+{} without changing AXValue.",
-                range.location, range.length
-            ))
-            .with_structured(serde_json::json!({
-                "effect": "confirmed",
-                "verified": true,
-                "selected_text": selected_text,
-                "selected_text_range": {
-                    "location": range.location,
-                    "length": range.length,
-                    "units": "utf16"
-                },
-                "occurrence": occurrence,
-                "match_count": match_count,
-                "value_changed": false
-            })),
+            Ok(Ok((selected_text, range, occurrence, match_count))) => {
+                if let Some(scope) = key_scope.take() {
+                    let _ = scope.complete_ok();
+                }
+                ToolResult::text(format!(
+                    "Selected occurrence {occurrence} in UTF-16 range {}+{} without changing AXValue.",
+                    range.location, range.length
+                ))
+                .with_structured(serde_json::json!({
+                    "effect": "confirmed",
+                    "verified": true,
+                    "selected_text": selected_text,
+                    "selected_text_range": {
+                        "location": range.location,
+                        "length": range.length,
+                        "units": "utf16"
+                    },
+                    "occurrence": occurrence,
+                    "match_count": match_count,
+                    "value_changed": false
+                }))
+            }
             Ok(Err(error)) => select_error_result(error),
             Err(error) => ToolResult::error(format!("select_text task failed: {error}")),
         }
@@ -741,5 +812,89 @@ mod u32_outcome_tests {
         let structured = result.structured_content.expect("structured refusal");
         assert_eq!(structured["code"], crate::lockscreen::SCREEN_LOCKED_CODE);
         assert_eq!(structured["effect_started"], false);
+    }
+
+    #[test]
+    fn nssearchfield_focuses_to_attach_field_editor_or_returns_control_unsupported() {
+        struct SearchFieldFake {
+            focused: bool,
+            supports_after_focus: bool,
+            focus_calls: usize,
+            secure: bool,
+        }
+        impl SelectTextOps for SearchFieldFake {
+            fn exposure_allowed(&mut self) -> bool {
+                !self.secure
+            }
+            fn settable(&mut self) -> bool {
+                self.focused && self.supports_after_focus
+            }
+            fn is_search_or_single_line_field(&mut self) -> bool {
+                true
+            }
+            fn try_focus_for_selection(&mut self) -> bool {
+                self.focus_calls += 1;
+                self.focused = true;
+                true
+            }
+            fn value(&mut self) -> Option<String> {
+                Some("algorithm".into())
+            }
+            fn write_range(&mut self, _: SelectedTextRange) -> Result<i32, SelectError> {
+                Ok(kAXErrorSuccess)
+            }
+            fn selected_range(&mut self) -> Option<SelectedTextRange> {
+                Some(SelectedTextRange {
+                    location: 0,
+                    length: 4,
+                })
+            }
+            fn selected_text(&mut self) -> Option<String> {
+                Some("algo".into())
+            }
+        }
+
+        // 1. Unfocused NSSearchField gains AXSelectedTextRange after focus attaches its field editor.
+        let mut attachable = SearchFieldFake {
+            focused: false,
+            supports_after_focus: true,
+            focus_calls: 0,
+            secure: false,
+        };
+        let (selected, range, _, _) =
+            select_text_with(&mut attachable, "algo", None, None, None, "text")
+                .expect("focused NSSearchField should succeed");
+        assert_eq!(attachable.focus_calls, 1);
+        assert_eq!(selected, "algo");
+        assert_eq!(range, SelectedTextRange { location: 0, length: 4 });
+
+        // 2. NSSearchField that still does not support AXSelectedTextRange returns explicit control_unsupported.
+        let mut unsupported = SearchFieldFake {
+            focused: false,
+            supports_after_focus: false,
+            focus_calls: 0,
+            secure: false,
+        };
+        let err = select_text_with(&mut unsupported, "algo", None, None, None, "text")
+            .unwrap_err();
+        let result = select_error_result(err);
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "control_unsupported");
+        assert_eq!(structured["effect"], "refused");
+
+        // 3. Secure field must never attempt focus.
+        let mut secure = SearchFieldFake {
+            focused: false,
+            supports_after_focus: true,
+            focus_calls: 0,
+            secure: true,
+        };
+        let err = select_text_with(&mut secure, "algo", None, None, None, "text").unwrap_err();
+        assert_eq!(secure.focus_calls, 0);
+        assert_eq!(
+            select_error_result(err).structured_content.unwrap()["code"],
+            "cannot_select_text_for_element"
+        );
     }
 }

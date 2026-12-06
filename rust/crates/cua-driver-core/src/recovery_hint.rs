@@ -46,11 +46,65 @@ impl NextCall {
     }
 }
 
+/// Safety-boundary tier for a refusal code: `"security"` (Tier 1 hard-block:
+/// OS permissions, authorization, user-consent/security prompts) vs
+/// `"operational"` (Tier 2 recoverable operational refusal, default for all
+/// other/unknown refusal codes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTier {
+    Security,
+    Operational,
+}
+
+impl RecoveryTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Security => "security",
+            Self::Operational => "operational",
+        }
+    }
+}
+
+/// Classify a refusal code into `"security"` (Tier 1 fail-closed boundary) vs
+/// `"operational"` (Tier 2 recoverable default, including unknown/future codes).
+pub fn tier_for_code(code: &str) -> RecoveryTier {
+    match code {
+        "permission_denied"
+        | "permission_required"
+        | "accessibility_denied"
+        | "screen_recording_denied"
+        | "automation_denied"
+        | "os_permission_prompt_requires_trusted_host"
+        | "authorization_required"
+        | "authorization_declined"
+        | "authorization_canceled"
+        | "authorization_expired"
+        | "authorization_scope_mismatch"
+        | "authorization_host_failed"
+        | "authorization_suspended"
+        | "authorization_revoked"
+        | "bounded_resource_outside_manifest"
+        | "foreign_process_termination_denied"
+        | "unbounded_operation_requires_unrestricted"
+        | "pending_operator_approval"
+        | "screen_locked"
+        | "secure_input_active"
+        | "app_excluded"
+        | "private_mode"
+        | "browser_consent_required"
+        | "browser_consent_revoked"
+        | "browser_origin_outside_scope" => RecoveryTier::Security,
+        c if c == crate::security_prompt::SECURITY_PROMPT_PROTECTED => RecoveryTier::Security,
+        _ => RecoveryTier::Operational,
+    }
+}
+
 /// What to say and, when one exists, what to call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryHint {
     pub hint: String,
     pub next_call: Option<NextCall>,
+    pub tier: RecoveryTier,
 }
 
 impl RecoveryHint {
@@ -58,11 +112,17 @@ impl RecoveryHint {
         Self {
             hint: hint.into(),
             next_call: None,
+            tier: RecoveryTier::Operational,
         }
     }
 
     fn call(mut self, call: Option<NextCall>) -> Self {
         self.next_call = call;
+        self
+    }
+
+    fn tier(mut self, tier: RecoveryTier) -> Self {
+        self.tier = tier;
         self
     }
 }
@@ -426,6 +486,16 @@ static RULES: &[Rule] = &[
             .call(c.list_windows())
         },
     },
+    Rule {
+        codes: &["window_not_key"],
+        build: |c| {
+            RecoveryHint::new(format!(
+                "Target window is not the app's key window. Switch to it via the app's Window menu \
+                 (invoke_menu) or read the window first; bring_to_front {FOREGROUND_CONDITION}."
+            ))
+            .call(c.read_window())
+        },
+    },
     // Permissions and authorization.
     Rule {
         codes: &[
@@ -628,6 +698,46 @@ static RULES: &[Rule] = &[
                 "Another action is using this window's input. Wait a moment and retry once; do not fire \
                  parallel actions at one window.",
             )
+        },
+    },
+    Rule {
+        codes: &["input_busy"],
+        build: |_| {
+            RecoveryHint::new(
+                "Another action holds the desktop input lease. Wait briefly and retry once; avoid \
+                 firing parallel input actions.",
+            )
+        },
+    },
+    Rule {
+        codes: &["not_editable"],
+        build: |c| {
+            RecoveryHint::new(
+                "The target element is not editable or did not confirm focus, so no text or keys \
+                 were sent. Read the window and target an editable text field by element_token, or \
+                 click to enter edit mode first.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
+        codes: &["action_unavailable"],
+        build: |c| {
+            RecoveryHint::new(
+                "This element does not support the requested action. Read the window to see its \
+                 listed actions, or use a menu command or keyboard shortcut instead.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
+        codes: &["control_unsupported", "cannot_select_text_for_element"],
+        build: |c| {
+            RecoveryHint::new(
+                "This control does not support range selection or this operation. Read the window \
+                 and use set_value to replace the field value, or type_text after focusing it.",
+            )
+            .call(c.read_window())
         },
     },
     Rule {
@@ -1176,7 +1286,7 @@ pub fn recovery_for(
     if refused {
         let code = code_of(structured)?;
         let rule = RULES.iter().find(|rule| rule.codes.contains(&code))?;
-        return Some((rule.build)(&ctx));
+        return Some((rule.build)(&ctx).tier(tier_for_code(code)));
     }
     match effect {
         Some(effect @ ("unverifiable" | "suspected_noop")) => effect_hint(&ctx, effect),
@@ -1228,17 +1338,25 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
     let Some(Value::Object(structured)) = result.structured_content.as_mut() else {
         return;
     };
+    let refused = is_error
+        || structured.get("effect").and_then(Value::as_str) == Some("refused")
+        || structured.get("status").and_then(Value::as_str) == Some("refused");
     structured
         .entry("hint")
         .or_insert_with(|| Value::String(recovery.hint));
+    // Preserve exact-schema legacy refusal envelopes that already carry
+    // `recovery_action` (e.g. desktop background pointer pre-dispatch refusal
+    // contract in `tool.rs`); attach `tier` on all other refused payloads.
+    if refused && !structured.contains_key("recovery_action") {
+        structured
+            .entry("tier")
+            .or_insert_with(|| Value::String(recovery.tier.as_str().to_owned()));
+    }
     if let Some(call) = recovery.next_call {
         structured
             .entry("next_call")
             .or_insert_with(|| call.to_value());
     }
-    let refused = is_error
-        || structured.get("effect").and_then(Value::as_str) == Some("refused")
-        || structured.get("status").and_then(Value::as_str) == Some("refused");
     let hint = structured
         .get("hint")
         .and_then(Value::as_str)
@@ -1272,3 +1390,76 @@ fn append_next_line(result: &mut ToolResult, hint: &str) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tier_and_dogfood_tests {
+    use super::*;
+
+    #[test]
+    fn dogfood_operational_codes_carry_hints_and_operational_tier() {
+        let seed = Seed::from_args(&json!({"pid": 100, "window_id": 20}));
+        for code in [
+            "window_not_key",
+            "input_busy",
+            "not_editable",
+            "action_unavailable",
+            "control_unsupported",
+        ] {
+            let mut result = ToolResult::error(format!("refused: {code}"))
+                .with_structured(json!({"code": code, "effect": "refused"}));
+            annotate("click", &seed, &mut result);
+            let out = result.structured_content.expect("structured");
+            let hint = out["hint"].as_str().expect("hint present");
+            assert!(!hint.trim().is_empty(), "{code}");
+            assert!(
+                hint.chars().count() <= MAX_HINT_CHARS,
+                "{code} hint too long ({}): {hint}",
+                hint.chars().count()
+            );
+            assert_eq!(out["tier"], "operational", "{code} must be operational");
+            assert_eq!(tier_for_code(code), RecoveryTier::Operational);
+        }
+    }
+
+    #[test]
+    fn security_codes_carry_security_tier_and_unknown_codes_default_to_operational() {
+        let seed = Seed::from_args(&json!({"pid": 100, "window_id": 20}));
+        for code in [
+            "permission_denied",
+            "authorization_required",
+            "os_permission_prompt_requires_trusted_host",
+            crate::security_prompt::SECURITY_PROMPT_PROTECTED,
+            "browser_consent_required",
+        ] {
+            let mut result = ToolResult::error(format!("refused: {code}"))
+                .with_structured(json!({"code": code, "effect": "refused"}));
+            annotate("click", &seed, &mut result);
+            let out = result.structured_content.expect("structured");
+            assert_eq!(out["tier"], "security", "{code} must be security");
+        }
+
+        // Unknown/future driver refusal code defaults to operational tier via tier_for_code,
+        // while leaving unannotated refusal payloads untouched by annotate().
+        assert_eq!(
+            tier_for_code("future_unknown_code_xyz"),
+            RecoveryTier::Operational
+        );
+        assert_eq!(tier_for_code("future_unknown_code_xyz").as_str(), "operational");
+
+        // Legacy refusal envelopes that already carry `recovery_action` keep
+        // their exact structured keys while still receiving `hint`.
+        let mut legacy = ToolResult::error("desktop background refusal").with_structured(json!({
+            "code": "background_unavailable",
+            "effect": "refused",
+            "recovery_action": "use_different_tool",
+        }));
+        annotate(
+            "click",
+            &Seed::from_args(&json!({"scope": "desktop"})),
+            &mut legacy,
+        );
+        let out = legacy.structured_content.expect("structured");
+        assert!(out["hint"].as_str().is_some());
+        assert!(out.get("tier").is_none());
+    }
+}

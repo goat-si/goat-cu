@@ -63,19 +63,41 @@ struct FocusedFieldMeta {
 
 /// Whether text typed into this focus could be a secret: macOS has secure
 /// event input on; the focused element could not be read (no frontmost app,
-/// no focused element, no role); or it is a password, passcode or
-/// one-time-code field by the same test the snapshot uses to redact values.
+/// no focused element, no role, or unknown role/subrole); or it is a password,
+/// passcode, PIN, or one-time-code field (`AXSecureTextField` or security
+/// metadata matched by `is_secure_text_field`).
+///
+/// Ordinary non-secure native text fields (`AXTextField`, `AXTextArea`,
+/// `AXComboBox`, `AXSearchField`) — all of which are probed by
+/// `is_secure_text_field` — are permitted to use the clipboard-preserving
+/// pasteboard path for Korean/CJK and long text (DF-305). Container roles
+/// (`AXWebArea`, `AXGroup`) are intentionally excluded so unhydrated web
+/// password inputs can never leak to `NSPasteboard`.
 fn focus_may_take_a_secret(secure_event_input: bool, focus: Option<&FocusedFieldMeta>) -> bool {
     if secure_event_input {
         return true;
     }
-    // AXSearchField is a documented, non-secure text subrole. An absent,
-    // unknown or provider-specific subrole does not establish that property.
-    let Some(focus) = focus.filter(|focus| {
-        focus.role == "AXTextField" && focus.subrole.as_deref() == Some("AXSearchField")
-    }) else {
+    let Some(focus) = focus else {
         return true;
     };
+    if focus.role.trim().is_empty()
+        || focus.role == "AXUnknown"
+        || focus.subrole.as_deref() == Some("AXUnknown")
+    {
+        return true;
+    }
+    if focus.role == "AXSecureTextField"
+        || focus.subrole.as_deref() == Some("AXSecureTextField")
+    {
+        return true;
+    }
+    let known_non_secret_role = matches!(
+        focus.role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    );
+    if !known_non_secret_role {
+        return true;
+    }
     cua_driver_core::snapshot_compaction::is_secure_text_field(
         &cua_driver_core::snapshot_compaction::FieldSecurityMeta {
             role: &focus.role,
@@ -90,25 +112,51 @@ fn focus_may_take_a_secret(secure_event_input: bool, focus: Option<&FocusedField
     )
 }
 
-/// The focused element of `pid` (the frontmost app when `None`), if readable.
+/// Read all security-classification attributes via [`LabelReader::security_batch`]
+/// (falling back to [`LabelReader::status`] per attribute). Any AX IPC error
+/// (`AttrStatus::Failed`, e.g. transient `kAXErrorCannotComplete` on `AXSubrole`)
+/// or `AttrStatus::WrongType` returns `None` so [`focus_may_take_a_secret`] fails
+/// closed and never writes secrets to `NSPasteboard`.
+fn focused_field_meta_with<R: crate::ax::label_reader::LabelReader>(
+    reader: &mut R,
+    element: R::Element,
+) -> Option<FocusedFieldMeta> {
+    use crate::ax::content_attrs::{AttrStatus, CLASSIFICATION_BATCH_GUARD};
+    let [role, title, placeholder, description, identifier, help, subrole, _role_desc] =
+        reader.security_batch(element).unwrap_or_else(|| {
+            let names = CLASSIFICATION_BATCH_GUARD.as_slice();
+            std::array::from_fn(|i| reader.status(element, names[i]))
+        });
+    let extract = |status: AttrStatus| -> Option<Option<String>> {
+        match status {
+            AttrStatus::Known(v) => Some((!v.trim().is_empty()).then_some(v)),
+            AttrStatus::Absent => Some(None),
+            AttrStatus::Failed { .. } | AttrStatus::WrongType => None,
+        }
+    };
+    Some(FocusedFieldMeta {
+        role: extract(role)??,
+        subrole: extract(subrole)?,
+        title: extract(title)?,
+        description: extract(description)?,
+        placeholder: extract(placeholder)?,
+        identifier: extract(identifier)?,
+        help: extract(help)?,
+    })
+}
+
+/// The focused element of `pid` (the frontmost app when `None`), if every
+/// security-classification attribute was answered cleanly (distinct from
+/// absent attributes vs AX IPC errors).
 fn focused_field_meta(pid: Option<i32>) -> Option<FocusedFieldMeta> {
-    use crate::ax::bindings::{copy_string_attr, focused_element_of_pid};
+    use crate::ax::bindings::focused_element_of_pid;
     use core_foundation::base::{CFRelease, CFTypeRef};
     let pid = pid.or_else(crate::apps::frontmost_pid)?;
     unsafe {
         let element = focused_element_of_pid(pid)?;
-        let read = |attr: &str| copy_string_attr(element, attr).filter(|v| !v.trim().is_empty());
-        let meta = FocusedFieldMeta {
-            role: read("AXRole").unwrap_or_default(),
-            subrole: read("AXSubrole"),
-            title: read("AXTitle"),
-            description: read("AXDescription"),
-            placeholder: read("AXPlaceholderValue"),
-            identifier: read("AXIdentifier"),
-            help: read("AXHelp"),
-        };
+        let meta = focused_field_meta_with(&mut crate::ax::label_reader::NativeLabelReader, element);
         CFRelease(element as CFTypeRef);
-        Some(meta)
+        meta
     }
 }
 
@@ -751,6 +799,62 @@ fn char_key_events(source: &CGEventSource, ch: char) -> anyhow::Result<(CGEvent,
     }
 }
 
+/// Hardware virtual-keycode + Shift pair for printable ASCII characters on
+/// `AXWebArea` (Electron/Chromium), where inactive renderers drop `key_code=0`
+/// Unicode-only CGEvents (DF-301). Falls back to [`char_key_events`] for
+/// non-ASCII characters.
+pub(crate) fn plan_web_ascii_key_press(ch: char) -> Option<(u16, bool)> {
+    physical_key_for_char(ch)
+}
+
+fn ascii_hardware_key_events(
+    source: &CGEventSource,
+    ch: char,
+) -> anyhow::Result<(CGEvent, CGEvent)> {
+    if let Some(code) = control_key_for_char(ch) {
+        return key_events(source, code, None);
+    }
+    if let Some((key_code, shift)) = plan_web_ascii_key_press(ch) {
+        let flags = if shift {
+            CGEventFlags::CGEventFlagShift
+        } else {
+            CGEventFlags::CGEventFlagNull
+        };
+        let mut buf = [0u8; 4];
+        let payload = ch.encode_utf8(&mut buf);
+        let make = |down: bool| -> anyhow::Result<CGEvent> {
+            let event = CGEvent::new_keyboard_event(source.clone(), key_code, down)
+                .map_err(|_| anyhow::anyhow!("CGEvent keyboard event failed"))?;
+            event.set_string(payload);
+            event.set_flags(flags);
+            super::tag_synthetic_event(&event);
+            Ok(event)
+        };
+        return Ok((make(true)?, make(false)?));
+    }
+    char_key_events(source, ch)
+}
+
+/// Pure routing decision for [`type_text_while_with_options`], exposed for unit tests.
+#[cfg(test)]
+pub(crate) fn plan_text_delivery_mode(
+    text: &str,
+    inter_char_delay_ms: u64,
+    allow_paste: bool,
+    focus_may_be_secret: bool,
+    hardware_ascii: bool,
+) -> &'static str {
+    if should_use_pasteboard_for_text(text) && allow_paste && !focus_may_be_secret {
+        "pasteboard"
+    } else if hardware_ascii {
+        "hardware_ascii"
+    } else if inter_char_delay_ms == 0 {
+        "batched_unicode"
+    } else {
+        "paced_unicode"
+    }
+}
+
 fn key_events(
     source: &CGEventSource,
     key_code: u16,
@@ -957,46 +1061,44 @@ pub fn type_text_while(
     inter_char_delay_ms: u64,
     may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
-    type_text_while_with_paste(pid, text, inter_char_delay_ms, may_send, true)
+    type_text_while_with_options(pid, text, inter_char_delay_ms, may_send, true, false)
 }
 
 pub(crate) fn type_text_while_with_paste(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
-    mut may_send: impl FnMut() -> bool,
+    may_send: impl FnMut() -> bool,
     allow_paste: bool,
+) -> anyhow::Result<usize> {
+    type_text_while_with_options(pid, text, inter_char_delay_ms, may_send, allow_paste, false)
+}
+
+/// Web-content (`AXWebArea`) variant of [`type_text_while_with_paste`]: uses
+/// clipboard-preserving pasteboard for Korean/CJK/long text (including at
+/// `delay_ms == 0`) and real macOS hardware virtual keycodes + Shift flags for
+/// ASCII characters so inactive Chromium/Electron renderers do not drop
+/// `key_code = 0` Unicode events (DF-301, DF-305).
+pub(crate) fn type_text_web_while_with_paste(
+    pid: i32,
+    text: &str,
+    inter_char_delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+    allow_paste: bool,
+) -> anyhow::Result<usize> {
+    type_text_while_with_options(pid, text, inter_char_delay_ms, may_send, allow_paste, true)
+}
+
+fn type_text_while_with_options(
+    pid: i32,
+    text: &str,
+    inter_char_delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+    allow_paste: bool,
+    hardware_ascii: bool,
 ) -> anyhow::Result<usize> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    let mut sent = 0;
-    if inter_char_delay_ms == 0 {
-        for chunk in plan_chunks(text) {
-            check_type_budget(sent)?;
-            let (down, up, chars) = match chunk {
-                TypingChunk::Text(run) => {
-                    let (down, up) = key_events(&source, 0, Some(run))
-                        .map_err(|error| key_construction_error(error, sent))?;
-                    (down, up, run.chars().count())
-                }
-                TypingChunk::Control(ch) => {
-                    let (down, up) = char_key_events(&source, ch)
-                        .map_err(|error| key_construction_error(error, sent))?;
-                    (down, up, 1)
-                }
-            };
-            let submit_down = prepare_keyboard_event(pid, &down);
-            if !may_send() {
-                return Ok(sent);
-            }
-            submit_down();
-            key_gap_sleep();
-            post_keyboard_event(pid, &up);
-            sent += chars;
-            sleep_within_type_budget(key_gap(), sent)?;
-        }
-        return Ok(sent);
-    }
 
     let guard = std::cell::RefCell::new(may_send);
     let posted = std::cell::Cell::new(0usize);
@@ -1039,11 +1141,42 @@ pub(crate) fn type_text_while_with_paste(
             Ok(())
         },
         |run| {
+            if !hardware_ascii && inter_char_delay_ms == 0 {
+                for chunk in plan_chunks(run) {
+                    check_type_budget(posted.get())?;
+                    let (down, up, chars) = match chunk {
+                        TypingChunk::Text(piece) => {
+                            let (down, up) = key_events(&source, 0, Some(piece))
+                                .map_err(|error| key_construction_error(error, posted.get()))?;
+                            (down, up, piece.chars().count())
+                        }
+                        TypingChunk::Control(ch) => {
+                            let (down, up) = char_key_events(&source, ch)
+                                .map_err(|error| key_construction_error(error, posted.get()))?;
+                            (down, up, 1)
+                        }
+                    };
+                    let submit_down = prepare_keyboard_event(pid, &down);
+                    if !guard.borrow_mut()() {
+                        return Err(stopped());
+                    }
+                    submit_down();
+                    key_gap_sleep();
+                    post_keyboard_event(pid, &up);
+                    posted.set(posted.get() + chars);
+                    sleep_within_type_budget(key_gap(), posted.get())?;
+                }
+                return Ok(());
+            }
             let total = run.chars().count();
             for (idx, ch) in run.chars().enumerate() {
                 check_type_budget(posted.get())?;
-                let (down, up) = char_key_events(&source, ch)
-                    .map_err(|error| key_construction_error(error, posted.get()))?;
+                let (down, up) = if hardware_ascii {
+                    ascii_hardware_key_events(&source, ch)
+                } else {
+                    char_key_events(&source, ch)
+                }
+                .map_err(|error| key_construction_error(error, posted.get()))?;
                 let submit_down = prepare_keyboard_event(pid, &down);
                 if !guard.borrow_mut()() {
                     return Err(stopped());
@@ -1053,10 +1186,12 @@ pub(crate) fn type_text_while_with_paste(
                 post_keyboard_event(pid, &up);
                 posted.set(posted.get() + 1);
                 if idx + 1 < total {
-                    sleep_within_type_budget(
-                        std::time::Duration::from_millis(inter_char_delay_ms),
-                        posted.get(),
-                    )?;
+                    let pause = if inter_char_delay_ms > 0 {
+                        std::time::Duration::from_millis(inter_char_delay_ms)
+                    } else {
+                        key_gap()
+                    };
+                    sleep_within_type_budget(pause, posted.get())?;
                 }
             }
             Ok(())
@@ -3510,25 +3645,141 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_subrole_never_uses_pasteboard() {
-        let field = FocusedFieldMeta {
+    fn ordinary_text_fields_allow_pasteboard_while_secure_fields_stay_blocked() {
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            let field = FocusedFieldMeta {
+                role: role.into(),
+                subrole: None,
+                ..Default::default()
+            };
+            assert!(
+                !focus_may_take_a_secret(false, Some(&field)),
+                "{role} without secure subrole or password metadata must allow pasteboard (DF-305)"
+            );
+            let pasted = std::cell::Cell::new(false);
+            deliver_text_runs(
+                "안녕하세요",
+                || !focus_may_take_a_secret(false, Some(&field)),
+                |_| {
+                    pasted.set(true);
+                    Ok(())
+                },
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert!(pasted.get(), "Korean text on {role} must use pasteboard");
+        }
+
+        // Actual secure fields and password-labeled fields remain blocked.
+        let secure_subrole = FocusedFieldMeta {
             role: "AXTextField".into(),
+            subrole: Some("AXSecureTextField".into()),
+            ..Default::default()
+        };
+        assert!(focus_may_take_a_secret(false, Some(&secure_subrole)));
+
+        let secure_role = FocusedFieldMeta {
+            role: "AXSecureTextField".into(),
             subrole: None,
             ..Default::default()
         };
-        let pasted = std::cell::Cell::new(false);
-        deliver_text_runs(
-            "sentinel-secret-long-enough-to-use-pasteboard",
-            || !focus_may_take_a_secret(false, Some(&field)),
-            |_| {
-                pasted.set(true);
-                Ok(())
-            },
-            |_| Ok(()),
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert!(!pasted.get());
+        assert!(focus_may_take_a_secret(false, Some(&secure_role)));
+
+        let password_title = FocusedFieldMeta {
+            role: "AXTextField".into(),
+            title: Some("Password".into()),
+            ..Default::default()
+        };
+        assert!(focus_may_take_a_secret(false, Some(&password_title)));
+
+        // Container roles (AXWebArea / AXGroup) must NEVER use pasteboard,
+        // even without explicit password labels, so unhydrated web password
+        // fields cannot leak to NSPasteboard.
+        for container in ["AXWebArea", "AXGroup"] {
+            let plain_container = FocusedFieldMeta {
+                role: container.into(),
+                ..Default::default()
+            };
+            assert!(
+                focus_may_take_a_secret(false, Some(&plain_container)),
+                "{container} must fail closed for pasteboard"
+            );
+            let labeled_secret = FocusedFieldMeta {
+                role: container.into(),
+                title: Some("Password".into()),
+                placeholder: Some("OTP".into()),
+                ..Default::default()
+            };
+            assert!(
+                focus_may_take_a_secret(false, Some(&labeled_secret)),
+                "labeled {container} must fail closed for pasteboard"
+            );
+        }
+
+        // Transient AX IPC error (e.g. kAXErrorCannotComplete on AXSubrole of
+        // an NSSecureTextField) or WrongType must fail closed in both batch and
+        // per-attribute fallback modes.
+        use crate::ax::bindings::kAXErrorCannotComplete;
+        use crate::ax::content_attrs::{AttrStatus, AttributeListing};
+        use crate::ax::label_reader::fake::FakeReader;
+        for reject_batch in [false, true] {
+            let mut failed_subrole = FakeReader::default();
+            failed_subrole.reject_batch = reject_batch;
+            failed_subrole.set(0, "AXRole", "AXTextField");
+            failed_subrole.statuses.insert(
+                (0, "AXSubrole".into()),
+                AttrStatus::Failed {
+                    error: kAXErrorCannotComplete,
+                    listed: AttributeListing::Listed,
+                },
+            );
+            let meta = focused_field_meta_with(&mut failed_subrole, 0);
+            assert!(
+                meta.is_none(),
+                "transient AXSubrole IPC error must return None (reject_batch={reject_batch})"
+            );
+            assert!(focus_may_take_a_secret(false, meta.as_ref()));
+
+            // Explicitly absent AXSubrole on a native AXTextField is permitted.
+            let mut clean_absent = FakeReader::default();
+            clean_absent.reject_batch = reject_batch;
+            clean_absent.set(0, "AXRole", "AXTextField");
+            let meta = focused_field_meta_with(&mut clean_absent, 0)
+                .expect("answered batch with absent subrole");
+            assert!(!focus_may_take_a_secret(false, Some(&meta)));
+        }
+    }
+
+    #[test]
+    fn delay_zero_cjk_selects_pasteboard_and_web_ascii_uses_hardware_keycodes() {
+        assert_eq!(
+            plan_text_delivery_mode("안녕하세요", 0, true, false, false),
+            "pasteboard"
+        );
+        assert_eq!(
+            plan_text_delivery_mode("안녕하세요", 0, true, false, true),
+            "pasteboard"
+        );
+        assert_eq!(
+            plan_text_delivery_mode("안녕하세요", 0, true, true, false),
+            "batched_unicode"
+        );
+        assert_eq!(
+            plan_text_delivery_mode("GOAT", 0, true, false, true),
+            "hardware_ascii"
+        );
+        assert_eq!(
+            plan_text_delivery_mode("GOAT", 0, true, false, false),
+            "batched_unicode"
+        );
+
+        assert_eq!(plan_web_ascii_key_press('G'), Some((5, true)));
+        assert_eq!(plan_web_ascii_key_press('g'), Some((5, false)));
+        assert_eq!(plan_web_ascii_key_press('O'), Some((31, true)));
+        assert_eq!(plan_web_ascii_key_press('A'), Some((0, true)));
+        assert_eq!(plan_web_ascii_key_press('T'), Some((17, true)));
+        assert_eq!(plan_web_ascii_key_press('한'), None);
     }
 
     #[test]

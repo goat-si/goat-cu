@@ -212,23 +212,14 @@ pub(crate) fn not_editable_result(message: String, focus: FocusDispatch) -> Tool
             let text = format!(
                 "{message} A focus action may have been sent; no text or keys were sent. Read fresh state before retrying."
             );
-            ToolResult::text(text.clone())
-                .with_structured(serde_json::json!({
-                    "code": "not_editable",
-                    "effect": "unverifiable",
-                    "keys_sent": false,
-                    "message": text,
-                }))
-                .with_action_record(
-                    ActionExecutionRecord::builder(
-                        ActionEffect::Unverifiable,
-                        ActionTransport::MacosAxAction,
-                        RequestedDelivery::Background,
-                    )
-                    .actual_delivery(ActualDelivery::Unknown)
-                    .build()
-                    .expect("not_editable unverifiable record is valid"),
-                )
+            ToolResult::error(text.clone()).with_structured(serde_json::json!({
+                "code": "not_editable",
+                "effect": "refused",
+                "dispatched": false,
+                "keys_sent": false,
+                "focus_confirmed": false,
+                "message": text,
+            }))
         }
     }
 }
@@ -628,7 +619,12 @@ mod tests {
             None,
         ]);
         let result = token_guard_with(|| reads.pop_front().unwrap(), || Ok(()), false).unwrap_err();
-        assert_eq!(result.structured_content.unwrap()["effect"], "unverifiable");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "not_editable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["keys_sent"], false);
+        assert_eq!(structured["focus_confirmed"], false);
     }
 
     #[test]
@@ -817,20 +813,45 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_after_an_indeterminate_focus_action_is_unverifiable() {
+    fn a_refusal_after_an_indeterminate_focus_action_is_honest_refusal() {
         let result = not_editable_result("cell".into(), FocusDispatch::Indeterminate);
+        assert_eq!(result.is_error, Some(true));
         let data = result.structured_content.clone().unwrap();
-        assert_eq!(data["effect"], "unverifiable");
-        assert!(data.get("dispatched").is_none());
-        let public = result
-            .action_record
-            .as_ref()
+        assert_eq!(data["code"], "not_editable");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["dispatched"], false);
+        assert_eq!(data["keys_sent"], false);
+        assert_eq!(data["focus_confirmed"], false);
+        assert!(result.action_record.is_none());
+        assert!(text_of(&result).contains("no text or keys were sent"));
+    }
+
+    #[test]
+    fn strict_token_guard_unconfirmed_focus_returns_honest_refusal() {
+        let mut reads = std::collections::VecDeque::from([
+            Some(ElementFacts {
+                role: Some("AXTextArea".into()),
+                focused: Some(false),
+                value_settable: Some(true),
+                ..ElementFacts::default()
+            }),
+            Some(ElementFacts {
+                role: Some("AXTextArea".into()),
+                focused: Some(false),
+                value_settable: Some(true),
+                ..ElementFacts::default()
+            }),
+        ]);
+        let result = token_guard_with(|| reads.pop_front().unwrap(), || Ok(()), true).unwrap_err();
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.expect("structured");
+        assert_eq!(data["code"], "not_editable");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["keys_sent"], false);
+        assert_eq!(data["focus_confirmed"], false);
+        assert!(data["message"]
+            .as_str()
             .unwrap()
-            .public_result()
-            .expect("valid record");
-        let public = serde_json::to_value(public).unwrap();
-        assert_eq!(public["effect"], "unverifiable");
-        assert_eq!(public["delivery"]["mode"], "unknown");
-        assert!(text_of(&result).contains("may have been sent"));
+            .contains("the focus action was not confirmed"));
     }
 }

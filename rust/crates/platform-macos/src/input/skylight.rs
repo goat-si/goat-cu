@@ -784,6 +784,12 @@ impl WindowKeyScope {
 pub const BATCH_KEY_LEASE_MAX_DURATION: std::time::Duration =
     std::time::Duration::from_millis(2_000);
 
+/// Short production batch-hold window kept between consecutive same-`(pid, window_id)`
+/// background input calls outside `run_steps` so focus does not snap back mid-sequence
+/// (DF-201).
+pub const CONSECUTIVE_KEY_HOLD_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
 /// Maximum number of consecutive same-`(pid, window_id)` background key steps
 /// served by one [`BatchKeyLeaseGuard`] before forcing a drain and restore.
 pub const BATCH_KEY_LEASE_MAX_STEPS: usize = 16;
@@ -905,17 +911,151 @@ impl cua_driver_core::batch_tools::BatchKeyLeaseHolder for BatchKeyLeaseGuard {
     }
 }
 
+fn consecutive_key_hold() -> &'static std::sync::Mutex<Option<BatchKeyLeaseGuard>> {
+    static HOLD: OnceLock<std::sync::Mutex<Option<BatchKeyLeaseGuard>>> = OnceLock::new();
+    HOLD.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn has_consecutive_key_hold() -> bool {
+    consecutive_key_hold()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// Drain any parked consecutive-call key scope whose hold window has elapsed.
+fn sweep_expired_consecutive_key_hold() {
+    let expired = {
+        let mut slot = consecutive_key_hold()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_expired = slot.as_ref().is_some_and(|guard| {
+            guard.scope.is_none()
+                || std::time::Instant::now().saturating_duration_since(guard.started_at)
+                    >= guard.max_duration
+        });
+        if is_expired {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut guard) = expired {
+        let _ = guard.drain_now();
+    }
+}
+
+/// Unconditionally drain any parked consecutive-call key scope.
+pub(crate) fn drain_consecutive_key_hold() {
+    let held = consecutive_key_hold()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(mut guard) = held {
+        let _ = guard.drain_now();
+    }
+}
+
+fn checkout_consecutive_key_scope(
+    pid: pid_t,
+    window_id: u32,
+) -> Option<(WindowKeyScope, BatchKeyLeaseGuard)> {
+    let mut guard = consecutive_key_hold()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
+    let now = std::time::Instant::now();
+    if !guard.matches_and_valid(pid, window_id, now) {
+        let _ = guard.drain_now();
+        return None;
+    }
+    let scope = guard.take_scope()?;
+    // Refresh the idle hold window for the newly checked-out consecutive call
+    // while preserving the step count so `BATCH_KEY_LEASE_MAX_STEPS` still bounds it.
+    let moved = BatchKeyLeaseGuard {
+        pid: guard.pid,
+        window_id: guard.window_id,
+        scope: None,
+        started_at: now,
+        steps: guard.steps,
+        max_duration: CONSECUTIVE_KEY_HOLD_WINDOW,
+        max_steps: guard.max_steps,
+    };
+    Some((scope, moved))
+}
+
+fn checkin_consecutive_key_scope(
+    pid: pid_t,
+    window_id: u32,
+    mut scope: WindowKeyScope,
+    existing_guard: Option<BatchKeyLeaseGuard>,
+) -> HandBack {
+    let now = std::time::Instant::now();
+    let mut guard = match existing_guard {
+        Some(mut prev) if prev.pid == pid && prev.window_id == window_id => {
+            prev.started_at = now;
+            prev.max_duration = CONSECUTIVE_KEY_HOLD_WINDOW;
+            prev
+        }
+        Some(mut other) => {
+            let _ = other.drain_now();
+            BatchKeyLeaseGuard::with_limits(
+                pid,
+                window_id,
+                None,
+                now,
+                CONSECUTIVE_KEY_HOLD_WINDOW,
+                BATCH_KEY_LEASE_MAX_STEPS,
+            )
+        }
+        None => BatchKeyLeaseGuard::with_limits(
+            pid,
+            window_id,
+            None,
+            now,
+            CONSECUTIVE_KEY_HOLD_WINDOW,
+            BATCH_KEY_LEASE_MAX_STEPS,
+        ),
+    };
+    // Reset any prior hold timestamp so `try_keep_for_batch` measures the fresh
+    // consecutive-call window from this step's completion.
+    scope.batch_hold_started = None;
+    let outcome = guard.return_scope_for_batch(scope, now);
+    if outcome == HandBack::KeptForBatch {
+        let displaced = consecutive_key_hold()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(guard);
+        if let Some(mut old) = displaced {
+            let _ = old.drain_now();
+        }
+        ensure_primed_key_watch_thread();
+        return HandBack::KeptForBatch;
+    }
+    outcome
+}
+
 /// Check out a matching, non-expired [`WindowKeyScope`] from the active batch
-/// session. If the session holds a lease for a different `(pid, window_id)` or
-/// an expired lease, it is drained and restored immediately before returning
-/// `None`.
+/// session (transferring any matching standalone consecutive-call hold when the
+/// session does not yet hold one) or from the short production consecutive-call
+/// hold when outside `run_steps`. Any lease held for a different
+/// `(pid, window_id)` or past expiry is drained and restored immediately.
 pub(crate) fn checkout_batch_key_scope(
     session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
     pid: pid_t,
     window_id: u32,
 ) -> Option<(WindowKeyScope, BatchKeyLeaseGuard)> {
-    let session = session?;
-    let mut holder = session.take_holder()?;
+    let Some(session) = session else {
+        return checkout_consecutive_key_scope(pid, window_id);
+    };
+    let Some(mut holder) = session.take_holder() else {
+        // First step of a `run_steps` batch: transfer any matching standalone
+        // consecutive hold into this batch session so `watch_primed_keys`
+        // cannot sweep and restore the old key window mid-batch.
+        let (scope, mut moved) = checkout_consecutive_key_scope(pid, window_id)?;
+        moved.max_duration = BATCH_KEY_LEASE_MAX_DURATION;
+        return Some((scope, moved));
+    };
     let now = std::time::Instant::now();
     let matches = holder
         .as_any_mut()
@@ -923,10 +1063,14 @@ pub(crate) fn checkout_batch_key_scope(
         .is_some_and(|guard| guard.matches_and_valid(pid, window_id, now));
     if !matches {
         holder.drain();
+        drain_consecutive_key_hold();
         return None;
     }
     let guard_box = holder.as_any_mut().downcast_mut::<BatchKeyLeaseGuard>()?;
     let scope = guard_box.take_scope()?;
+    // Defensively ensure no stale standalone hold remains parked alongside an
+    // active batch session lease.
+    drain_consecutive_key_hold();
     // Move the guard metadata out (with `scope: None` so dropping `holder` is a no-op).
     let moved = BatchKeyLeaseGuard {
         pid: guard_box.pid,
@@ -940,9 +1084,9 @@ pub(crate) fn checkout_batch_key_scope(
     Some((scope, moved))
 }
 
-/// Return a [`WindowKeyScope`] to the active batch session on intermediate step
-/// success, or unconditionally drain and restore it on error, abort, final step,
-/// or cap exhaustion.
+/// Return a [`WindowKeyScope`] to the active batch session (or to the short
+/// production consecutive-call hold when outside `run_steps`) on step success,
+/// or unconditionally drain and restore it on error, abort, or cap exhaustion.
 pub(crate) fn checkin_or_finish_batch_key_scope(
     session: Option<&std::sync::Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
     pid: pid_t,
@@ -961,6 +1105,9 @@ pub(crate) fn checkin_or_finish_batch_key_scope(
             return HandBack::KeptForBatch;
         }
         return outcome;
+    }
+    if session.is_none() && step_succeeded {
+        return checkin_consecutive_key_scope(pid, window_id, scope, existing_guard);
     }
     if let Some(mut guard) = existing_guard.take() {
         let _ = guard.drain_now();
@@ -1472,6 +1619,17 @@ fn sweep_primed_keys(keys: &mut Vec<PrimedKey>) {
     });
 }
 
+fn ensure_primed_key_watch_thread() {
+    if !PRIMED_KEY_WATCH.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let spawned = std::thread::Builder::new()
+            .name("cua-primed-key".into())
+            .spawn(watch_primed_keys);
+        if spawned.is_err() {
+            PRIMED_KEY_WATCH.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Record that `window_id` of `pid` was made key by a focus record. It
 /// replaces the app's previous entry (the new record already moved key inside
 /// the app); every other app's primed window is let go.
@@ -1490,14 +1648,7 @@ pub(crate) fn note_primed_key(pid: pid_t, window_id: u32) {
             release_requested: false,
         });
     }
-    if !PRIMED_KEY_WATCH.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        let spawned = std::thread::Builder::new()
-            .name("cua-primed-key".into())
-            .spawn(watch_primed_keys);
-        if spawned.is_err() {
-            PRIMED_KEY_WATCH.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
+    ensure_primed_key_watch_thread();
 }
 
 /// Whether `window_id` of `pid` is still the primed key window and the
@@ -1524,6 +1675,7 @@ pub(crate) fn release_primed_keys_on_session_end(live_sessions_left: usize) {
     if !release_on_session_end(live_sessions_left) {
         return;
     }
+    drain_consecutive_key_hold();
     let mut keys = primed_keys();
     for key in keys.iter_mut() {
         key.release_requested = true;
@@ -1531,15 +1683,23 @@ pub(crate) fn release_primed_keys_on_session_end(live_sessions_left: usize) {
     sweep_primed_keys(&mut keys);
 }
 
-/// Re-applies the verdicts every 100 ms until no primed window is left.
+/// Re-applies the verdicts every 50 ms until no primed window or consecutive
+/// key hold is left.
 fn watch_primed_keys() {
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sweep_expired_consecutive_key_hold();
         let mut keys = primed_keys();
         sweep_primed_keys(&mut keys);
-        if keys.is_empty() {
+        if keys.is_empty() && !has_consecutive_key_hold() {
             PRIMED_KEY_WATCH.store(false, std::sync::atomic::Ordering::Release);
-            return;
+            // Re-check once after clearing the flag in case a new entry raced in.
+            if !has_consecutive_key_hold() && primed_keys().is_empty() {
+                return;
+            }
+            if PRIMED_KEY_WATCH.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
         }
     }
 }
@@ -2005,6 +2165,10 @@ fn enter_scope_with_checked(
             KEY_POST_SPI_UNAVAILABLE.to_owned(),
         )));
     }
+    // Unconditionally drain any parked standalone consecutive-call hold before
+    // entering a fresh scope so `watch_primed_keys` cannot sweep an old scope
+    // and restore its prior key window underneath this caller.
+    drain_consecutive_key_hold();
     // A hand-back in this app can move its key window. Wait for it;
     // refuse (nothing sent) if it does not finish.
     if !await_key_restores_for_pid(Some(pid), std::time::Duration::from_secs(2)) {
@@ -5731,5 +5895,220 @@ mod repin_tests {
         });
         assert!(result.is_ok() && delivered);
         assert!(crate::cursor::overlay::take_repin_request());
+    }
+
+    #[test]
+    fn consecutive_production_calls_reuse_key_hold_and_drain_on_target_change_or_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        static CONSEC_HAND_BACKS: AtomicUsize = AtomicUsize::new(0);
+        CONSEC_HAND_BACKS.store(0, Ordering::SeqCst);
+
+        fn count_consec_hb(
+            _pid: pid_t,
+            _target: u32,
+            _primed: KeyPrime,
+            _previous: u32,
+        ) -> HandBack {
+            CONSEC_HAND_BACKS.fetch_add(1, Ordering::SeqCst);
+            HandBack::Restored
+        }
+
+        drain_consecutive_key_hold();
+        let ops = ScopeOps {
+            window_order: |_| vec![10, 20, 30],
+            hand_back: count_consec_hb,
+        };
+        let mut scope1 = WindowKeyScope {
+            pid: -99_201,
+            target: 20,
+            previous: Some(10),
+            order_before: vec![10, 20, 30],
+            primed: KeyPrime::KeyRecords,
+            from_belief: false,
+            pending_belief: None,
+            entry: KeyEntry::default(),
+            done: false,
+            ops,
+            drain_probe: |_, _| KeyFocus {
+                window: Some(20),
+                element_window: Some(20),
+            },
+            drain_policy: HandBackDrainPolicy::default(),
+            batch_hold_started: None,
+            entered_at: std::time::Instant::now(),
+            last_key_post_at: None,
+            live: None,
+        };
+        scope1.note_key_post_at(std::time::Instant::now());
+
+        // 1. Standalone production call (session = None) parks scope via try_keep_for_batch.
+        let lease1 = ScopedKeyLease::new(-99_201, 20, scope1, None, None, false);
+        assert_eq!(lease1.complete_ok(), HandBack::KeptForBatch);
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 0);
+
+        // 2. Immediate consecutive call on the same (pid, window_id) reuses it without hand-back.
+        let (scope2, guard2) = checkout_batch_key_scope(None, -99_201, 20)
+            .expect("consecutive call on same (pid, wid) must reuse parked scope");
+        let lease2 = ScopedKeyLease::new(-99_201, 20, scope2, Some(guard2), None, false);
+        assert_eq!(lease2.complete_ok(), HandBack::KeptForBatch);
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 0);
+
+        // 3. Switching to a different window drains immediately and restores prior key window.
+        assert!(checkout_batch_key_scope(None, -99_201, 30).is_none());
+        assert!(await_key_restores_for_pid(Some(-99_201), Duration::from_secs(2)));
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 1);
+
+        // 4. Starting a `run_steps` batch (session = Some, empty holder) transfers
+        // a matching standalone consecutive hold out of the global slot so
+        // `watch_primed_keys` cannot sweep and restore mid-batch.
+        let mut scope3 = WindowKeyScope {
+            pid: -99_202,
+            target: 20,
+            previous: Some(10),
+            order_before: vec![10, 20],
+            primed: KeyPrime::KeyRecords,
+            from_belief: false,
+            pending_belief: None,
+            entry: KeyEntry::default(),
+            done: false,
+            ops,
+            drain_probe: |_, _| KeyFocus {
+                window: Some(20),
+                element_window: Some(20),
+            },
+            drain_policy: HandBackDrainPolicy::default(),
+            batch_hold_started: None,
+            entered_at: std::time::Instant::now(),
+            last_key_post_at: None,
+            live: None,
+        };
+        scope3.note_key_post_at(std::time::Instant::now());
+        let lease3 = ScopedKeyLease::new(-99_202, 20, scope3, None, None, false);
+        assert_eq!(lease3.complete_ok(), HandBack::KeptForBatch);
+        assert!(has_consecutive_key_hold());
+
+        let batch_session = cua_driver_core::batch_tools::BatchKeyLeaseSession::new();
+        let (transferred_scope, transferred_guard) =
+            checkout_batch_key_scope(Some(&batch_session), -99_202, 20)
+                .expect("batch session must transfer matching standalone hold");
+        assert!(
+            !has_consecutive_key_hold(),
+            "global consecutive hold slot must be empty after transfer to batch session"
+        );
+        assert_eq!(transferred_guard.max_duration, BATCH_KEY_LEASE_MAX_DURATION);
+        // Sweeping expired consecutive holds now cannot disturb the transferred batch scope.
+        sweep_expired_consecutive_key_hold();
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 1);
+
+        // Finishing the transferred batch scope restores once.
+        let lease_batch = ScopedKeyLease::new(
+            -99_202,
+            20,
+            transferred_scope,
+            Some(transferred_guard),
+            Some(batch_session.clone()),
+            false,
+        );
+        drop(lease_batch);
+        assert!(await_key_restores_for_pid(Some(-99_202), Duration::from_secs(2)));
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 2);
+
+        // 5. Direct `enter_scope_with` on the SAME (pid, wid) drains any parked
+        // standalone hold unconditionally so `watch_primed_keys` cannot race it.
+        let scope4 = WindowKeyScope {
+            pid: -99_203,
+            target: 20,
+            previous: Some(10),
+            order_before: vec![10, 20],
+            primed: KeyPrime::KeyRecords,
+            from_belief: false,
+            pending_belief: None,
+            entry: KeyEntry::default(),
+            done: false,
+            ops,
+            drain_probe: |_, _| KeyFocus {
+                window: Some(20),
+                element_window: Some(20),
+            },
+            drain_policy: HandBackDrainPolicy::default(),
+            batch_hold_started: None,
+            entered_at: std::time::Instant::now(),
+            last_key_post_at: None,
+            live: None,
+        };
+        let lease4 = ScopedKeyLease::new(-99_203, 20, scope4, None, None, false);
+        assert_eq!(lease4.complete_ok(), HandBack::KeptForBatch);
+        assert!(has_consecutive_key_hold());
+
+        struct DirectEnv;
+        impl KeyEnv for DirectEnv {
+            fn post_spi_available(&self) -> bool {
+                true
+            }
+            fn key_focus(&self, _pid: pid_t) -> KeyFocus {
+                KeyFocus {
+                    window: Some(20),
+                    element_window: Some(20),
+                }
+            }
+            fn window_order(&self, _pid: pid_t) -> Vec<u32> {
+                vec![10, 20]
+            }
+            fn post_records(
+                &self,
+                _pid: pid_t,
+                _current: Option<u32>,
+                _target: u32,
+                _style: RecordStyle,
+            ) -> Option<RecordPosts> {
+                None
+            }
+            fn await_focus(
+                &self,
+                _pid: pid_t,
+                _target: u32,
+                _total: std::time::Duration,
+                _mode: FocusPollMode,
+            ) {
+            }
+            fn needs_full_records(&self, _pid: pid_t) -> bool {
+                false
+            }
+            fn note_needs_full_records(&self, _pid: pid_t) {}
+            fn set_focused_window(&self, _pid: pid_t, _wid: u32) -> bool {
+                false
+            }
+            fn belief_match(&self, _pid: pid_t, _wid: u32) -> BeliefMatch {
+                BeliefMatch::Stale
+            }
+            fn belief_ticket(&self, _pid: pid_t) -> Option<Ticket> {
+                None
+            }
+            fn belief_now(&self) -> std::time::Instant {
+                std::time::Instant::now()
+            }
+            fn prepare_belief(&self, _ticket: Ticket, _wid: u32, _focus: KeyFocus) -> bool {
+                false
+            }
+            fn publish_belief(
+                &self,
+                _ticket: Ticket,
+                _wid: u32,
+                _focus: KeyFocus,
+                _confirmed_at: std::time::Instant,
+            ) {
+            }
+        }
+        let direct = enter_scope_with(&DirectEnv, ops, -99_203, 20, FastPathEligibility::Ineligible)
+            .expect("direct enter_scope_with on same (pid, wid) succeeds");
+        assert!(
+            !has_consecutive_key_hold(),
+            "enter_scope_with_checked must unconditionally drain parked standalone hold"
+        );
+        assert!(await_key_restores_for_pid(Some(-99_203), Duration::from_secs(2)));
+        assert_eq!(CONSEC_HAND_BACKS.load(Ordering::SeqCst), 3);
+        drop(direct);
     }
 }

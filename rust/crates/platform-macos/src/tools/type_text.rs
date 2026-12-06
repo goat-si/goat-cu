@@ -632,9 +632,34 @@ impl Tool for TypeTextTool {
             cua_driver_core::snapshot_compaction::SensitiveHitObservation,
         > = None;
 
+        let batch_key_lease = cua_driver_core::batch_tools::current_batch_key_lease();
+        let keep_for_next_step = cua_driver_core::step_pacing::current()
+            == cua_driver_core::step_pacing::StepPacing::Batched;
         let chromium_native_candidate = !delivery_mode.is_foreground()
             && !used_pixel_focus
             && is_chromium_identity(&apps::bundle_id_for_pid(pid).unwrap_or_default());
+        // DF-201: Enter WindowKeyScope BEFORE `token_not_editable_receipt`
+        // attempts `AXFocused = true` on an element_token target so AppKit
+        // accepts focus in a non-key window (e.g. inactive KakaoTalk chat).
+        let token_key_scope = if element_guard.is_some()
+            && !delivery_mode.is_foreground()
+            && !under_lock
+            && matches!(keyboard_policy, BackgroundKeyboardPolicy::Allowed)
+        {
+            match acquire_scoped_key_lease_with_evidence(
+                pid,
+                window_id,
+                batch_key_lease.clone(),
+                keep_for_next_step,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(refusal) => return refusal,
+            }
+        } else {
+            None
+        };
         // TOKEN rule: after the gate, attempt focus and refuse a text-role
         // element that shows no editing evidence (handoff 3.7).
         let token_receipt = if let (Some((guard, _)), Some(wid)) = (&element_guard, window_id) {
@@ -765,6 +790,9 @@ impl Tool for TypeTextTool {
         let char_count = text.chars().count();
         let mut prior = prior_for_receipt(token_receipt);
         prior = combine_prior(prior, prior_for_receipt(px_receipt));
+        if let Some(scope) = &token_key_scope {
+            prior = prior_for_key_entry(prior, scope.entry());
+        }
         if let Some(scope) = &_px_key_scope {
             prior = prior_for_key_entry(prior, scope.entry());
         }
@@ -787,9 +815,6 @@ impl Tool for TypeTextTool {
         let blocking_policy = keyboard_policy.clone();
         let prompt = PromptInput::from_args(&args);
         let native_guard = element_guard.clone();
-        let batch_key_lease = cua_driver_core::batch_tools::current_batch_key_lease();
-        let keep_for_next_step = cua_driver_core::step_pacing::current()
-            == cua_driver_core::step_pacing::StepPacing::Batched;
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
             prior_front,
@@ -822,11 +847,14 @@ impl Tool for TypeTextTool {
                                 focused_key_route: !delivery_mode.is_foreground()
                                     && element_ptr.is_some()
                                     && crate::input::skylight::is_focus_without_raise_available(),
+                                focus_just_acquired: token_receipt
+                                    == Some(super::not_editable::FocusDispatch::SentAx),
                                 prompt,
                                 under_lock,
                             },
                             batch_key_lease,
                             keep_for_next_step,
+                            token_key_scope,
                         )
                     });
                     (delivery, focused_sensitive_hit)
@@ -1021,7 +1049,11 @@ fn completed_text_result_full(
     element_ptr: Option<(usize, Option<usize>)>,
     suffix: &str,
 ) -> ToolResult {
-    if !line_without_return && outcome.delivered_chars.is_some_and(|n| n < char_count) {
+    if !line_without_return
+        && outcome
+            .delivered_chars
+            .is_some_and(|n| n > 0 && n < char_count)
+    {
         let delivered_chars = outcome.delivered_chars.unwrap_or_default();
         let mut result = ToolResult::error(format!(
             "type_text incomplete: delivered {delivered_chars} of {char_count} character(s){}; retry only the remaining suffix",
@@ -1117,6 +1149,9 @@ fn type_text_outcome_result_full(
     let electron_web_content = web_rung && electron;
     let (unconfirmed_note, foreground_next) = unconfirmed_advice(path, is_terminal_target);
 
+    let suspected_noop =
+        !verified && !line_without_return && char_count > 0 && delivered_chars == Some(0);
+
     // `verified:false` means the driver could not confirm the text
     // landed (Electron AX echo, unreadable AXValue on Catalyst, or a
     // CGEvent rung the app may have dropped). Don't dress that as a
@@ -1124,6 +1159,15 @@ fn type_text_outcome_result_full(
     // right next rung.
     let (mark, note): (std::borrow::Cow<'static, str>, String) = if verified {
         ("✅ Inserted".into(), String::new())
+    } else if suspected_noop {
+        (
+            format!("⚠️ Suspected no-op (0/{char_count} char(s) landed)").into(),
+            if web_rung || target_is_web_content {
+                " The field value remained unchanged after typing. Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward, or verify via screenshot.".to_owned()
+            } else {
+                format!(" The field value remained unchanged after typing.{unconfirmed_note}")
+            },
+        )
     } else if line_without_return {
         // Both instructions lead, ahead of the char count and the variable
         // detail (field title, document note, error text), so a run_steps step
@@ -1186,21 +1230,27 @@ fn type_text_outcome_result_full(
     ))
     .with_structured({
         // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
-        // positive read-back is "confirmed"; an unreadable/unchanged
-        // AXValue, a dropped CGEvent rung, or an Electron AX echo we
-        // refuse to trust is "unverifiable".
+        // positive read-back is "confirmed"; an observed unchanged value
+        // (0 characters landed) is "suspected_noop"; an unreadable AXValue
+        // or untrusted web echo is "unverifiable".
         let mut s = serde_json::json!({
             "path": path,
             "characters": char_count,
             "requested_chars": char_count,
             "verified": verified,
-            "effect": if verified { "confirmed" } else { "unverifiable" },
+            "effect": if verified {
+                "confirmed"
+            } else if suspected_noop {
+                "suspected_noop"
+            } else {
+                "unverifiable"
+            },
         });
         if commit_unproven {
             s["committed"] =
                 serde_json::json!(cua_driver_contract::ActionCommit::Unproven.as_wire());
         }
-        if !untrusted_web_readback {
+        if !untrusted_web_readback || suspected_noop {
             if let Some(delivered_chars) = delivered_chars {
                 s["delivered_chars"] = serde_json::json!(delivered_chars);
             }
@@ -2770,7 +2820,11 @@ fn cgevent_type_verified_with(
                                 }),
                         )
                     };
-                    let result = if first {
+                    let result = if web_delivery {
+                        crate::input::keyboard::type_text_web_while_with_paste(
+                            pid, segment, delay_ms, may_send, first,
+                        )
+                    } else if first {
                         crate::input::keyboard::type_text_while(pid, segment, delay_ms, may_send)
                     } else {
                         crate::input::keyboard::type_text_while_with_paste(
@@ -3205,6 +3259,65 @@ struct CfRange {
     length: isize,
 }
 
+/// AppKit's `NSTextField` / `NSSearchField` automatically selects its entire
+/// existing text `(0, utf16_len)` when focused via `AXFocused = true`. When the
+/// caller asked to insert (`replace == false`) and this call itself just
+/// focused the previously unfocused field, return the trailing UTF-16 offset so
+/// we collapse the auto-selection to an end caret instead of overwriting the
+/// existing text (DF-803).
+fn should_collapse_focus_select_all(
+    replace: bool,
+    focus_just_acquired: bool,
+    role: &str,
+    subrole: Option<&str>,
+    before: Option<&str>,
+    selection: Option<(usize, usize)>,
+) -> Option<usize> {
+    if replace || !focus_just_acquired {
+        return None;
+    }
+    let is_single_line_field = role == "AXSearchField"
+        || (role == "AXTextField" && matches!(subrole, None | Some("AXSearchField") | Some("")));
+    if !is_single_line_field {
+        return None;
+    }
+    let before = before?;
+    let utf16_len = before.encode_utf16().count();
+    if utf16_len == 0 {
+        return None;
+    }
+    (selection == Some((0, utf16_len))).then_some(utf16_len)
+}
+
+/// Collapse an AppKit auto-select-all selection on a newly focused search/text
+/// field to a trailing caret at `end_utf16`, returning the new range on success.
+unsafe fn collapse_selection_to_end(
+    element: AXUIElementRef,
+    end_utf16: usize,
+) -> Option<(usize, usize)> {
+    let Ok(location) = isize::try_from(end_utf16) else {
+        return None;
+    };
+    let range = CfRange {
+        location,
+        length: 0,
+    };
+    let value = crate::ax::bindings::AXValueCreate(
+        crate::ax::bindings::kAXValueCFRangeType,
+        &range as *const CfRange as *const _,
+    );
+    if value.is_null() {
+        return None;
+    }
+    let err = set_raw_attr(
+        element,
+        SELECTED_RANGE,
+        value as core_foundation::base::CFTypeRef,
+    );
+    CFRelease(value as core_foundation::base::CFTypeRef);
+    (err == crate::ax::bindings::kAXErrorSuccess).then_some((end_utf16, 0))
+}
+
 unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     let value = copy_raw_attr(element, SELECTED_RANGE)?;
     let mut range = CfRange {
@@ -3522,7 +3635,12 @@ fn await_typed_delivery(
             }
         }
         if std::time::Instant::now() >= deadline {
-            if best_partial.is_some() && is_web() {
+            // Preserve observed 0-character no-ops (`Some(0)`) even on web
+            // surfaces so total drops report `suspected_noop` rather than
+            // masquerading as `unverifiable` (DF-301). Only clear non-zero
+            // partial counts on web surfaces where AXValue echoes cannot prove
+            // a safe suffix retry offset.
+            if best_partial.is_some_and(|n| n > 0) && is_web() {
                 best_partial = None;
             }
             return (false, best_partial);
@@ -3548,6 +3666,10 @@ struct KeyboardRoute {
     force_key_events: bool,
     chromium_native_candidate: bool,
     focused_key_route: bool,
+    /// True when this call's own `token_not_editable_receipt` moved focus onto
+    /// a previously unfocused element (used to avoid AppKit `NSSearchField`
+    /// auto-select-all overwrite on insert, DF-803).
+    focus_just_acquired: bool,
     prior: cua_driver_core::mutation::PriorInput,
     /// Whether keys may reach an OS security or consent prompt (upstream #7338).
     prompt: PromptInput,
@@ -3897,6 +4019,7 @@ fn type_text_blocking(
         route,
         None,
         false,
+        None,
     )
 }
 
@@ -3910,6 +4033,7 @@ fn type_text_blocking_with_batch(
     route: KeyboardRoute,
     batch_key_lease: Option<Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
     keep_for_next_step: bool,
+    pre_acquired_scope: Option<crate::input::skylight::ScopedKeyLease>,
 ) -> anyhow::Result<TypeTextDelivery> {
     if let Some(wid) = route.window_id.filter(|_| route.under_lock) {
         return type_text_under_lock(pid, wid, text, delay_ms);
@@ -3932,7 +4056,9 @@ fn type_text_blocking_with_batch(
     // focused element is read or any key is posted. Unconfirmed: refuse
     // (CUA-1767: with Find & Replace open the keys went into its Find field).
     let mut scope: Option<crate::input::skylight::ScopedKeyLease> =
-        if !route.delivery_mode.is_foreground()
+        if let Some(existing) = pre_acquired_scope {
+            Some(existing)
+        } else if !route.delivery_mode.is_foreground()
             && matches!(route.keyboard_policy, BackgroundKeyboardPolicy::Allowed)
         {
             if let Some(wid) = route.window_id {
@@ -4010,6 +4136,7 @@ fn type_text_in_key_window(
         force_key_events,
         chromium_native_candidate,
         focused_key_route,
+        focus_just_acquired,
         prior,
         prompt,
         under_lock: _,
@@ -4493,12 +4620,25 @@ fn type_text_in_key_window(
         }
     } else if let Some((element, owns, idx_opt)) = ax_target {
         let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+        let subrole = unsafe { copy_string_attr(element, "AXSubrole") };
         let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
-        let selection = if before_withheld {
+        let mut selection = if before_withheld {
             None
         } else {
             unsafe { selected_range(element) }
         };
+        if let Some(end_utf16) = should_collapse_focus_select_all(
+            replace,
+            focus_just_acquired,
+            &role,
+            subrole.as_deref(),
+            before.as_deref(),
+            selection,
+        ) {
+            if let Some(collapsed) = unsafe { collapse_selection_to_end(element, end_utf16) } {
+                selection = Some(collapsed);
+            }
+        }
         // A single-line field drops an inserted newline and never submits, and
         // typing the line again after it doubled the text (Safari's address bar
         // searched for "netflix.com netflix.com"). Insert the line alone, then
@@ -4728,6 +4868,24 @@ fn type_text_in_key_window(
     // --- Background rung 2: CGEvent keystrokes with read-back. ---
     // Never clear here: a partial AX write is rare, and clearing would violate
     // insert-at-cursor semantics.
+    if !replace && focus_just_acquired && !before_withheld {
+        if let Some((ptr, _)) = element_ptr_and_idx {
+            let el = ptr as AXUIElementRef;
+            let role = unsafe { copy_string_attr(el, "AXRole") }.unwrap_or_default();
+            let subrole = unsafe { copy_string_attr(el, "AXSubrole") };
+            let selection = unsafe { selected_range(el) };
+            if let Some(end_utf16) = should_collapse_focus_select_all(
+                replace,
+                focus_just_acquired,
+                &role,
+                subrole.as_deref(),
+                before.as_deref(),
+                selection,
+            ) {
+                let _ = unsafe { collapse_selection_to_end(el, end_utf16) };
+            }
+        }
+    }
     let (verified, delivered_chars, ax_replacement, document) = cgevent_type_verified(
         KeyReceiver {
             pid,
@@ -4763,7 +4921,9 @@ fn type_text_in_key_window(
             PATH_KEY_EVENTS
         },
         verified: verified && !before_withheld,
-        delivered_chars: if before_withheld || (!verified && delay_ms == 0) {
+        delivered_chars: if before_withheld {
+            None
+        } else if !verified && delay_ms == 0 && delivered_chars != Some(0) {
             None
         } else {
             delivered_chars
@@ -5896,6 +6056,7 @@ mod tests {
                 force_key_events: false,
                 chromium_native_candidate: false,
                 focused_key_route: false,
+                focus_just_acquired: false,
                 prior: cua_driver_core::mutation::PriorInput::None,
                 prompt: PromptInput::Refuse,
                 under_lock: false,
@@ -5928,6 +6089,7 @@ mod tests {
                 force_key_events: false,
                 chromium_native_candidate: false,
                 focused_key_route: false,
+                focus_just_acquired: false,
                 prior: cua_driver_core::mutation::PriorInput::None,
                 prompt: PromptInput::Refuse,
                 under_lock: false,
@@ -5979,6 +6141,7 @@ mod tests {
                 force_key_events: false,
                 chromium_native_candidate: false,
                 focused_key_route: false,
+                focus_just_acquired: false,
                 prior: cua_driver_core::mutation::PriorInput::None,
                 prompt: PromptInput::Refuse,
                 under_lock: false,
@@ -6586,7 +6749,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_unchanged_web_is_unverifiable() {
+    fn delivery_unchanged_web_reports_zero_delivered_chars() {
         for web in [true, false] {
             assert_eq!(
                 await_typed_delivery(
@@ -6597,9 +6760,109 @@ mod tests {
                     || Some(String::new()),
                     || web,
                 ),
-                (false, if web { None } else { Some(0) }),
+                (false, Some(0)),
+                "unchanged readback must preserve Some(0) even when web={web} (DF-301)"
             );
         }
+    }
+
+    #[test]
+    fn zero_char_web_delay_zero_reports_suspected_noop() {
+        let (verified, delivered) = await_typed_delivery(
+            Some(""),
+            "GOAT",
+            false,
+            std::time::Instant::now(),
+            || Some(String::new()),
+            || true,
+        );
+        assert!(!verified);
+        assert_eq!(delivered, Some(0));
+
+        let output = completed_text_result(
+            TypeTextOutcome {
+                detail: " via CGEvent (0ms delay)".into(),
+                path: PATH_KEY_EVENTS,
+                verified,
+                delivered_chars: delivered,
+                web_area: WebAreaClassification::WebContent,
+            },
+            false,
+            4,
+            false,
+            true,
+            "",
+        );
+        let structured = output.structured_content.expect("structured");
+        assert_eq!(structured["effect"], "suspected_noop");
+        assert_eq!(structured["verified"], false);
+        assert_eq!(structured["delivered_chars"], 0);
+    }
+
+    #[test]
+    fn nssearchfield_focus_select_all_collapses_only_on_fresh_insert_focus() {
+        // Newly focused NSSearchField with full existing text selected -> collapse to end caret.
+        let existing = "A한글Z";
+        let utf16 = existing.encode_utf16().count();
+        assert_eq!(
+            should_collapse_focus_select_all(
+                false,
+                true,
+                "AXTextField",
+                Some("AXSearchField"),
+                Some(existing),
+                Some((0, utf16)),
+            ),
+            Some(utf16)
+        );
+        // replace: true must keep full selection.
+        assert_eq!(
+            should_collapse_focus_select_all(
+                true,
+                true,
+                "AXTextField",
+                Some("AXSearchField"),
+                Some(existing),
+                Some((0, utf16)),
+            ),
+            None
+        );
+        // Already focused field (caller may have intentionally selected all) -> do not collapse.
+        assert_eq!(
+            should_collapse_focus_select_all(
+                false,
+                false,
+                "AXTextField",
+                Some("AXSearchField"),
+                Some(existing),
+                Some((0, utf16)),
+            ),
+            None
+        );
+        // Multiline AXTextArea -> never collapse.
+        assert_eq!(
+            should_collapse_focus_select_all(
+                false,
+                true,
+                "AXTextArea",
+                None,
+                Some(existing),
+                Some((0, utf16)),
+            ),
+            None
+        );
+        // Partial selection -> preserve caller's partial selection.
+        assert_eq!(
+            should_collapse_focus_select_all(
+                false,
+                true,
+                "AXTextField",
+                Some("AXSearchField"),
+                Some(existing),
+                Some((1, 2)),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -7163,6 +7426,67 @@ pub(super) async fn acquire_key_scope_with_evidence(
             crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
         if skylight::is_focus_without_raise_available() {
             skylight::enter_exact_window_key_checked(pid, wid).map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(scope)) => Ok(scope),
+        Ok(Err(skylight::KeyScopeFailure::UserTyping { refusal, .. })) => {
+            Err(refusal.to_tool_result())
+        }
+        Ok(Err(skylight::KeyScopeFailure::OffSpaceWouldFront { pid, window_id })) => {
+            Err(super::off_space_would_front_refusal(pid, window_id, "type_text"))
+        }
+        Ok(Err(skylight::KeyScopeFailure::Entry(error))) => Err(key_scope_entry_failure(error)),
+        Err(error) => Err(key_scope_focus_failure(
+            KeyScopeFocusAttempt::WorkerFailed(error.to_string()),
+            cua_driver_core::mutation::PriorInput::MayHaveDelivered,
+        )
+        .expect("worker failure is uncertain")),
+    }
+}
+
+async fn acquire_scoped_key_lease_with_evidence(
+    pid: i32,
+    window_id: Option<u32>,
+    batch_key_lease: Option<Arc<cua_driver_core::batch_tools::BatchKeyLeaseSession>>,
+    keep_for_next_step: bool,
+) -> Result<Option<crate::input::skylight::ScopedKeyLease>, ToolResult> {
+    use crate::input::skylight;
+    let Some(wid) = window_id else {
+        return Ok(None);
+    };
+    super::key_post_preflight(skylight::is_available)?;
+    let result = crate::goat::action_latency::spawn_blocking(move || {
+        let _span =
+            crate::goat::action_latency::span(crate::goat::action_latency::Stage::KeyScopePrime);
+        if let Some((reused, guard)) = skylight::checkout_batch_key_scope(
+            batch_key_lease.as_ref(),
+            pid as libc::pid_t,
+            wid,
+        ) {
+            return Ok(Some(skylight::ScopedKeyLease::new(
+                pid as libc::pid_t,
+                wid,
+                reused,
+                Some(guard),
+                batch_key_lease,
+                keep_for_next_step,
+            )));
+        }
+        if skylight::is_focus_without_raise_available() {
+            skylight::enter_exact_window_key_checked(pid, wid).map(|entered| {
+                Some(skylight::ScopedKeyLease::new(
+                    pid as libc::pid_t,
+                    wid,
+                    entered,
+                    None,
+                    batch_key_lease,
+                    keep_for_next_step,
+                ))
+            })
         } else {
             Ok(None)
         }
