@@ -675,14 +675,61 @@ fn dispatch_final_item(
     }
 }
 
+/// Whether `(focused, main)` proves `requested` is a valid background menu
+/// context without risking sibling-window misdelivery.
+///
+/// `WindowKeyScope` updates `AXFocusedWindow` (key window) without mutating
+/// `AXMainWindow`, and inactive, newly-launched, single-window, or off-Space
+/// windows routinely expose `AXMainWindow == None` (or a sibling main window
+/// while `requested` is explicitly held as `AXFocusedWindow`), or both `None`
+/// when `requested` is the app's sole window.
+pub(super) fn menu_window_context_ok(
+    requested: u32,
+    focused: Option<u32>,
+    main: Option<u32>,
+    single_window: bool,
+) -> bool {
+    match (focused, main) {
+        (Some(f), _) if f == requested => true,
+        (None, Some(m)) if m == requested => true,
+        (None, None) if single_window => true,
+        _ => false,
+    }
+}
+
+/// True when `requested` is the sole standard (layer-0, non-degenerate) window
+/// belonging to `pid` across all Spaces.
+pub(super) fn is_single_app_window(pid: i32, requested: u32) -> bool {
+    let mut ids: Vec<u32> = crate::windows::all_windows()
+        .into_iter()
+        .filter(|w| w.pid == pid && w.layer == 0 && w.bounds.width > 1.0 && w.bounds.height > 1.0)
+        .map(|w| w.window_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.as_slice() == [requested]
+}
+
 /// AppKit resolves document menus against its key/main window, not the ID
-/// supplied by a caller. Unknown or sibling context must fail before lookup.
+/// supplied by a caller. Unknown or sibling context must fail before lookup,
+/// while a confirmed key window (via `WindowKeyScope`), confirmed main window
+/// with no competing key window, or sole app window is accepted.
+#[cfg(test)]
 fn require_menu_window(
     requested: u32,
     focused: Option<u32>,
     main: Option<u32>,
 ) -> Result<(), BackgroundPressError> {
-    if focused == Some(requested) && main == Some(requested) {
+    require_menu_window_with_scope(requested, focused, main, false)
+}
+
+fn require_menu_window_with_scope(
+    requested: u32,
+    focused: Option<u32>,
+    main: Option<u32>,
+    single_window: bool,
+) -> Result<(), BackgroundPressError> {
+    if menu_window_context_ok(requested, focused, main, single_window) {
         Ok(())
     } else {
         Err(BackgroundPressError::UnboundWindow {
@@ -695,6 +742,7 @@ fn require_menu_window(
 
 unsafe fn require_live_menu_window(
     app: AXUIElementRef,
+    pid: i32,
     requested: u32,
 ) -> Result<(), BackgroundPressError> {
     let read = |name| {
@@ -703,7 +751,13 @@ unsafe fn require_live_menu_window(
         CFRelease(window as CFTypeRef);
         id
     };
-    require_menu_window(requested, read("AXFocusedWindow"), read("AXMainWindow"))
+    let focused = read("AXFocusedWindow");
+    if focused == Some(requested) {
+        return Ok(());
+    }
+    let main = read("AXMainWindow");
+    let single_window = focused.is_none() && main.is_none() && is_single_app_window(pid, requested);
+    require_menu_window_with_scope(requested, focused, main, single_window)
 }
 
 /// Who holds the requested window as its app's key window while a
@@ -780,7 +834,7 @@ impl MenuKeyOps for LiveMenuKey {
                 ));
             }
             set_messaging_timeout(app);
-            let bound = require_live_menu_window(app, self.window_id);
+            let bound = require_live_menu_window(app, self.pid, self.window_id);
             CFRelease(app as CFTypeRef);
             bound
         }
@@ -2320,21 +2374,43 @@ mod tests {
     }
 
     #[test]
-    fn background_menu_requires_both_exact_document_contexts() {
-        assert!(require_menu_window(7, Some(7), Some(7)).is_ok());
+    fn background_menu_accepts_confirmed_key_main_or_single_window_and_refuses_sibling() {
+        // Confirmed key window (with matching, absent, or sibling main) and
+        // confirmed main window with no competing key window are all valid.
         for (focused, main) in [
-            (Some(8), Some(8)),
-            (Some(7), Some(8)),
-            (Some(8), Some(7)),
-            (None, Some(7)),
+            (Some(7), Some(7)),
             (Some(7), None),
-            (None, None),
+            (Some(7), Some(8)),
+            (None, Some(7)),
         ] {
-            assert!(matches!(
-                require_menu_window(7, focused, main),
-                Err(BackgroundPressError::UnboundWindow { requested: 7, focused: f, main: m })
-                    if f == focused && m == main
-            ));
+            assert!(
+                require_menu_window(7, focused, main).is_ok(),
+                "expected Ok for focused={focused:?}, main={main:?}"
+            );
+        }
+        // Sole app window (e.g. inactive single-window app or off-Space sole
+        // window reporting neither focused nor main) is accepted.
+        assert!(require_menu_window_with_scope(7, None, None, true).is_ok());
+
+        // Competing sibling key/main window or multi-window unknown context
+        // must remain refused as UnboundWindow.
+        for (focused, main, single_window) in [
+            (Some(8), Some(8), false),
+            (Some(8), Some(7), false),
+            (Some(8), None, false),
+            (Some(8), None, true),
+            (None, Some(8), false),
+            (None, Some(8), true),
+            (None, None, false),
+        ] {
+            assert!(
+                matches!(
+                    require_menu_window_with_scope(7, focused, main, single_window),
+                    Err(BackgroundPressError::UnboundWindow { requested: 7, focused: f, main: m })
+                        if f == focused && m == main
+                ),
+                "expected UnboundWindow for focused={focused:?}, main={main:?}, single={single_window}"
+            );
         }
     }
 

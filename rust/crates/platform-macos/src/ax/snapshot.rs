@@ -31,6 +31,38 @@ impl ObservedIdentity {
         }
     }
 
+    fn from_raw_attrs(
+        role: Option<String>,
+        title: Option<String>,
+        description: Option<String>,
+        identifier: Option<String>,
+        subrole: Option<String>,
+        read_title_element: impl FnOnce() -> Option<String>,
+    ) -> Option<Self> {
+        let title = super::tree::title_or_title_element(
+            title.as_deref(),
+            description.as_deref(),
+            read_title_element,
+        );
+        let role = role?;
+        let title = normalized_label(title);
+        let description = normalized_label(description);
+        let description = super::tree::window_chrome_button_description(
+            &role,
+            title.as_deref().unwrap_or(""),
+            description.as_deref().unwrap_or(""),
+            || subrole,
+        )
+        .map(str::to_owned)
+        .or(description);
+        Some(Self {
+            role,
+            title,
+            description,
+            identifier,
+        })
+    }
+
     pub(crate) unsafe fn read(ptr: usize) -> Option<Self> {
         #[cfg(test)]
         if test_elements().lock().unwrap().contains(&ptr) {
@@ -41,34 +73,35 @@ impl ObservedIdentity {
                 identifier: None,
             });
         }
-        let [role, title, description, identifier] = super::batch_attrs::copy_string_attrs(
-            ptr as AXUIElementRef,
-            ["AXRole", "AXTitle", "AXDescription", "AXIdentifier"],
-        )?;
+        let [role, title, description, identifier, subrole] =
+            super::batch_attrs::copy_string_attrs(
+                ptr as AXUIElementRef,
+                [
+                    "AXRole",
+                    "AXTitle",
+                    "AXDescription",
+                    "AXIdentifier",
+                    "AXSubrole",
+                ],
+            )?;
         let failed = std::cell::Cell::new(false);
-        let title =
-            super::tree::title_or_title_element(title.as_deref(), description.as_deref(), || {
-                match super::tree::copy_title_element_text(
-                    ptr as AXUIElementRef,
-                    AX_MESSAGING_TIMEOUT_SECONDS,
-                ) {
-                    super::tree_source::Read::Known(value) => Some(value),
-                    super::tree_source::Read::Absent => None,
-                    super::tree_source::Read::Unknown(_) => {
-                        failed.set(true);
-                        None
-                    }
+        let identity = Self::from_raw_attrs(role, title, description, identifier, subrole, || {
+            match super::tree::copy_title_element_text(
+                ptr as AXUIElementRef,
+                AX_MESSAGING_TIMEOUT_SECONDS,
+            ) {
+                super::tree_source::Read::Known(value) => Some(value),
+                super::tree_source::Read::Absent => None,
+                super::tree_source::Read::Unknown(_) => {
+                    failed.set(true);
+                    None
                 }
-            });
+            }
+        });
         if failed.get() {
             return None;
         }
-        Some(Self {
-            role: role?,
-            title: normalized_label(title),
-            description: normalized_label(description),
-            identifier,
-        })
+        identity
     }
 }
 
@@ -217,6 +250,65 @@ mod tests {
             normalized_label(Some("  Submit  ".into())),
             Some("Submit".into())
         );
+    }
+
+    #[test]
+    fn window_chrome_buttons_normalize_subrole_identically_to_tree_snapshot() {
+        for (subrole, expected_desc) in [
+            ("AXCloseButton", "close button"),
+            ("AXMinimizeButton", "minimize button"),
+            ("AXZoomButton", "zoom button"),
+            ("AXFullScreenButton", "full screen button"),
+        ] {
+            let from_raw = ObservedIdentity::from_raw_attrs(
+                Some("AXButton".into()),
+                None,
+                None,
+                None,
+                Some(subrole.into()),
+                || None,
+            )
+            .expect("chrome button identity");
+            assert_eq!(from_raw.role, "AXButton");
+            assert_eq!(from_raw.title, None);
+            assert_eq!(from_raw.description.as_deref(), Some(expected_desc));
+        }
+
+        // Explicit title or description wins over synthetic chrome subrole label.
+        let explicit_desc = ObservedIdentity::from_raw_attrs(
+            Some("AXButton".into()),
+            None,
+            Some("  Close Tab  ".into()),
+            None,
+            Some("AXCloseButton".into()),
+            || None,
+        )
+        .expect("explicit description");
+        assert_eq!(explicit_desc.description.as_deref(), Some("Close Tab"));
+
+        let explicit_title = ObservedIdentity::from_raw_attrs(
+            Some("AXButton".into()),
+            Some("Close".into()),
+            None,
+            None,
+            Some("AXCloseButton".into()),
+            || None,
+        )
+        .expect("explicit title");
+        assert_eq!(explicit_title.title.as_deref(), Some("Close"));
+        assert_eq!(explicit_title.description, None);
+
+        // Non-chrome subrole or non-button role does not synthesize a description.
+        let ordinary = ObservedIdentity::from_raw_attrs(
+            Some("AXButton".into()),
+            None,
+            None,
+            None,
+            Some("AXIncrementArrow".into()),
+            || None,
+        )
+        .expect("ordinary button");
+        assert_eq!(ordinary.description, None);
     }
 
     #[test]

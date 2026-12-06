@@ -1557,31 +1557,46 @@ fn app_is_frontmost(pid: i32, wid: u32) -> bool {
     super::invoke_menu::live_frontmost_pid(pid, wid) == Some(pid)
 }
 
-/// The app's focused and main windows are both `wid`: its menu commands
-/// apply to that window.
+/// Whether `wid` is the app's confirmed menu context for a background Command
+/// chord: confirmed `AXFocusedWindow`, confirmed `AXMainWindow` with no
+/// competing key window, or the app's sole window when neither attribute is
+/// reported while inactive/off-Space.
 fn menu_bound_to(pid: i32, wid: u32) -> bool {
     menu_bound_to_with_sample(pid, wid, crate::ax::bindings::focused_window_id_of_pid(pid))
 }
 
+fn menu_bound_to_with_reads(
+    wid: u32,
+    focused: Option<u32>,
+    main: Option<u32>,
+    single_window: bool,
+) -> bool {
+    super::invoke_menu::menu_window_context_ok(wid, focused, main, single_window)
+}
+
 fn menu_bound_to_with_sample(pid: i32, wid: u32, sample: Option<u32>) -> bool {
     use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
-    if sample != Some(wid) {
+    if sample == Some(wid) {
+        return true;
+    }
+    if sample.is_some() {
         return false;
     }
-    unsafe {
+    let main = unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
             return false;
         }
         let main = copy_element_attr(app, "AXMainWindow");
         CFRelease(app as _);
-        let Some(main) = main else {
-            return false;
-        };
-        let bound = ax_get_window_id(main) == Some(wid);
-        CFRelease(main as _);
-        bound
-    }
+        main.and_then(|window| {
+            let id = ax_get_window_id(window);
+            CFRelease(window as _);
+            id
+        })
+    };
+    let single_window = main.is_none() && super::invoke_menu::is_single_app_window(pid, wid);
+    menu_bound_to_with_reads(wid, sample, main, single_window)
 }
 
 /// The menu item at `path` (titles from the menu bar down), retained.
@@ -2747,6 +2762,27 @@ pub(super) mod tests {
             (initial_error, Some("disabled observation".into())),
             String::new(),
         ))
+    }
+
+    #[test]
+    fn menu_chord_window_binding_relaxes_main_window_double_requirement() {
+        // WindowKeyScope sets AXFocusedWindow without changing AXMainWindow:
+        // matching focused window succeeds whether main matches, is absent, or
+        // still names a sibling window.
+        assert!(super::menu_bound_to_with_reads(7, Some(7), Some(7), false));
+        assert!(super::menu_bound_to_with_reads(7, Some(7), None, false));
+        assert!(super::menu_bound_to_with_reads(7, Some(7), Some(8), false));
+        // Confirmed main window with no competing focused window succeeds.
+        assert!(super::menu_bound_to_with_reads(7, None, Some(7), false));
+        // Single-window inactive / off-Space app with neither attribute succeeds.
+        assert!(super::menu_bound_to_with_reads(7, None, None, true));
+
+        // Sibling key/main window or multi-window unknown context is refused.
+        assert!(!super::menu_bound_to_with_reads(7, Some(8), Some(8), false));
+        assert!(!super::menu_bound_to_with_reads(7, Some(8), Some(7), false));
+        assert!(!super::menu_bound_to_with_reads(7, Some(8), None, true));
+        assert!(!super::menu_bound_to_with_reads(7, None, Some(8), false));
+        assert!(!super::menu_bound_to_with_reads(7, None, None, false));
     }
 
     #[test]

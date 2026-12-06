@@ -4820,6 +4820,372 @@ where
     )
 }
 
+/// Deep ancestry limit for Electron/Chromium `AXWebArea` DOMs, which routinely
+/// exceed `NativeScope`'s 32-hop native walk limit.
+const WEB_AREA_MAX_ANCESTORS: usize = 128;
+
+trait WebAreaHitInspector {
+    type Node: Clone;
+    fn same(&mut self, a: &Self::Node, b: &Self::Node) -> bool;
+    fn parent(&mut self, node: &Self::Node) -> Option<Self::Node>;
+    fn window(&mut self, node: &Self::Node) -> Option<Self::Node>;
+    fn role(&mut self, node: &Self::Node) -> Option<String>;
+    fn frame(&mut self, node: &Self::Node) -> Option<cua_driver_core::actionability::Rect>;
+    fn hit_at(&mut self, point: cua_driver_core::actionability::Point) -> Option<Self::Node>;
+}
+
+struct NativeWebAreaInspector {
+    pid: i32,
+}
+
+impl NativeWebAreaInspector {
+    fn ptr(node: &crate::ax::snapshot::RetainedElement) -> AXUIElementRef {
+        node.as_ptr() as AXUIElementRef
+    }
+}
+
+impl WebAreaHitInspector for NativeWebAreaInspector {
+    type Node = crate::ax::snapshot::RetainedElement;
+
+    fn same(&mut self, a: &Self::Node, b: &Self::Node) -> bool {
+        unsafe { CFEqual(Self::ptr(a) as CFTypeRef, Self::ptr(b) as CFTypeRef) != 0 }
+    }
+
+    fn parent(&mut self, node: &Self::Node) -> Option<Self::Node> {
+        let ptr = unsafe { copy_element_attr(Self::ptr(node), "AXParent") }?;
+        let retained = unsafe { crate::ax::snapshot::RetainedElement::retain(ptr as usize) };
+        unsafe { CFRelease(ptr as CFTypeRef) };
+        Some(retained)
+    }
+
+    fn window(&mut self, node: &Self::Node) -> Option<Self::Node> {
+        let ptr = unsafe { copy_element_attr(Self::ptr(node), "AXWindow") }?;
+        let retained = unsafe { crate::ax::snapshot::RetainedElement::retain(ptr as usize) };
+        unsafe { CFRelease(ptr as CFTypeRef) };
+        Some(retained)
+    }
+
+    fn role(&mut self, node: &Self::Node) -> Option<String> {
+        unsafe { copy_string_attr(Self::ptr(node), "AXRole") }
+    }
+
+    fn frame(&mut self, node: &Self::Node) -> Option<cua_driver_core::actionability::Rect> {
+        let [x, y, width, height] = unsafe { element_screen_rect(Self::ptr(node)) }?;
+        Some(cua_driver_core::actionability::Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn hit_at(&mut self, point: cua_driver_core::actionability::Point) -> Option<Self::Node> {
+        let ptr = unsafe { element_at_screen_position(self.pid, point.x, point.y) }?;
+        let retained = unsafe { crate::ax::snapshot::RetainedElement::retain(ptr as usize) };
+        unsafe { CFRelease(ptr as CFTypeRef) };
+        Some(retained)
+    }
+}
+
+fn is_distinct_interactive_web_descendant(role: Option<&str>) -> bool {
+    matches!(
+        role,
+        Some(
+            "AXButton"
+                | "AXLink"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXPopUpButton"
+                | "AXMenuButton"
+                | "AXMenuItem"
+                | "AXTextField"
+                | "AXTextArea"
+                | "AXSearchField"
+                | "AXComboBox"
+                | "AXSlider"
+                | "AXSwitch"
+                | "AXSheet"
+                | "AXDialog"
+                | "AXPopover"
+        )
+    )
+}
+
+fn is_web_area_enclosing_ancestor_role(role: Option<&str>) -> bool {
+    matches!(
+        role,
+        Some(
+            "AXWebArea"
+                | "AXGroup"
+                | "AXButton"
+                | "AXGenericElement"
+                | "AXToolbar"
+                | "AXCell"
+                | "AXRow"
+                | "AXList"
+                | "AXLayoutArea"
+                | "AXSplitGroup"
+                | "AXScrollArea"
+        )
+    )
+}
+
+fn is_modal_or_overlay_role(role: Option<&str>) -> bool {
+    matches!(role, Some("AXSheet" | "AXDialog" | "AXPopover" | "AXMenu"))
+}
+
+fn valid_rect(r: cua_driver_core::actionability::Rect) -> bool {
+    r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width > 0.0
+        && r.height > 0.0
+}
+
+fn intersect_rect(
+    a: cua_driver_core::actionability::Rect,
+    b: cua_driver_core::actionability::Rect,
+) -> Option<cua_driver_core::actionability::Rect> {
+    if !valid_rect(a) || !valid_rect(b) {
+        return None;
+    }
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    Some(cua_driver_core::actionability::Rect {
+        x,
+        y,
+        width: (right - x).max(0.0),
+        height: (bottom - y).max(0.0),
+    })
+}
+
+fn web_area_occluded() -> cua_driver_core::actionability::Hit {
+    cua_driver_core::actionability::Hit::Occluded(cua_driver_core::actionability::Occluder {
+        role: None,
+        name: None,
+        bounds: None,
+    })
+}
+
+/// Inspect `target`'s ancestry up to `WEB_AREA_MAX_ANCESTORS` and return
+/// `(in_web_area, ancestors_within_web_area, clipped_rect)` when `window` is
+/// reached.
+fn inspect_web_area_ancestry<I: WebAreaHitInspector>(
+    inspector: &mut I,
+    target: &I::Node,
+    window: &I::Node,
+) -> (
+    bool,
+    Vec<(I::Node, Option<String>)>,
+    Option<cua_driver_core::actionability::Rect>,
+) {
+    let mut in_web_area = false;
+    let mut ancestors_in_web: Vec<(I::Node, Option<String>)> = Vec::new();
+    let mut clip = inspector.frame(target).filter(|r| valid_rect(*r));
+    let mut reached_window = inspector.same(target, window);
+    let mut current = target.clone();
+    let mut crossed_web_boundary = false;
+
+    for _ in 0..WEB_AREA_MAX_ANCESTORS {
+        if inspector.same(&current, window) {
+            reached_window = true;
+            break;
+        }
+        let Some(parent) = inspector.parent(&current) else {
+            break;
+        };
+        if let (Some(c), Some(f)) = (clip, inspector.frame(&parent)) {
+            clip = intersect_rect(c, f);
+        }
+        let role = inspector.role(&parent);
+        if role.as_deref() == Some("AXWebArea") {
+            in_web_area = true;
+        }
+        if !crossed_web_boundary {
+            ancestors_in_web.push((parent.clone(), role.clone()));
+            if role.as_deref() == Some("AXWebArea") {
+                crossed_web_boundary = true;
+            }
+        }
+        if inspector.same(&parent, window) {
+            reached_window = true;
+            break;
+        }
+        current = parent;
+    }
+
+    let clip = if reached_window { clip } else { None };
+    (in_web_area, ancestors_in_web, clip)
+}
+
+/// Evaluate whether a pointer hit inside an Electron/Chromium `AXWebArea`
+/// reaches `target`: accepts `target` itself, non-interactive descendants
+/// inside `target` (e.g. `<button><span>⌘K</span></button>` icons/labels even
+/// past 32 DOM hops), and enclosing container ancestors up to `AXWebArea` when
+/// Chromium returns the container instead of the child button. Rejects sibling
+/// controls, nested distinct interactive controls, overlays, and other windows.
+fn web_area_pointer_hit<I: WebAreaHitInspector>(
+    inspector: &mut I,
+    target: &I::Node,
+    window: &I::Node,
+    point: cua_driver_core::actionability::Point,
+) -> cua_driver_core::actionability::Hit {
+    use cua_driver_core::actionability::Hit;
+    let (in_web_area, ancestors_in_web, _) = inspect_web_area_ancestry(inspector, target, window);
+    if !in_web_area {
+        return Hit::Unknown;
+    }
+    let Some(hit) = inspector.hit_at(point) else {
+        return Hit::Unknown;
+    };
+    if !inspector.same(&hit, window) {
+        let Some(hit_window) = inspector.window(&hit) else {
+            return Hit::Unknown;
+        };
+        if !inspector.same(&hit_window, window) {
+            return web_area_occluded();
+        }
+    }
+    if inspector.same(&hit, target) {
+        return Hit::ReachesTarget;
+    }
+
+    // 1. Descendant of `target` (e.g. icon/label span inside an AXButton).
+    let mut current = hit.clone();
+    let mut saw_distinct_interactive = false;
+    for _ in 0..WEB_AREA_MAX_ANCESTORS {
+        let role = inspector.role(&current);
+        if is_distinct_interactive_web_descendant(role.as_deref()) {
+            saw_distinct_interactive = true;
+        }
+        let Some(parent) = inspector.parent(&current) else {
+            break;
+        };
+        if inspector.same(&parent, target) {
+            return if saw_distinct_interactive {
+                web_area_occluded()
+            } else {
+                Hit::ReachesTarget
+            };
+        }
+        if inspector.same(&parent, window) {
+            break;
+        }
+        current = parent;
+    }
+
+    // 2. Enclosing ancestor of `target` inside the same `AXWebArea` control.
+    for (ancestor, role) in &ancestors_in_web {
+        if is_modal_or_overlay_role(role.as_deref()) {
+            break;
+        }
+        if inspector.same(ancestor, &hit) {
+            return if is_web_area_enclosing_ancestor_role(role.as_deref()) {
+                Hit::ReachesTarget
+            } else {
+                web_area_occluded()
+            };
+        }
+    }
+
+    web_area_occluded()
+}
+
+struct CheckedPointerScope<S, I> {
+    inner: S,
+    inspector: I,
+}
+
+impl<S> super::actionability::ScopeReader<AXUIElementRef>
+    for CheckedPointerScope<S, NativeWebAreaInspector>
+where
+    S: super::actionability::ScopeReader<AXUIElementRef>,
+{
+    fn window_visible(
+        &mut self,
+        target: AXUIElementRef,
+        window: AXUIElementRef,
+        scope: super::actionability::Scope,
+    ) -> cua_driver_core::actionability::Evidence<bool> {
+        self.inner.window_visible(target, window, scope)
+    }
+
+    fn visible(
+        &mut self,
+        target: AXUIElementRef,
+        window: AXUIElementRef,
+        scope: super::actionability::Scope,
+    ) -> cua_driver_core::actionability::Evidence<bool> {
+        use cua_driver_core::actionability::Evidence;
+        let result = self.inner.visible(target, window, scope);
+        if matches!(&result, Evidence::Unknown(msg) if msg.contains("clipping or ancestry"))
+            && self.inner.window_visible(target, window, scope) == Evidence::Known(true)
+        {
+            let target_node =
+                unsafe { crate::ax::snapshot::RetainedElement::retain(target as usize) };
+            let window_node =
+                unsafe { crate::ax::snapshot::RetainedElement::retain(window as usize) };
+            let (in_web, _, clip) =
+                inspect_web_area_ancestry(&mut self.inspector, &target_node, &window_node);
+            if in_web {
+                if let Some(rect) = clip {
+                    return Evidence::Known(rect.width > 0.0 && rect.height > 0.0);
+                }
+            }
+        }
+        result
+    }
+
+    fn offscreen(
+        &mut self,
+        target: AXUIElementRef,
+        window: AXUIElementRef,
+        scope: super::actionability::Scope,
+    ) -> cua_driver_core::actionability::Evidence<bool> {
+        use cua_driver_core::actionability::Evidence;
+        let result = self.inner.offscreen(target, window, scope);
+        if scope == super::actionability::Scope::WindowInternal
+            && matches!(&result, Evidence::Unknown(msg) if msg.contains("clipping or ancestry"))
+        {
+            let target_node =
+                unsafe { crate::ax::snapshot::RetainedElement::retain(target as usize) };
+            let window_node =
+                unsafe { crate::ax::snapshot::RetainedElement::retain(window as usize) };
+            let (in_web, _, clip) =
+                inspect_web_area_ancestry(&mut self.inspector, &target_node, &window_node);
+            if in_web {
+                if let Some(rect) = clip {
+                    return Evidence::Known(rect.width == 0.0 || rect.height == 0.0);
+                }
+            }
+        }
+        result
+    }
+
+    fn hit(
+        &mut self,
+        target: AXUIElementRef,
+        window: AXUIElementRef,
+        scope: super::actionability::Scope,
+        point: cua_driver_core::actionability::Point,
+    ) -> cua_driver_core::actionability::Hit {
+        use cua_driver_core::actionability::Hit;
+        let result = self.inner.hit(target, window, scope, point);
+        if result == Hit::ReachesTarget || scope != super::actionability::Scope::WindowInternal {
+            return result;
+        }
+        let target_node = unsafe { crate::ax::snapshot::RetainedElement::retain(target as usize) };
+        let window_node = unsafe { crate::ax::snapshot::RetainedElement::retain(window as usize) };
+        match web_area_pointer_hit(&mut self.inspector, &target_node, &window_node, point) {
+            Hit::ReachesTarget => Hit::ReachesTarget,
+            _ => result,
+        }
+    }
+}
+
 /// One live sample: bind the retained element to the admitted pid and exact
 /// window again, then sample it. An unproven binding is unknown, never a pass.
 fn background_click_sample<C: cua_driver_core::actionability::Clock>(
@@ -4841,11 +5207,15 @@ fn background_click_sample<C: cua_driver_core::actionability::Clock>(
         Evidence::Unknown(reason) => return semantic::unavailable(reason),
         Evidence::Absent => return semantic::unavailable("target binding absent".into()),
     };
+    let mut scope = CheckedPointerScope {
+        inner: super::actionability::scope::NativeScope::new(pid),
+        inspector: NativeWebAreaInspector { pid },
+    };
     sample_background_click(
         target.as_ptr() as AXUIElementRef,
         window.as_ptr() as AXUIElementRef,
         &mut crate::ax::actionability::NativeReader,
-        &mut super::actionability::scope::NativeScope::new(pid),
+        &mut scope,
         clock,
         stability,
     )
@@ -10860,6 +11230,152 @@ mod checked_pointer_press_tests {
                 sample_background_click(1_u8, 2_u8, button, window, &clock, &mut stability).verdict
             })
             .collect()
+    }
+
+    #[test]
+    fn web_area_checked_pointer_accepts_non_interactive_descendant_and_enclosing_ancestor() {
+        use cua_driver_core::actionability::{Hit, Point, Rect};
+        use std::collections::HashMap;
+
+        struct FakeInspector {
+            parents: HashMap<u32, u32>,
+            windows: HashMap<u32, u32>,
+            roles: HashMap<u32, &'static str>,
+            frames: HashMap<u32, Rect>,
+            hit: Option<u32>,
+        }
+
+        impl super::WebAreaHitInspector for FakeInspector {
+            type Node = u32;
+            fn same(&mut self, a: &u32, b: &u32) -> bool {
+                a == b
+            }
+            fn parent(&mut self, node: &u32) -> Option<u32> {
+                self.parents.get(node).copied()
+            }
+            fn window(&mut self, node: &u32) -> Option<u32> {
+                self.windows.get(node).copied()
+            }
+            fn role(&mut self, node: &u32) -> Option<String> {
+                self.roles.get(node).map(|r| (*r).to_owned())
+            }
+            fn frame(&mut self, node: &u32) -> Option<Rect> {
+                self.frames.get(node).copied()
+            }
+            fn hit_at(&mut self, _: Point) -> Option<u32> {
+                self.hit
+            }
+        }
+
+        let rect = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 30.0,
+        };
+        let point = Point { x: 50.0, y: 25.0 };
+
+        // Build a deep Electron DOM (> 32 hops):
+        // window(1) <- web_area(2) <- groups(3..=40) <- button(41) <- span(42) / nested_btn(43)
+        // plus sibling_btn(50) under group(40) and foreign_btn(60) in window(99).
+        let mut parents = HashMap::new();
+        let mut windows = HashMap::new();
+        let mut roles = HashMap::new();
+        let mut frames = HashMap::new();
+        roles.insert(1, "AXWindow");
+        windows.insert(1, 1);
+        frames.insert(1, rect);
+        parents.insert(2, 1);
+        windows.insert(2, 1);
+        roles.insert(2, "AXWebArea");
+        frames.insert(2, rect);
+        for id in 3..=40 {
+            parents.insert(id, id - 1);
+            windows.insert(id, 1);
+            roles.insert(id, "AXGroup");
+            frames.insert(id, rect);
+        }
+        parents.insert(41, 40);
+        windows.insert(41, 1);
+        roles.insert(41, "AXButton");
+        frames.insert(41, rect);
+        parents.insert(42, 41);
+        windows.insert(42, 1);
+        roles.insert(42, "AXStaticText");
+        frames.insert(42, rect);
+        parents.insert(43, 41);
+        windows.insert(43, 1);
+        roles.insert(43, "AXButton");
+        frames.insert(43, rect);
+        parents.insert(50, 40);
+        windows.insert(50, 1);
+        roles.insert(50, "AXButton");
+        frames.insert(50, rect);
+        parents.insert(60, 99);
+        windows.insert(60, 99);
+        roles.insert(60, "AXButton");
+        frames.insert(60, rect);
+
+        let mut inspector = FakeInspector {
+            parents,
+            windows,
+            roles,
+            frames,
+            hit: Some(42),
+        };
+
+        // 1. Non-interactive label child inside deep Electron AXButton passes.
+        assert_eq!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::ReachesTarget
+        );
+
+        // 2. Enclosing wrapper AXGroup or AXWebArea ancestor passes.
+        inspector.hit = Some(40);
+        assert_eq!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::ReachesTarget
+        );
+        inspector.hit = Some(2);
+        assert_eq!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::ReachesTarget
+        );
+
+        // 3. Deep clipping succeeds past 32 hops inside AXWebArea.
+        let (in_web, _, clip) = super::inspect_web_area_ancestry(&mut inspector, &41, &1);
+        assert!(in_web);
+        assert_eq!(clip, Some(rect));
+
+        // 4. Nested distinct interactive child (e.g. Delete AXButton) is occluded.
+        inspector.hit = Some(43);
+        assert!(matches!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::Occluded(_)
+        ));
+
+        // 5. Sibling AXButton in same container is occluded.
+        inspector.hit = Some(50);
+        assert!(matches!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::Occluded(_)
+        ));
+
+        // 6. Element in another window is occluded.
+        inspector.hit = Some(60);
+        assert!(matches!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::Occluded(_)
+        ));
+
+        // 7. Non-web native button (no AXWebArea ancestor) returns Unknown so
+        // native ScopeReader semantics stay unchanged.
+        inspector.roles.insert(2, "AXGroup");
+        inspector.hit = Some(40);
+        assert_eq!(
+            super::web_area_pointer_hit(&mut inspector, &41, &1, point),
+            Hit::Unknown
+        );
     }
 
     #[test]

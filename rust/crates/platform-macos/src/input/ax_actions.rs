@@ -786,6 +786,33 @@ fn display_action_name(action: &str) -> String {
     shown
 }
 
+/// Partition raw AX action names into `(background_safe, foreground_only)`
+/// display names, omitting `unlisted` actions. Fronting actions (`AXRaise`,
+/// etc.) are separated out of background `observe()` action lists so agents
+/// are not steered into invoking actions that background mode always refuses.
+pub fn partition_displayed_actions<'a, I>(
+    actions: I,
+    unlisted: &[&str],
+) -> (Vec<String>, Vec<String>)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut background = Vec::new();
+    let mut foreground = Vec::new();
+    for action in actions {
+        if unlisted.contains(&action) {
+            continue;
+        }
+        let shown = displayed_action(action);
+        if background_action_may_front(action) {
+            foreground.push(shown);
+        } else {
+            background.push(shown);
+        }
+    }
+    (background, foreground)
+}
+
 pub fn background_action_may_front(action: &str) -> bool {
     let name = custom_action_display_name(action).unwrap_or(action);
     let key: String = action_key(name)
@@ -1195,6 +1222,12 @@ mod tests {
             resolve_element_action("AXRaise", &["AXRaise".into()], true).unwrap(),
             "AXRaise"
         );
+        let (bg, fg) = partition_displayed_actions(
+            ["AXRaise", "AXPress", "AXShowMenu", "AXActivate"],
+            &["AXShowMenu", "AXScrollToVisible"],
+        );
+        assert_eq!(bg, vec!["press"]);
+        assert_eq!(fg, vec!["raise", "activate"]);
         assert_eq!(
             resolve_element_action("press", &[], false).unwrap(),
             "AXPress"

@@ -481,6 +481,20 @@ impl Tool for LaunchAppTool {
             drop(wildcard_lease);
         }
 
+        // Brief bounded AX settle poll so immediate same-cell input after
+        // launch_app does not race AppKit's initial key-window / menu-bar
+        // registration (DF-802).
+        if let Ok(Ok((pid, _, windows, folders_ready))) = &launch_result {
+            if !windows.is_empty() && *folders_ready != Some(false) {
+                let settle_pid = *pid;
+                let settle_wids: Vec<u32> = windows.iter().map(|w| w.window_id).collect();
+                let _ = crate::goat::action_latency::spawn_blocking(move || {
+                    await_post_launch_readiness(settle_pid, &settle_wids)
+                })
+                .await;
+            }
+        }
+
         match launch_result {
             Ok(Ok((pid, app_info, windows, folders_ready))) => {
                 let (app_name, bid) = response_identity(
@@ -562,6 +576,117 @@ fn protected_host_launch_refusal() -> ToolResult {
 }
 
 // ── Blocking helpers ──────────────────────────────────────────────────────────
+
+/// Bounded wait for a newly launched app's Accessibility surface (menu bar +
+/// initial key/main window) to settle after launch and focus-steal suppression
+/// so immediate same-cell `type_text`/`set_value`/`invoke_menu` calls do not
+/// race against AppKit's startup runloop.
+const POST_LAUNCH_READY_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+const POST_LAUNCH_READY_POLL: std::time::Duration = std::time::Duration::from_millis(40);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PostLaunchReadiness {
+    has_menu_bar: bool,
+    focused_window_id: Option<u32>,
+    main_window_id: Option<u32>,
+    ax_window_matches: bool,
+}
+
+impl PostLaunchReadiness {
+    fn key_and_menu_ready(&self, expected_window_ids: &[u32]) -> bool {
+        self.has_menu_bar
+            && (self
+                .focused_window_id
+                .is_some_and(|id| expected_window_ids.contains(&id))
+                || self
+                    .main_window_id
+                    .is_some_and(|id| expected_window_ids.contains(&id)))
+    }
+}
+
+fn await_post_launch_readiness_with(
+    expected_window_ids: &[u32],
+    budget: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut probe: impl FnMut() -> PostLaunchReadiness,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> PostLaunchReadiness {
+    if expected_window_ids.is_empty() {
+        return PostLaunchReadiness::default();
+    }
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let sample = probe();
+        if sample.key_and_menu_ready(expected_window_ids) || waited >= budget {
+            return sample;
+        }
+        let step = poll_interval.min(budget.saturating_sub(waited));
+        if step.is_zero() {
+            return sample;
+        }
+        sleep(step);
+        waited += step;
+    }
+}
+
+fn probe_post_launch_readiness(pid: i32, expected_window_ids: &[u32]) -> PostLaunchReadiness {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows, copy_element_attr, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return PostLaunchReadiness::default();
+        }
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        let menu_bar = copy_element_attr(app, "AXMenuBar");
+        let has_menu_bar = menu_bar.is_some();
+        if let Some(mb) = menu_bar {
+            CFRelease(mb as CFTypeRef);
+        }
+        let read_window_id = |attr: &str| {
+            let win = copy_element_attr(app, attr)?;
+            let id = ax_get_window_id(win);
+            CFRelease(win as CFTypeRef);
+            id
+        };
+        let focused_window_id = read_window_id("AXFocusedWindow");
+        let main_window_id = read_window_id("AXMainWindow");
+        let mut ax_window_matches = focused_window_id
+            .is_some_and(|id| expected_window_ids.contains(&id))
+            || main_window_id.is_some_and(|id| expected_window_ids.contains(&id));
+        if !ax_window_matches {
+            for win in copy_ax_windows(app) {
+                if !ax_window_matches
+                    && ax_get_window_id(win).is_some_and(|id| expected_window_ids.contains(&id))
+                {
+                    ax_window_matches = true;
+                }
+                CFRelease(win as CFTypeRef);
+            }
+        }
+        CFRelease(app as CFTypeRef);
+        PostLaunchReadiness {
+            has_menu_bar,
+            focused_window_id,
+            main_window_id,
+            ax_window_matches,
+        }
+    }
+}
+
+fn await_post_launch_readiness(pid: i32, expected_window_ids: &[u32]) -> PostLaunchReadiness {
+    await_post_launch_readiness_with(
+        expected_window_ids,
+        POST_LAUNCH_READY_BUDGET,
+        POST_LAUNCH_READY_POLL,
+        || probe_post_launch_readiness(pid, expected_window_ids),
+        std::thread::sleep,
+    )
+}
 
 fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
     for attempt in 0..5 {
@@ -965,11 +1090,12 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        finder_folder_targets, is_cua_driver_bundle_id, is_finder_request,
-        is_finder_request_with_locator, local_file_target, match_folder_windows,
+        await_post_launch_readiness_with, finder_folder_targets, is_cua_driver_bundle_id,
+        is_finder_request, is_finder_request_with_locator, local_file_target, match_folder_windows,
         missing_folder_titles, name_miss_refusal, normalize_launch_url, preflight_file_urls,
         rank_launch_windows, remember_unresolved, response_identity, structured_launch_failure,
-        LaunchAppTool, UNRESOLVED_FOLDER_CAP,
+        LaunchAppTool, PostLaunchReadiness, POST_LAUNCH_READY_BUDGET, POST_LAUNCH_READY_POLL,
+        UNRESOLVED_FOLDER_CAP,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -1284,6 +1410,86 @@ mod tests {
         assert!(is_cua_driver_bundle_id("com.trycua.driver"));
         assert!(is_cua_driver_bundle_id("com.trycua.driver.local"));
         assert!(!is_cua_driver_bundle_id("com.trycua.harness.tauri"));
+    }
+
+    #[test]
+    fn post_launch_readiness_returns_immediately_when_ready_and_polls_until_settled() {
+        use std::time::Duration;
+
+        // Already ready on first probe -> 0 sleeps.
+        let mut sleeps = Vec::new();
+        let ready = await_post_launch_readiness_with(
+            &[42],
+            POST_LAUNCH_READY_BUDGET,
+            POST_LAUNCH_READY_POLL,
+            || PostLaunchReadiness {
+                has_menu_bar: true,
+                focused_window_id: Some(42),
+                main_window_id: None,
+                ax_window_matches: true,
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(ready.key_and_menu_ready(&[42]));
+        assert!(sleeps.is_empty());
+
+        // Warms up after 2 polls (menu bar first, then main window settles).
+        let mut polls = 0usize;
+        let mut sleeps = Vec::new();
+        let settled = await_post_launch_readiness_with(
+            &[42, 43],
+            POST_LAUNCH_READY_BUDGET,
+            POST_LAUNCH_READY_POLL,
+            || {
+                polls += 1;
+                match polls {
+                    1 => PostLaunchReadiness {
+                        has_menu_bar: false,
+                        focused_window_id: None,
+                        main_window_id: None,
+                        ax_window_matches: false,
+                    },
+                    2 => PostLaunchReadiness {
+                        has_menu_bar: true,
+                        focused_window_id: None,
+                        main_window_id: None,
+                        ax_window_matches: true,
+                    },
+                    _ => PostLaunchReadiness {
+                        has_menu_bar: true,
+                        focused_window_id: None,
+                        main_window_id: Some(43),
+                        ax_window_matches: true,
+                    },
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(settled.key_and_menu_ready(&[42, 43]));
+        assert_eq!(polls, 3);
+        assert_eq!(sleeps, vec![POST_LAUNCH_READY_POLL, POST_LAUNCH_READY_POLL]);
+
+        // Never settles (e.g. menu-less background helper) -> exits cleanly at budget.
+        let mut waited = Duration::ZERO;
+        let mut polls = 0usize;
+        let timed_out = await_post_launch_readiness_with(
+            &[42],
+            Duration::from_millis(100),
+            Duration::from_millis(40),
+            || {
+                polls += 1;
+                PostLaunchReadiness {
+                    has_menu_bar: false,
+                    focused_window_id: None,
+                    main_window_id: None,
+                    ax_window_matches: true,
+                }
+            },
+            |d| waited += d,
+        );
+        assert!(!timed_out.key_and_menu_ready(&[42]));
+        assert_eq!(waited, Duration::from_millis(100));
+        assert_eq!(polls, 4); // 0ms, 40ms, 80ms, 100ms
     }
 
     #[test]

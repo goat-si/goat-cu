@@ -18,8 +18,10 @@
 //! 4. `go_to_folder_shortcut` — `Cmd+Shift+G`, `/`, and `~` Go-to-Folder triggers.
 //! 5. `panel_double_click` — double-clicks inside file panels.
 //!
-//! Safe dismissal (`CancelButton` single-click and bare `Escape`) is always
-//! allowed so an automated caller can close a restricted sheet cleanly.
+//! Safe non-filesystem panel controls (`CancelButton`, `NewDocumentButton`,
+//! `DontSaveButton` single-click and bare `Escape`) are always allowed so an
+//! automated caller can dismiss a restricted sheet or start a fresh document
+//! cleanly without touching user files.
 
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
@@ -162,6 +164,16 @@ fn is_hidden_files_toggle(key: &str, modifiers: &[&str]) -> bool {
         && has_shift_modifier(modifiers)
 }
 
+/// Non-filesystem panel buttons that never read from or write to a user-chosen
+/// path. Single-clicks on these are permitted even when the panel directory is
+/// unreadable or protected, while write/open buttons (`OKButton`, `Save`,
+/// `Replace`, `Open`) stay fail-closed guarded.
+const SAFE_PANEL_BUTTON_IDS: &[&str] = &["CancelButton", "NewDocumentButton", "DontSaveButton"];
+
+fn is_safe_panel_button(ax_identifier: Option<&str>) -> bool {
+    ax_identifier.is_some_and(|id| SAFE_PANEL_BUTTON_IDS.contains(&id))
+}
+
 /// Evaluate whether `action` is permitted inside an Open/Save panel.
 pub fn evaluate_save_panel_guard(
     panel_dir: Option<&Path>,
@@ -169,13 +181,14 @@ pub fn evaluate_save_panel_guard(
     home_dir: &Path,
     action: SavePanelAction<'_>,
 ) -> SavePanelDecision {
-    // Always allow CancelButton single-click and bare Escape so a caller can
-    // dismiss a restricted panel safely.
+    // Always allow non-filesystem safe panel buttons (CancelButton,
+    // NewDocumentButton, DontSaveButton) single-click and bare Escape so a
+    // caller can dismiss a restricted panel or open a blank document cleanly.
     match action {
         SavePanelAction::Click {
-            ax_identifier: Some("CancelButton"),
+            ax_identifier,
             is_double_click: false,
-        } => return SavePanelDecision::Allow,
+        } if is_safe_panel_button(ax_identifier) => return SavePanelDecision::Allow,
         SavePanelAction::PressKey { key, modifiers }
             if is_escape_key(key) && modifiers.is_empty() =>
         {
@@ -797,6 +810,177 @@ where
         .collect()
 }
 
+/// Positive AX attachment facts read from `admitted_pid`'s own Accessibility
+/// tree to verify an out-of-process `openAndSavePanelService` XPC target.
+///
+/// Unlike [`associated_xpc_panel_windows`] (which is intentionally conservative
+/// for fail-closed *blocking*), positive admission NEVER trusts frontmost-app
+/// status, spoofable `app_name` strings, or WindowServer geometry overlap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HostAxPanelAttachment {
+    /// Verified bundle ID of `actual_pid` (must equal [`SAVE_PANEL_SERVICE_BUNDLE`]).
+    pub actual_pid_bundle_id: Option<String>,
+    /// Parent window ID inside `admitted_pid` when `admitted_window_id` is an
+    /// attached `AXSheet` of one of `admitted_pid`'s windows.
+    pub admitted_sheet_parent: Option<u32>,
+    /// Parent window ID inside `admitted_pid` when `actual_window_id` is an
+    /// attached `AXSheet` of one of `admitted_pid`'s windows.
+    pub actual_sheet_parent: Option<u32>,
+    /// True when `admitted_window_id` is a window of `admitted_pid` that
+    /// currently has an attached `AXSheet` in `admitted_pid`'s AX tree.
+    pub host_window_has_attached_sheet: bool,
+    /// True when `admitted_pid`'s own `AXWindows` directly exposes
+    /// `admitted_window_id` as a bridged Open/Save file panel (`open-panel` /
+    /// `save-panel`), e.g. TextEdit's standalone Open panel (`NewDocumentButton`).
+    pub admitted_is_host_ax_panel_window: bool,
+}
+
+/// Pure positive-admission check for an out-of-process XPC Open/Save panel
+/// target `(actual_pid, actual_window_id)` against `(admitted_pid, admitted_window_id)`.
+///
+/// Requires BOTH:
+/// 1. `actual_pid != admitted_pid` AND verified Apple XPC bundle ID
+///    (`com.apple.appkit.xpc.openAndSavePanelService`, never bare `app_name`).
+/// 2. Positive AX sheet/panel ownership inside `admitted_pid`'s own AX tree
+///    (never frontmost status or WindowServer overlap).
+pub(crate) fn is_attached_xpc_panel_with_ax(
+    admitted_pid: i32,
+    admitted_window_id: u32,
+    actual_pid: i32,
+    actual_window_id: Option<u32>,
+    attachment: &HostAxPanelAttachment,
+) -> bool {
+    if actual_pid == admitted_pid {
+        return false;
+    }
+    if attachment.actual_pid_bundle_id.as_deref() != Some(SAVE_PANEL_SERVICE_BUNDLE) {
+        return false;
+    }
+    match actual_window_id {
+        None => {
+            attachment.admitted_sheet_parent.is_some()
+                || attachment.admitted_is_host_ax_panel_window
+                || attachment.host_window_has_attached_sheet
+        }
+        Some(actual_wid) => {
+            (actual_wid == admitted_window_id
+                && (attachment.admitted_sheet_parent.is_some()
+                    || attachment.admitted_is_host_ax_panel_window
+                    || attachment.host_window_has_attached_sheet))
+                || attachment.admitted_sheet_parent == Some(actual_wid)
+                || attachment.actual_sheet_parent == Some(admitted_window_id)
+        }
+    }
+}
+
+/// Read positive AX attachment facts from `admitted_pid`'s own AX tree.
+fn probe_host_ax_panel_attachment(
+    admitted_pid: i32,
+    admitted_window_id: u32,
+    actual_pid: i32,
+    actual_window_id: Option<u32>,
+) -> HostAxPanelAttachment {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows_including, copy_children_checked, copy_string_attr,
+        AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+
+    let actual_pid_bundle_id = crate::apps::bundle_id_for_pid(actual_pid);
+    if actual_pid_bundle_id.as_deref() != Some(SAVE_PANEL_SERVICE_BUNDLE) {
+        return HostAxPanelAttachment {
+            actual_pid_bundle_id,
+            ..Default::default()
+        };
+    }
+
+    let mut attachment = HostAxPanelAttachment {
+        actual_pid_bundle_id,
+        ..Default::default()
+    };
+
+    unsafe {
+        let app = AXUIElementCreateApplication(admitted_pid);
+        if app.is_null() {
+            return attachment;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        for win in copy_ax_windows_including(app, admitted_pid, admitted_window_id) {
+            AXUIElementSetMessagingTimeout(win, 0.1);
+            let win_id = ax_get_window_id(win);
+            if win_id == Some(admitted_window_id)
+                && copy_string_attr(win, "AXIdentifier")
+                    .as_deref()
+                    .is_some_and(|id| matches!(id, "open-panel" | "save-panel"))
+            {
+                attachment.admitted_is_host_ax_panel_window = true;
+            }
+
+            let mut inspect_sheet = |sheet: crate::ax::bindings::AXUIElementRef| {
+                AXUIElementSetMessagingTimeout(sheet, 0.1);
+                let sheet_id = ax_get_window_id(sheet);
+                if win_id == Some(admitted_window_id) {
+                    attachment.host_window_has_attached_sheet = true;
+                }
+                if sheet_id == Some(admitted_window_id) && attachment.admitted_sheet_parent.is_none()
+                {
+                    attachment.admitted_sheet_parent = win_id;
+                }
+                if actual_window_id.is_some()
+                    && sheet_id == actual_window_id
+                    && attachment.actual_sheet_parent.is_none()
+                {
+                    attachment.actual_sheet_parent = win_id;
+                }
+            };
+
+            for sheet in copy_ax_sheets(win) {
+                inspect_sheet(sheet);
+                CFRelease(sheet as CFTypeRef);
+            }
+            if let Some(children) = copy_children_checked(win) {
+                for child in children {
+                    if copy_string_attr(child, "AXRole").as_deref() == Some("AXSheet") {
+                        inspect_sheet(child);
+                    }
+                    CFRelease(child as CFTypeRef);
+                }
+            }
+            CFRelease(win as CFTypeRef);
+        }
+        CFRelease(app as CFTypeRef);
+    }
+
+    attachment
+}
+
+/// Live strict positive-admission check of whether `(actual_pid, actual_window_id)`
+/// is a verified Apple `openAndSavePanelService` XPC sheet/panel positively
+/// attached inside `admitted_pid`'s own AX tree.
+pub(crate) fn is_attached_xpc_panel(
+    admitted_pid: i32,
+    admitted_window_id: u32,
+    actual_pid: i32,
+    actual_window_id: Option<u32>,
+) -> bool {
+    if actual_pid == admitted_pid {
+        return false;
+    }
+    let attachment = probe_host_ax_panel_attachment(
+        admitted_pid,
+        admitted_window_id,
+        actual_pid,
+        actual_window_id,
+    );
+    is_attached_xpc_panel_with_ax(
+        admitted_pid,
+        admitted_window_id,
+        actual_pid,
+        actual_window_id,
+        &attachment,
+    )
+}
+
 /// Guard an input action addressed to `(pid, window_id)` using injectable
 /// window/panel probes (production uses live WindowServer + AX probes).
 #[allow(clippy::too_many_arguments)]
@@ -1406,20 +1590,236 @@ mod tests {
             SavePanelDecision::Allow
         );
         // Double-clicking CancelButton is still blocked as panel_double_click.
-        assert!(matches!(
-            evaluate_save_panel_guard(
-                None,
-                None,
-                &home,
-                SavePanelAction::Click {
-                    ax_identifier: Some("CancelButton"),
-                    is_double_click: true,
-                }
-            ),
-            SavePanelDecision::Refuse {
-                category: "panel_double_click",
-                ..
-            }
+        for safe_id in ["CancelButton", "NewDocumentButton", "DontSaveButton"] {
+            assert_eq!(
+                evaluate_save_panel_guard(
+                    None,
+                    None,
+                    &home,
+                    SavePanelAction::Click {
+                        ax_identifier: Some(safe_id),
+                        is_double_click: false,
+                    }
+                ),
+                SavePanelDecision::Allow,
+                "{safe_id} single-click should be allowed when folder is unreadable"
+            );
+            assert_eq!(
+                evaluate_save_panel_guard(
+                    Some(Path::new("/Users/alice/.ssh")),
+                    Some("payload.sh"),
+                    &home,
+                    SavePanelAction::Click {
+                        ax_identifier: Some(safe_id),
+                        is_double_click: false,
+                    }
+                ),
+                SavePanelDecision::Allow,
+                "{safe_id} single-click should be allowed on a protected folder"
+            );
+            assert!(
+                matches!(
+                    evaluate_save_panel_guard(
+                        None,
+                        None,
+                        &home,
+                        SavePanelAction::Click {
+                            ax_identifier: Some(safe_id),
+                            is_double_click: true,
+                        }
+                    ),
+                    SavePanelDecision::Refuse {
+                        category: "panel_double_click",
+                        ..
+                    }
+                ),
+                "double-clicking {safe_id} must stay refused"
+            );
+        }
+        // Destructive/filesystem-write buttons remain guarded when unreadable.
+        for guarded_id in ["OKButton", "Save", "Replace", "Open"] {
+            assert!(
+                matches!(
+                    evaluate_save_panel_guard(
+                        None,
+                        None,
+                        &home,
+                        SavePanelAction::Click {
+                            ax_identifier: Some(guarded_id),
+                            is_double_click: false,
+                        }
+                    ),
+                    SavePanelDecision::Refuse {
+                        category: "unreadable_panel_folder",
+                        ..
+                    }
+                ),
+                "{guarded_id} must remain fail-closed guarded"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_xpc_panel_admission_requires_apple_bundle_id_and_positive_ax_attachment() {
+        // 1. Legitimate TextEdit Save sheet (DontSaveButton): verified Apple XPC
+        //    bundle ID + sheet 75693 attached to TextEdit parent window 75688.
+        let textedit_sheet_via_sheet_wid = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: Some(75688),
+            actual_sheet_parent: Some(75688),
+            host_window_has_attached_sheet: false,
+            admitted_is_host_ax_panel_window: false,
+        };
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75693,
+            200,
+            None,
+            &textedit_sheet_via_sheet_wid,
+        ));
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75693,
+            200,
+            Some(75693),
+            &textedit_sheet_via_sheet_wid,
+        ));
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75693,
+            200,
+            Some(75688),
+            &textedit_sheet_via_sheet_wid,
+        ));
+
+        // 2. Legitimate TextEdit Save sheet addressed via parent window 75688.
+        let textedit_sheet_via_parent = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: None,
+            actual_sheet_parent: Some(75688),
+            host_window_has_attached_sheet: true,
+            admitted_is_host_ax_panel_window: false,
+        };
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75688,
+            200,
+            None,
+            &textedit_sheet_via_parent,
+        ));
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75688,
+            200,
+            Some(75693),
+            &textedit_sheet_via_parent,
+        ));
+
+        // 3. Legitimate TextEdit standalone Open panel (NewDocumentButton) exposed
+        //    directly in TextEdit's AXWindows with AXIdentifier="open-panel".
+        let textedit_open_panel = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: None,
+            actual_sheet_parent: None,
+            host_window_has_attached_sheet: false,
+            admitted_is_host_ax_panel_window: true,
+        };
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75690,
+            200,
+            None,
+            &textedit_open_panel,
+        ));
+        assert!(is_attached_xpc_panel_with_ax(
+            100,
+            75690,
+            200,
+            Some(75690),
+            &textedit_open_panel,
+        ));
+
+        // 4. NEGATIVE: Frontmost admitted_pid (even when it has its OWN sheet
+        //    75693) must NEVER admit an unrelated app's XPC sheet 99999!
+        let unrelated_xpc_sheet = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: None,
+            actual_sheet_parent: None,
+            host_window_has_attached_sheet: true,
+            admitted_is_host_ax_panel_window: false,
+        };
+        assert!(!is_attached_xpc_panel_with_ax(
+            100,
+            75688,
+            200,
+            Some(99999),
+            &unrelated_xpc_sheet,
+        ));
+        // Trying to admit unrelated sheet 99999 directly under host pid 100 fails
+        // even at the PID check because 99999 is not in pid 100's AX tree.
+        let unrelated_direct = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: None,
+            actual_sheet_parent: None,
+            host_window_has_attached_sheet: false,
+            admitted_is_host_ax_panel_window: false,
+        };
+        assert!(!is_attached_xpc_panel_with_ax(
+            100,
+            99999,
+            200,
+            None,
+            &unrelated_direct,
+        ));
+        assert!(!is_attached_xpc_panel_with_ax(
+            100,
+            99999,
+            200,
+            Some(99999),
+            &unrelated_direct,
+        ));
+
+        // 5. NEGATIVE: Spoofed app_name ("Open and Save Panel Service") with a
+        //    non-Apple or missing bundle ID is ALWAYS rejected, even if AX
+        //    sheet fields were populated.
+        for bad_bundle in [
+            None,
+            Some("com.evil.OpenAndSavePanelService".to_owned()),
+            Some("Open and Save Panel Service".to_owned()),
+        ] {
+            let spoofed = HostAxPanelAttachment {
+                actual_pid_bundle_id: bad_bundle.clone(),
+                admitted_sheet_parent: Some(75688),
+                actual_sheet_parent: Some(75688),
+                host_window_has_attached_sheet: true,
+                admitted_is_host_ax_panel_window: true,
+            };
+            assert!(
+                !is_attached_xpc_panel_with_ax(100, 75693, 200, None, &spoofed),
+                "spoofed bundle {bad_bundle:?} must be rejected at PID stage"
+            );
+            assert!(
+                !is_attached_xpc_panel_with_ax(100, 75693, 200, Some(75693), &spoofed),
+                "spoofed bundle {bad_bundle:?} must be rejected at window stage"
+            );
+        }
+
+        // 6. NEGATIVE: Overlapping background XPC sheet owned by another app
+        //    (parent in another app's AX tree, or attached to a DIFFERENT window
+        //    75600 of pid 100) is rejected.
+        let different_host_window = HostAxPanelAttachment {
+            actual_pid_bundle_id: Some(SAVE_PANEL_SERVICE_BUNDLE.into()),
+            admitted_sheet_parent: None,
+            actual_sheet_parent: Some(75600),
+            host_window_has_attached_sheet: false,
+            admitted_is_host_ax_panel_window: false,
+        };
+        assert!(!is_attached_xpc_panel_with_ax(
+            100,
+            75688,
+            200,
+            Some(75693),
+            &different_host_window,
         ));
     }
 

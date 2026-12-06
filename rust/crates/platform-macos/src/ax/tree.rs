@@ -687,7 +687,7 @@ fn is_addressable(
     (actions_present || value_settable) && (role != "AXMenuItem" || enabled != Some(false))
 }
 
-fn window_chrome_button_description<F>(
+pub(crate) fn window_chrome_button_description<F>(
     role: &str,
     visible_title: &str,
     visible_description: &str,
@@ -4605,14 +4605,18 @@ fn format_node_line_inner(node: &AXNode, bounded: bool) -> String {
         if let Some(h) = &node.help {
             attrs.push(format!("help=\"{}\"", sanitize_node_text(h, char_limit)));
         }
-        let shown: Vec<String> = node
-            .actions
-            .iter()
-            .filter(|a| !UNLISTED_ACTIONS.contains(&a.as_str()))
-            .map(|a| crate::input::ax_actions::displayed_action(a))
-            .collect();
+        let (shown, foreground_only) = crate::input::ax_actions::partition_displayed_actions(
+            node.actions.iter().map(String::as_str),
+            UNLISTED_ACTIONS,
+        );
         if !shown.is_empty() {
             attrs.push(format!("actions=[{}]", shown.join(",")));
+        }
+        if !foreground_only.is_empty() {
+            attrs.push(format!(
+                "foreground_actions=[{}]",
+                foreground_only.join(",")
+            ));
         }
         if !node.custom_actions.is_empty() {
             let action_str = node
@@ -5198,6 +5202,27 @@ mod tests {
         assert_eq!(child_walk_depth("AXScrollArea", 3), 3);
         assert_eq!(child_walk_depth("AXWindow", 2), 3);
         assert_eq!(child_walk_depth("AXButton", 2), 3);
+    }
+
+    #[test]
+    fn fronting_actions_are_separated_into_foreground_actions() {
+        let mut window = role_only_node("AXWindow".into(), 0, 0, None, false);
+        window.element_index = Some(0);
+        window.title = Some("Mail".into());
+        window.actions = vec!["AXRaise".into()];
+        let line = format_node_line(&window);
+        assert_eq!(line, "- [0] AXWindow \"Mail\" [foreground_actions=[raise]]");
+        assert!(!line.contains(" actions=["), "{line}");
+
+        let mut mixed = role_only_node("AXButton".into(), 0, 1, Some(0), false);
+        mixed.element_index = Some(2);
+        mixed.title = Some("Focus".into());
+        mixed.actions = vec!["AXPress".into(), "AXRaise".into(), "AXShowMenu".into()];
+        let mixed_line = format_node_line(&mixed);
+        assert_eq!(
+            mixed_line,
+            "- [2] AXButton \"Focus\" [actions=[press] foreground_actions=[raise]]"
+        );
     }
 
     #[test]
