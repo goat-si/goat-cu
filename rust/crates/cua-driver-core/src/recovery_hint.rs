@@ -1344,16 +1344,9 @@ pub fn annotate(tool: &str, seed: &Seed, result: &mut ToolResult) {
     structured
         .entry("hint")
         .or_insert_with(|| Value::String(recovery.hint));
-    // Preserve exact-schema tool output envelopes (`is_error != true`, validated
-    // against closed `cua-driver-contract` output schemas) and legacy refusal
-    // envelopes that already carry `recovery_action` (e.g. desktop background
-    // pointer pre-dispatch refusal contract in `tool.rs`); attach `tier` on
-    // `is_error == true` MCP refusal envelopes.
-    if is_error && !structured.contains_key("recovery_action") {
-        structured
-            .entry("tier")
-            .or_insert_with(|| Value::String(recovery.tier.as_str().to_owned()));
-    }
+    // `recovery.tier` is exposed on `RecoveryHint` / `tier_for_code()` for
+    // programmatic callers, without mutating `structured_content` with an extra
+    // `"tier"` key that would break exact-schema refusal contracts across OSes.
     if let Some(call) = recovery.next_call {
         structured
             .entry("next_call")
@@ -1407,19 +1400,33 @@ mod tier_and_dogfood_tests {
             "action_unavailable",
             "control_unsupported",
         ] {
-            let mut result = ToolResult::error(format!("refused: {code}"))
-                .with_structured(json!({"code": code, "effect": "refused"}));
+            let payload = json!({"code": code, "effect": "refused"});
+            let structured = payload.as_object().expect("object");
+            let recovery =
+                recovery_for("click", &seed, true, structured).expect("recovery hint present");
+            assert_eq!(
+                recovery.tier,
+                RecoveryTier::Operational,
+                "{code} must be operational"
+            );
+            assert_eq!(tier_for_code(code), RecoveryTier::Operational);
+            assert!(!recovery.hint.trim().is_empty(), "{code}");
+            assert!(
+                recovery.hint.chars().count() <= MAX_HINT_CHARS,
+                "{code} hint too long ({}): {}",
+                recovery.hint.chars().count(),
+                recovery.hint
+            );
+
+            let mut result =
+                ToolResult::error(format!("refused: {code}")).with_structured(payload);
             annotate("click", &seed, &mut result);
             let out = result.structured_content.expect("structured");
-            let hint = out["hint"].as_str().expect("hint present");
-            assert!(!hint.trim().is_empty(), "{code}");
+            assert_eq!(out["hint"].as_str(), Some(recovery.hint.as_str()));
             assert!(
-                hint.chars().count() <= MAX_HINT_CHARS,
-                "{code} hint too long ({}): {hint}",
-                hint.chars().count()
+                out.get("tier").is_none(),
+                "annotate() must not mutate structured_content with \"tier\" for {code}"
             );
-            assert_eq!(out["tier"], "operational", "{code} must be operational");
-            assert_eq!(tier_for_code(code), RecoveryTier::Operational);
         }
     }
 
@@ -1433,11 +1440,27 @@ mod tier_and_dogfood_tests {
             crate::security_prompt::SECURITY_PROMPT_PROTECTED,
             "browser_consent_required",
         ] {
-            let mut result = ToolResult::error(format!("refused: {code}"))
-                .with_structured(json!({"code": code, "effect": "refused"}));
+            let payload = json!({"code": code, "effect": "refused"});
+            let structured = payload.as_object().expect("object");
+            let recovery =
+                recovery_for("click", &seed, true, structured).expect("recovery hint present");
+            assert_eq!(
+                recovery.tier,
+                RecoveryTier::Security,
+                "{code} must be security"
+            );
+            assert_eq!(tier_for_code(code), RecoveryTier::Security);
+            assert_eq!(tier_for_code(code).as_str(), "security");
+
+            let mut result =
+                ToolResult::error(format!("refused: {code}")).with_structured(payload);
             annotate("click", &seed, &mut result);
             let out = result.structured_content.expect("structured");
-            assert_eq!(out["tier"], "security", "{code} must be security");
+            assert!(out["hint"].as_str().is_some());
+            assert!(
+                out.get("tier").is_none(),
+                "annotate() must not mutate structured_content with \"tier\" for {code}"
+            );
         }
 
         // Unknown/future driver refusal code defaults to operational tier via tier_for_code,
@@ -1446,21 +1469,21 @@ mod tier_and_dogfood_tests {
             tier_for_code("future_unknown_code_xyz"),
             RecoveryTier::Operational
         );
-        assert_eq!(tier_for_code("future_unknown_code_xyz").as_str(), "operational");
-
-        // Legacy refusal envelopes that already carry `recovery_action` keep
-        // their exact structured keys while still receiving `hint`.
-        let mut legacy = ToolResult::error("desktop background refusal").with_structured(json!({
-            "code": "background_unavailable",
-            "effect": "refused",
-            "recovery_action": "use_different_tool",
-        }));
-        annotate(
-            "click",
-            &Seed::from_args(&json!({"scope": "desktop"})),
-            &mut legacy,
+        assert_eq!(
+            tier_for_code("future_unknown_code_xyz").as_str(),
+            "operational"
         );
-        let out = legacy.structured_content.expect("structured");
+
+        // Exact-schema refusal envelopes (including Linux `foreground_unavailable` and
+        // desktop background refusals) keep their exact structured keys plus `hint`.
+        let mut exact = ToolResult::error("foreground_unavailable").with_structured(json!({
+            "code": "foreground_unavailable",
+            "detail": "foreground_unavailable: control character U+0008 cannot be typed; nothing was typed",
+            "effect": "none",
+            "suggestion": "Use set_value on the element, or clipboard_write and then hotkey ctrl+v.",
+        }));
+        annotate("type_text", &Seed::from_args(&json!({})), &mut exact);
+        let out = exact.structured_content.expect("structured");
         assert!(out["hint"].as_str().is_some());
         assert!(out.get("tier").is_none());
     }
