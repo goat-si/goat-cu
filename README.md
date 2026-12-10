@@ -31,3 +31,16 @@ source repository.
 MIT. The original copyright and permission notice of trycua/cua is kept in [LICENSE](LICENSE), and every archive
 ships the same `LICENSE` and `THIRD_PARTY_NOTICES.md`. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the
 third-party components compiled into the binaries.
+
+## Source required by the licenses
+
+[source/](source) holds, for every release tag, the files the binaries' licenses require to stay available,
+taken from goat-si/goat-cu at that tag:
+
+- `LICENSE.md`: the MIT license, keeping trycua/cua's original copyright and permission notice.
+- `THIRD_PARTY_NOTICES.md`: the notices of every third-party component compiled into that release.
+- `scripts/build-node-runtime.mjs` and `scripts/node-runtime/` (from `0.38.0-goat.5` on): the changes GOAT
+  makes to uniffi-bindgen-react-native's MPL-2.0 N-API runtime when it builds `cua_driver_node_runtime.node`.
+  This is the "modified source" the notices name: apply the script to the npm package version listed there.
+  The other MPL-2.0 components are used unmodified; their source is at the crates.io and GitHub links in the
+  notices.
